@@ -17,8 +17,8 @@ extern "C" void sheng_uvc_start(void);
 
 static void cameraWorker(void *, wait_result_t)
 {
-    /* Wait for QcomDwc3 / IOUSBHostFamily initial load to settle before attaching virtual UVC. */
-    IOSleep(1500);
+    /* Wait for QcomDwc3 / IOUSBHostFamily & apps-smmu initial load to settle before attaching virtual UVC. */
+    IOSleep(5000);
     if (qcom_camera_probe() == 0) {
         sheng_uvc_start();
     }

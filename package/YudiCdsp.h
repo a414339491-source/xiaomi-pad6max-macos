@@ -1034,7 +1034,7 @@ static void yudi_cdsp_tick() {
         !__atomic_load_n(&gCdspStartReq, __ATOMIC_ACQUIRE)) {
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        if ((nowNs - gCdspAutoBaseNs) >= 12000000000ULL) {
+        if ((nowNs - gCdspAutoBaseNs) >= 35000000000ULL) {
             IOLog("[YUDI-CDSP] auto-start (cdsp=%u): launching Hexagon v69 CDSP NPU\n", gCdspAutoMode);
             __atomic_store_n(&gCdspStartReq, 1u, __ATOMIC_RELEASE);
         }
