@@ -714,7 +714,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         # 3. Hexagon CDSP NPU distinct worker tid pool (101..108, avoids colliding with listener tid=100)
         cdsp = (REPO / "package/YudiCdsp.h").read_text(encoding="utf-8")
         self.assertIn("gCdspSyncMsg.tid = 101 + (int32_t)(seq & 7u);", cdsp)
-        self.assertIn("12000000000ULL", cdsp)
+        self.assertIn("35000000000ULL", cdsp)
 
         # 4. Boot/RAM/GPU-drag tuning + shader prewarm assets
         pol = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
