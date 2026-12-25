@@ -41,7 +41,7 @@ DEFAULT_KERNEL_ARGS = (
     "offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 "
     "aks=1 aks-data-identity=2 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 "
     "touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
-    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 "
+    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 "
     "cpufreq=4 cpufreq-mem-bcm=2 cpufreq-e-min=1200 vsync=120 vsync-fixed=1 "
     "gpu-dcvs=1 gpu-import-rw-coherent=1 ir3-debug=noaliastex "
     "yudi-cdc=1 yudi-cdc-smmu=1 "

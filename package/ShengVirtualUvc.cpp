@@ -230,8 +230,19 @@ public:
         super::free();
     }
 
+    static constexpr size_t kBulkBatchMax = 8;
+
     static IOReturn completeReqAction(OSObject *, void *arg0, void *, void *, void *) {
         if (arg0) uvc_req_complete(arg0);
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn completeBatchAction(OSObject *, void *arg0, void *arg1, void *, void *) {
+        void **reqs = static_cast<void **>(arg0);
+        const size_t n = reinterpret_cast<size_t>(arg1);
+        for (size_t i = 0; i < n; ++i) {
+            if (reqs[i]) uvc_req_complete(reqs[i]);
+        }
         return kIOReturnSuccess;
     }
 
@@ -243,6 +254,18 @@ public:
             (void)wl->runAction(completeReqAction, this, req);
         } else {
             uvc_req_complete(req);
+        }
+    }
+
+    void completeReqBatchOnWorkLoop(void **reqs, size_t count) {
+        if (!reqs || count == 0) return;
+        if (count == 1) { completeReqOnWorkLoop(reqs[0]); return; }
+        IOService *dev = uvc_req_get_device(reqs[0]);
+        IOWorkLoop *wl = dev ? dev->getWorkLoop() : this->getWorkLoop();
+        if (wl) {
+            (void)wl->runAction(completeBatchAction, this, reqs, reinterpret_cast<void *>(count));
+        } else {
+            for (size_t i = 0; i < count; ++i) uvc_req_complete(reqs[i]);
         }
     }
 
@@ -636,21 +659,29 @@ public:
         return kIOReturnSuccess;
     }
 
-    bool waitPopBulkReq(QueuedReq &out) {
+    size_t waitPopBulkBatch(QueuedReq *out, size_t maxCount) {
         IOLockLock(qLock);
         for (;;) {
+            size_t popped = 0;
+            size_t dst = 0;
+            uint32_t batchCam = UINT32_MAX;
             for (size_t i = 0; i < qCount; ++i) {
-                if (queue[i].isBulk) {
-                    out = queue[i];
-                    for (size_t j = i + 1; j < qCount; ++j) queue[j - 1] = queue[j];
-                    --qCount;
-                    IOLockUnlock(qLock);
-                    return true;
+                if (queue[i].isBulk && popped < maxCount &&
+                    (batchCam == UINT32_MAX || queue[i].camIdx == batchCam)) {
+                    batchCam = queue[i].camIdx;
+                    out[popped++] = queue[i];
+                } else {
+                    queue[dst++] = queue[i];
                 }
+            }
+            qCount = dst;
+            if (popped > 0) {
+                IOLockUnlock(qLock);
+                return popped;
             }
             if (streamerStop) {
                 IOLockUnlock(qLock);
-                return false;
+                return 0;
             }
             AbsoluteTime dl{};
             clock_interval_to_deadline(kIdleCloseMs, kMillisecondScale, &dl);
@@ -662,7 +693,7 @@ public:
                 }
                 if (!hasBulk) {
                     IOLockUnlock(qLock);
-                    return false;
+                    return 0;
                 }
             }
         }
@@ -692,71 +723,86 @@ public:
         uint32_t framePts = 0;
 
         while (!streamerStop) {
-            QueuedReq qr{};
-            if (!waitPopBulkReq(qr)) break;
+            QueuedReq batch[kBulkBatchMax]{};
+            const size_t nBatch = waitPopBulkBatch(batch, kBulkBatchMax);
+            if (nBatch == 0) break;
 
-            if (openCam != qr.camIdx) {
-                const uint64_t nowNs = nowNanoseconds();
-                if (failedCam != qr.camIdx) failCount = 0;
-                if (failCount < kMaxStartRetries &&
-                    (failedCam != qr.camIdx || (nowNs - lastRetryNs) >= kRetryBackoffNs)) {
+            void *doneReqs[kBulkBatchMax]{};
+            size_t nDone = 0;
+
+            for (size_t b = 0; b < nBatch; ++b) {
+                QueuedReq &qr = batch[b];
+                if (openCam != qr.camIdx) {
+                    const uint64_t nowNs = nowNanoseconds();
+                    if (failedCam != qr.camIdx) failCount = 0;
+                    if (failCount < kMaxStartRetries &&
+                        (failedCam != qr.camIdx || (nowNs - lastRetryNs) >= kRetryBackoffNs)) {
+                        if (openCam < kCamCount) {
+                            qcom_camera_stop(openCam);
+                            gUvcStats.streamCloses++;
+                        }
+                        if (qcom_camera_start(qr.camIdx) == 0) {
+                            openCam = qr.camIdx;
+                            failedCam = UINT32_MAX;
+                            failCount = 0;
+                            gUvcStats.streamOpens++;
+                        } else {
+                            openCam = UINT32_MAX;
+                            failedCam = qr.camIdx;
+                            failCount++;
+                            lastRetryNs = nowNs;
+                        }
+                        frameOff = kFrameBytes;
+                        lastSeq = 0;
+                    }
+                }
+
+                if (frameOff >= kFrameBytes) {
+                    // Flush completed previous-frame chunks before blocking for the next hardware frame.
+                    if (nDone > 0) {
+                        completeReqBatchOnWorkLoop(doneReqs, nDone);
+                        nDone = 0;
+                    }
+                    bool gotReal = false;
                     if (openCam < kCamCount) {
-                        qcom_camera_stop(openCam);
-                        gUvcStats.streamCloses++;
+                        gotReal = (qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
+                                                         &lastSeq, kFrameWaitMs) >= 0);
                     }
-                    if (qcom_camera_start(qr.camIdx) == 0) {
-                        openCam = qr.camIdx;
-                        failedCam = UINT32_MAX;
-                        failCount = 0;
-                        gUvcStats.streamOpens++;
-                    } else {
-                        openCam = UINT32_MAX;
-                        failedCam = qr.camIdx;
-                        failCount++;
-                        lastRetryNs = nowNs;
+                    if (!gotReal) {
+                        fillNeutralBlackYuy2(yuy2Buf, kFrameBytes);
+                        IOSleep(33u); // pace fallback at ~30 fps
                     }
-                    frameOff = kFrameBytes;
-                    lastSeq = 0;
+                    frameOff = 0;
+                    fid ^= 1u;
+                    framePts = static_cast<uint32_t>((nowNanoseconds() / 1000ULL) * 48ULL);
                 }
-            }
 
-            if (frameOff >= kFrameBytes) {
-                bool gotReal = false;
-                if (openCam < kCamCount) {
-                    gotReal = (qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
-                                                     &lastSeq, kFrameWaitMs) >= 0);
+                IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
+                const uint32_t reqLen = uvc_req_get_io_length(qr.req);
+                bool isEof = false;
+                const uint32_t payload = sheng_uvc::computeChunkSize(frameOff, reqLen, &isEof);
+
+                uint8_t hdr[12]{};
+                const uint16_t sof = static_cast<uint16_t>((nowMicroframes() >> 3) & 0x7ffu);
+                sheng_uvc::buildPayloadHeader(hdr, fid, isEof, framePts, sof);
+
+                uint32_t xfer = 0;
+                if (buf && reqLen >= kHeaderBytes) {
+                    buf->writeBytes(0, hdr, kHeaderBytes);
+                    if (payload > 0) buf->writeBytes(kHeaderBytes, yuy2Buf + frameOff, payload);
+                    xfer = kHeaderBytes + payload;
                 }
-                if (!gotReal) {
-                    fillNeutralBlackYuy2(yuy2Buf, kFrameBytes);
-                    IOSleep(33u); // pace fallback at ~30 fps
-                }
-                frameOff = 0;
-                fid ^= 1u;
-                framePts = static_cast<uint32_t>((nowNanoseconds() / 1000ULL) * 48ULL);
+                frameOff += payload;
+                if (isEof) gUvcStats.bulkFramesSent++;
+
+                uvc_req_set_status(qr.req, kIOReturnSuccess);
+                uvc_req_set_bytes_transferred(qr.req, xfer);
+                uvc_req_set_timestamp(qr.req, mach_absolute_time());
+                doneReqs[nDone++] = qr.req;
             }
-
-            IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
-            const uint32_t reqLen = uvc_req_get_io_length(qr.req);
-            bool isEof = false;
-            const uint32_t payload = sheng_uvc::computeChunkSize(frameOff, reqLen, &isEof);
-
-            uint8_t hdr[12]{};
-            const uint16_t sof = static_cast<uint16_t>((nowMicroframes() >> 3) & 0x7ffu);
-            sheng_uvc::buildPayloadHeader(hdr, fid, isEof, framePts, sof);
-
-            uint32_t xfer = 0;
-            if (buf && reqLen >= kHeaderBytes) {
-                buf->writeBytes(0, hdr, kHeaderBytes);
-                if (payload > 0) buf->writeBytes(kHeaderBytes, yuy2Buf + frameOff, payload);
-                xfer = kHeaderBytes + payload;
+            if (nDone > 0) {
+                completeReqBatchOnWorkLoop(doneReqs, nDone);
             }
-            frameOff += payload;
-            if (isEof) gUvcStats.bulkFramesSent++;
-
-            uvc_req_set_status(qr.req, kIOReturnSuccess);
-            uvc_req_set_bytes_transferred(qr.req, xfer);
-            uvc_req_set_timestamp(qr.req, mach_absolute_time());
-            completeReqOnWorkLoop(qr.req);
         }
 
         if (openCam < kCamCount) {

@@ -1034,7 +1034,7 @@ static void yudi_cdsp_tick() {
         !__atomic_load_n(&gCdspStartReq, __ATOMIC_ACQUIRE)) {
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        if ((nowNs - gCdspAutoBaseNs) >= 22000000000ULL) {
+        if ((nowNs - gCdspAutoBaseNs) >= 12000000000ULL) {
             IOLog("[YUDI-CDSP] auto-start (cdsp=%u): launching Hexagon v69 CDSP NPU\n", gCdspAutoMode);
             __atomic_store_n(&gCdspStartReq, 1u, __ATOMIC_RELEASE);
         }
@@ -1106,6 +1106,8 @@ extern "C" int yudi_cdsp_rpc_open(const char *uri, uint32_t *out_handle, int32_t
         IOLockUnlock(gCdspRpcLock);
         return -22;
     }
+    /* Keep user RPC worker tid (101..108) distinct from background reverse-RPC listener tid=100! */
+    gCdspSyncMsg.tid = 101 + (int32_t)(seq & 7u);
     gCdspSyncExpectedCtx = gCdspSyncMsg.ctx;
     cleanToPoc(pageVa, QCOM_FASTRPC_PAGE_SIZE);
 
@@ -1159,6 +1161,8 @@ extern "C" int yudi_cdsp_rpc_invoke(uint32_t handle, uint32_t mid,
         IOLockUnlock(gCdspRpcLock);
         return -22;
     }
+    /* Keep user RPC worker tid (101..108) distinct from background reverse-RPC listener tid=100! */
+    gCdspSyncMsg.tid = 101 + (int32_t)(seq & 7u);
     gCdspSyncExpectedCtx = gCdspSyncMsg.ctx;
     cleanToPoc(pageVa, QCOM_FASTRPC_PAGE_SIZE);
 

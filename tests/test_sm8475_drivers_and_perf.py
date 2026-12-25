@@ -39,7 +39,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         parts = re.findall(r'"([^"]*)"', m.group(1))
         args = "".join(parts)
         self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
-        for req in ("panel-esd=1", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
+        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
             self.assertIn(req, args)
         self.assertNotIn("-v", args.split(), "pure graphical boot: no console text overlay on sleep/wake")
         self.assertNotIn("vc-text=1", args)
@@ -48,7 +48,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("gop-timed-present=0", bwp)
         self.assertIn("touch-split=1", bwp)
-        self.assertIn("dpu-vblank=1", bwp)
+        self.assertIn("dpu-vblank=0", bwp)
         self.assertIn("cdsp=1 cam=1", bwp)
         self.assertIn("adsp=2", bwp)
         self.assertIn("battery=1", bwp)
@@ -686,6 +686,150 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(tdp),
                  str(tdp / "YudiTrackpadMtFrame.c"), str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_ultimate_volume_camera_isp_cdsp_and_tuning(self) -> None:
+        # 1. Physical Volume key SM8475 PDC v2.7 crash fix + 16K PAGE_SIZE alignment + read-only sleep check
+        btn = (REPO / "scripts/yudi_patches/buttons.py").read_text(encoding="utf-8")
+        self.assertIn("#include <mach/vm_param.h>", btn)
+        self.assertIn("static_cast<uint64_t>(PAGE_SIZE) - 1ull", btn)
+        self.assertIn("~(1u << (kPdcPin % 32))", btn)
+        self.assertIn("20ull * NSEC_PER_MSEC", btn)
+        self.assertIn("br_read8(gObs.va, &gArb, gPon, kRtSts, &rt)", btn)
+
+        # 2. Camera lock-free 10-bit Color ISP + batch UVC Bulk-IN + direct GIC SPI wake + hardware AE
+        cam = (REPO / "scripts/yudi_patches/camera.py").read_text(encoding="utf-8")
+        self.assertIn("YudiCamIsp.c", cam)
+        self.assertIn("[YUDI-CAM-ISP]", cam)
+        self.assertIn("if (gCam.irqAttached[idx])", cam)
+        self.assertIn("qcom_cam_sensor_set_exposure(&gCam.pipe.ops, d->id, exp)", cam)
+        uvc = (REPO / "package/ShengVirtualUvc.cpp").read_text(encoding="utf-8")
+        self.assertIn("kBulkBatchMax = 8", uvc)
+        self.assertIn("completeReqBatchOnWorkLoop", uvc)
+        cam_bld = (REPO / "scripts/build-qcom-camera.py").read_text(encoding="utf-8")
+        self.assertIn("'-O2' if source.stem == 'QcomCamIsp' else '-Oz'", cam_bld)
+
+        # 3. Hexagon CDSP NPU distinct worker tid pool (101..108, avoids colliding with listener tid=100)
+        cdsp = (REPO / "package/YudiCdsp.h").read_text(encoding="utf-8")
+        self.assertIn("gCdspSyncMsg.tid = 101 + (int32_t)(seq & 7u);", cdsp)
+        self.assertIn("12000000000ULL", cdsp)
+
+        # 4. Boot/RAM/GPU-drag tuning + shader prewarm assets
+        pol = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertIn("dpu-vblank=0", pol)
+        self.assertIn("gpu-dcvs-display-top=1", pol)
+        self.assertIn("gpu-dcvs-active-min=7", pol)
+        self.assertIn("com.apple.siri.SiriAUSP", pol)
+        self.assertIn("com.apple.GamePolicyAgent", pol)
+        self.assertIn("com.apple.diagnosticd", pol)
+        self.assertTrue((REPO / "tools/tuning/yudi-prewarm.sh").is_file())
+        self.assertTrue((REPO / "tools/tuning/com.yudi.prewarm.plist").is_file())
+
+        # 5. Real compiled C unit test for package/YudiCamIsp.c (vivid RGB, neutral gray, overexposure guard, NV12/YUY2)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            (tdp / "QcomCamIsp.h").write_text(
+                "#ifndef QCOM_CAM_ISP_H\n#define QCOM_CAM_ISP_H\n"
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                "#define QCOM_CAM_RO_DATA\n"
+                "typedef enum { QCOM_CAM_BAYER_RGGB=0, QCOM_CAM_BAYER_GRBG=1, QCOM_CAM_BAYER_GBRG=2, QCOM_CAM_BAYER_BGGR=3 } QcomCamBayerFmt;\n"
+                "size_t qcom_cam_nv12_bytes(uint32_t w, uint32_t h);\n"
+                "size_t qcom_cam_yuy2_bytes(uint32_t w, uint32_t h);\n"
+                "uint8_t qcom_cam_raw10_px8(const uint8_t *row, uint32_t x);\n"
+                "uint16_t qcom_cam_raw10_px10(const uint8_t *row, uint32_t x);\n"
+                "void qcom_cam_raw10_pack4(uint8_t out[5], uint16_t p0, uint16_t p1, uint16_t p2, uint16_t p3);\n"
+                "int qcom_cam_debayer_raw10_to_nv12(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, QcomCamBayerFmt fmt, uint8_t *dst, uint32_t dw, uint32_t dh);\n"
+                "int qcom_cam_debayer_raw10_to_yuy2(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, QcomCamBayerFmt fmt, uint8_t *dst, uint32_t dw, uint32_t dh);\n"
+                "const uint8_t *qcom_cam_gamma_lut(void);\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            src = tdp / "test_cam_isp.c"
+            exe = tdp / "test_cam_isp"
+            src.write_text(
+                r'''
+                #include <assert.h>
+                #include <stdlib.h>
+                #include <string.h>
+                #include "QcomCamIsp.h"
+
+                typedef struct {
+                    uint32_t avg_r, avg_g, avg_b, gain_r, gain_g, gain_b;
+                    uint16_t raw_quad[4], raw_row4[8];
+                    uint32_t chroma_dev;
+                } YudiCamIspStats;
+                extern volatile YudiCamIspStats yudi_cam_isp_stats;
+
+                static void fill_solid(uint8_t *raw, uint32_t w, uint32_t h, uint32_t s, uint16_t r, uint16_t g, uint16_t b) {
+                    for (uint32_t y = 0; y < h; y++) {
+                        uint8_t *row = raw + (size_t)y * s;
+                        for (uint32_t x = 0; x < w; x += 4) {
+                            uint16_t px[4];
+                            for (int k = 0; k < 4; k++) {
+                                uint32_t xx = x + (uint32_t)k;
+                                int is_r = ((y & 1U) == 1U) && ((xx & 1U) == 0U);
+                                int is_b = ((y & 1U) == 0U) && ((xx & 1U) == 1U);
+                                px[k] = (uint16_t)(64U + (is_r ? r : (is_b ? b : g)));
+                            }
+                            qcom_cam_raw10_pack4(row + (x >> 2) * 5U, px[0], px[1], px[2], px[3]);
+                        }
+                    }
+                }
+
+                int main(void) {
+                    const uint32_t rw = 128, rh = 64, rs = 160, dw = 64, dh = 32;
+                    uint8_t raw[64 * 160];
+                    uint8_t yuy2[32 * 64 * 2];
+                    uint8_t nv12[32 * 64 * 3 / 2];
+
+                    assert(qcom_cam_yuy2_bytes(1280, 720) == 1843200U);
+                    assert(qcom_cam_nv12_bytes(1280, 720) == 1382400U);
+                    assert(qcom_cam_debayer_raw10_to_yuy2(NULL, rw, rh, rs, QCOM_CAM_BAYER_GBRG, yuy2, dw, dh) == -1);
+                    assert(qcom_cam_debayer_raw10_to_yuy2(raw, rw, rh, 100, QCOM_CAM_BAYER_GBRG, yuy2, dw, dh) == -2);
+
+                    /* 1. Neutral gray must yield U == 128, V == 128 */
+                    fill_solid(raw, rw, rh, rs, 250, 250, 250);
+                    assert(qcom_cam_debayer_raw10_to_yuy2(raw, rw, rh, rs, QCOM_CAM_BAYER_GBRG, yuy2, dw, dh) == 0);
+                    const uint8_t *gp = yuy2 + (size_t)(dh / 2) * dw * 2 + ((dw / 2) & ~1U) * 2;
+                    assert(abs((int)gp[1] - 128) <= 2 && abs((int)gp[3] - 128) <= 2);
+
+                    /* 2. All-clipped overexposed scene must report high avg_g (>= 900) so AE lowers exposure */
+                    fill_solid(raw, rw, rh, rs, 955, 955, 955);
+                    assert(qcom_cam_debayer_raw10_to_yuy2(raw, rw, rh, rs, QCOM_CAM_BAYER_GBRG, yuy2, dw, dh) == 0);
+                    assert(yudi_cam_isp_stats.avg_g >= 900U);
+
+                    /* 3. Color bars (Red/Green/Blue) must produce vivid chroma separation + NV12 OK */
+                    for (uint32_t y = 0; y < rh; y++) {
+                        uint8_t *row = raw + (size_t)y * rs;
+                        for (uint32_t x = 0; x < rw; x += 4) {
+                            uint16_t px[4];
+                            for (int k = 0; k < 4; k++) {
+                                uint32_t xx = x + (uint32_t)k;
+                                int is_r = ((y & 1U) == 1U) && ((xx & 1U) == 0U);
+                                int is_b = ((y & 1U) == 0U) && ((xx & 1U) == 1U);
+                                uint16_t r = 550, g = 140, b = 140;
+                                if (xx >= rw / 3 && xx < 2 * rw / 3) { r = 140; g = 550; b = 140; }
+                                else if (xx >= 2 * rw / 3) { r = 140; g = 140; b = 550; }
+                                px[k] = (uint16_t)(64U + (is_r ? r : (is_b ? b : g)));
+                            }
+                            qcom_cam_raw10_pack4(row + (x >> 2) * 5U, px[0], px[1], px[2], px[3]);
+                        }
+                    }
+                    assert(qcom_cam_debayer_raw10_to_yuy2(raw, rw, rh, rs, QCOM_CAM_BAYER_GBRG, yuy2, dw, dh) == 0);
+                    assert(qcom_cam_debayer_raw10_to_nv12(raw, rw, rh, rs, QCOM_CAM_BAYER_GBRG, nv12, dw, dh) == 0);
+                    const uint8_t *rp = yuy2 + (size_t)(dh / 2) * dw * 2 + ((dw / 6) & ~1U) * 2;
+                    const uint8_t *bp = yuy2 + (size_t)(dh / 2) * dw * 2 + ((dw * 5 / 6) & ~1U) * 2;
+                    assert(rp[3] >= 180U && bp[1] >= 180U && yudi_cam_isp_stats.chroma_dev >= 200U);
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(tdp),
+                 str(REPO / "package/YudiCamIsp.c"), str(src), "-o", str(exe)],
                 check=True,
             )
             subprocess.run([str(exe)], check=True)

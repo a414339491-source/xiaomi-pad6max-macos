@@ -551,7 +551,7 @@ static void slpiCopyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t n
 }
 
 static void slpiBringUp() {
-    IOLog("[YUDI-SLPI] 1:smem_part(0,3)\n"); IOSleep(20);
+    IOLog("[YUDI-SLPI] 1:smem_part(0,3)\n");
     if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSlpiRemotePid, &gSlpiPart)) {
         slpiFail(1, -2);
         slpiNote("err: ", "no SMEM (0,3) partition");
@@ -559,7 +559,7 @@ static void slpiBringUp() {
     }
     native_slpi_stats[0] = 1;
 
-    IOLog("[YUDI-SLPI] 2:open modem:slpi\n"); IOSleep(20);
+    IOLog("[YUDI-SLPI] 2:open modem:slpi\n");
     gSlpiImage = {};
     int rc = openImage(gSlpiImage, "modem:slpi");
     if (rc) {
@@ -570,7 +570,7 @@ static void slpiBringUp() {
     native_slpi_stats[4] = (int32_t)(gSlpiImage.size >> 10);
     native_slpi_stats[0] = 2;
 
-    IOLog("[YUDI-SLPI] 3:smp2p fw_kb=%d reloc=%d segs=%u\n", native_slpi_stats[4], gSlpiImage.mdt.relocatable, gSlpiImage.mdt.count); IOSleep(20);
+    IOLog("[YUDI-SLPI] 3:smp2p fw_kb=%d reloc=%d segs=%u\n", native_slpi_stats[4], gSlpiImage.mdt.relocatable, gSlpiImage.mdt.count);
     slpiServiceSmp2p();
     if (gSlpiSlave != 0u) {
         (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
@@ -591,7 +591,7 @@ static void slpiBringUp() {
     slpiKickSmp2p();
     native_slpi_stats[0] = 3;
 
-    IOLog("[YUDI-SLPI] 4:rails\n"); IOSleep(20);
+    IOLog("[YUDI-SLPI] 4:rails\n");
     /* Proxy cx/mx rails (same phandles 0x93/0x94 as ADSP; gLcx/gLmx already resolved). */
     if (gLcx.address && gLmx.address) {
         uint32_t lcx = 0, lmx = 0;
@@ -607,7 +607,6 @@ static void slpiBringUp() {
           (unsigned long long)gSlpiImage.mdt.max_address,
           (unsigned long long)qcom_mdt_span(&gSlpiImage.mdt),
           gSlpiImage.mdt.hash);
-    IOSleep(25);
 
     const uint64_t metaBytes = qcom_mdt_metadata_size(&gSlpiImage.mdt);
     gSlpiImage.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -623,10 +622,8 @@ static void slpiBringUp() {
     cleanToPoc(metaVa, metaBytes);
     const uint64_t metaPhys = gSlpiImage.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     IOLog("[YUDI-SLPI] 5b:PAS_INIT_IMAGE(12, phys=0x%llx)\n", (unsigned long long)metaPhys);
-    IOSleep(25);
     const ScmResult srInit = scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), kPasSlpi, metaPhys, 0);
     IOLog("[YUDI-SLPI] 5b:rc x0=%lld x1=0x%llx\n", (long long)srInit.x0, (unsigned long long)srInit.x1);
-    IOSleep(25);
     if (!scmOk(srInit)) {
         release(gSlpiImage);
         slpiFail(5, (int)(srInit.x0 ? srInit.x0 : (int64_t)srInit.x1));
@@ -637,10 +634,8 @@ static void slpiBringUp() {
     if (gSlpiImage.mdt.relocatable) {
         IOLog("[YUDI-SLPI] 5c:PAS_MEM_SETUP(12, 0x%llx, span=0x%llx)\n",
               (unsigned long long)kSlpiBase, (unsigned long long)slpiSpan);
-        IOSleep(25);
         const ScmResult srMem = scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), kPasSlpi, kSlpiBase, slpiSpan);
         IOLog("[YUDI-SLPI] 5c:rc x0=%lld x1=0x%llx\n", (long long)srMem.x0, (unsigned long long)srMem.x1);
-        IOSleep(25);
         if (!scmOk(srMem)) {
             (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasSlpi, 0, 0);
             release(gSlpiImage);

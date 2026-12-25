@@ -406,7 +406,7 @@ KBP_REPLS = [
      '}',
      'void keyboardThread(void *, wait_result_t) {\n'
      '    thread_set_thread_name(current_thread(), "keyboard");\n'
-     '    unsigned delayMs = 6000, stopStage = 99;\n'
+     '    unsigned delayMs = 2000, stopStage = 99;\n'
      '    PE_parse_boot_argn("keyboard-delay-ms", &delayMs, sizeof delayMs);\n'
      '    PE_parse_boot_argn("keyboard-stop", &stopStage, sizeof stopStage);\n'
      '    if (delayMs > 30000) delayMs = 30000;\n'
