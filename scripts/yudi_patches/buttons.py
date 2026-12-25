@@ -88,6 +88,7 @@ BTN_REPLS = [
         '    // (0x20700) triggered TZ XPU aborts / unmaskable hard-IRQ storms on physical volume press.\n'
         '    (void)&armPeripheral;\n'
         '    (void)&buttonsIrq;\n'
+        '    (void)kSpi;\n'
         '    const uint32_t pdcVersion = gPdc.va[kPdcVersion / 4];\n'
         '    native_buttons_stats[7] = (int32_t)pdcVersion;\n'
         '    if (pdcVersion >= 0x30200) {\n'
