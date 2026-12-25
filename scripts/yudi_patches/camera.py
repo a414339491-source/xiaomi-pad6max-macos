@@ -1095,6 +1095,16 @@ CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
         "        /* Optional rear depth SC202CS probe on CCI1 M0 (non-fatal) */\n"
         "        p->depth_err    = qcom_cam_sensor_probe(&p->ops, QCOM_CAM_REAR_DEPTH, &p->depth_chip_id);\n"
         "        p->depth_probed = (p->depth_err == 0U) ? 1U : 0U;\n"
+        "    }\n"
+        "    /* Pre-configure static apps-smmu camera IFE bypass SMRs at probe time (T+5s)\n"
+        "     * BEFORE Hexagon v69 CDSP starts (T+35s) so runtime camera open/close never\n"
+        "     * mutates apps-smmu SMRs while CDSP DMA is live. */\n"
+        "    {\n"
+        "        uint32_t cb = 0xFFFFFFFFU;\n"
+        "        if (qcom_cam_smmu_ensure_bypass(&p->ops, &cb) == 0) {\n"
+        "            p->smmu_cb = cb;\n"
+        "            p->bringup.smmu_cb = cb;\n"
+        "        }\n"
         "    }",
     ),
 ]
