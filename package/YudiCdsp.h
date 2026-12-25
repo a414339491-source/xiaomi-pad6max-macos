@@ -8,12 +8,12 @@
  *   - SMP2P items  : IN = 94 (0x5e), OUT = 432 (0x1b0), crash reason global SMEM = 601
  *   - IPCC Client  : 6 (QCOM_IPCC_CLIENT_CDSP, signals SMP2P=2, GLINK_QMP=0, polled at 0x0ed18000)
  *   - RPMh Rails   : cx.lvl (0x180) + mxc.lvl (0x180) (+ optional nsp.lvl 0x180) via Active TCS 4
- *   - Apps SMMU    : 0x15000000
+ *   - Apps SMMU    : 0x15000000 (SM8475 EL1-safe context banks 21..23 < 24, SMRs < 120)
  *       * compute_cb1 (sid_idx=1): SIDs {0x1001,0x1021,0x1401,0x1421,0x2161,0x2561} -> shared EL1
- *         VA64 bypass bank (<28) covering <4 GiB low-DRAM 0xFB200000..0xFB2A0000
- *       * compute_cb2 (sid_idx=2): SIDs {0x1002,0x1022,0x1402,0x1422,0x2162,0x2562} -> dedicated
- *         Stage-1 4K page-table bank (<28) mapping 32-bit IOVA [0x80000000..0x84000000) (64 MiB)
- *         zero-copy to arbitrary 64-bit XNU IOBufferMemoryDescriptor tensor pages.
+ *         VA64 bypass bank 22 (<24) covering <4 GiB low-DRAM 0xFB200000..0xFB250000
+ *       * compute_cb2 (sid_idx=2): SIDs {0x1002,0x1022,0x1402,0x1422,0x2162,0x2562} -> shared EL1
+ *         VA64 bypass bank 22 (<24) mapping 16 MiB zero-copy <4 GiB DXE Heap tensor pool
+ *         [0xFA000000..0xFB000000) directly into userspace via IODeviceMemory::withRange.
  */
 #ifndef YUDI_CDSP_H
 #define YUDI_CDSP_H
@@ -59,18 +59,19 @@ constexpr uint16_t kCdspCb1Sids[6] = { 0x1001u, 0x1021u, 0x1401u, 0x1421u, 0x216
 constexpr uint16_t kCdspCb2Sids[6] = { 0x1002u, 0x1022u, 0x1402u, 0x1422u, 0x2162u, 0x2562u };
 
 /* Dedicated <4 GiB low-DRAM window inside UEFI DXE Heap (0xF8000000..0xFFC00000):
+ *   0xF8000000..0xF9F38000 = QcomCamera ping-pong DMA (2 x 11.22 MiB)
+ *   0xFA000000..0xFB000000 = YudiCdsp zero-copy userspace/NPU tensor pool (16 MiB = 4096 x 4K pages)
  *   0xFB000000 = YudiAudioProbe (64 KiB)
  *   0xFB100000 = YudiSlpiFastrpc (320 KiB)
  *   0xFB200000 = YudiCdsp control/sync-RPC DMA (64 KiB: page0=init, page1=sync user RPC)
  *   0xFB210000 = YudiCdsp reverse-RPC listener heap (256 KiB) */
-constexpr uint64_t kCdspLowDmaPa   = 0xfb200000ULL;
-constexpr size_t   kCdspLowDmaSz   = 0x00010000u;
-constexpr uint64_t kCdspLowHeapPa  = 0xfb210000ULL;
-constexpr size_t   kCdspLowHeapSz  = 0x00040000u;
-
-/* Stage-1 compute_cb2 32-bit IOVA tensor aperture: [0x80000000..0x84000000) = 64 MiB (16384 x 4K pages) */
-constexpr uint32_t kCdspCb2L2Count = 32u;                    /* 32 x 2 MiB = 64 MiB */
-constexpr uint32_t kCdspCb2Pages   = kCdspCb2L2Count * 512u; /* 16384 x 4 KiB */
+constexpr uint64_t kCdspTensorPoolPa = 0xfa000000ULL;
+constexpr uint32_t kCdspTensorPoolSz = 0x01000000u; /* 16 MiB */
+constexpr uint32_t kCdspTensorPages  = kCdspTensorPoolSz / 4096u; /* 4096 x 4 KiB */
+constexpr uint64_t kCdspLowDmaPa     = 0xfb200000ULL;
+constexpr size_t   kCdspLowDmaSz     = 0x00010000u;
+constexpr uint64_t kCdspLowHeapPa    = 0xfb210000ULL;
+constexpr size_t   kCdspLowHeapSz    = 0x00040000u;
 
 struct CdspDmaWindow {
     IOMemoryMap *map = nullptr;
@@ -80,11 +81,15 @@ struct CdspDmaWindow {
 };
 
 struct CdspTensorSlot {
-    bool                      used = false;
-    uint32_t                  firstPage = 0;
-    uint32_t                  pageCount = 0;
-    uint64_t                  fullIova = 0;
-    IOBufferMemoryDescriptor *desc = nullptr;
+    bool                 used = false;
+    uint32_t             firstPage = 0;
+    uint32_t             pageCount = 0;
+    uint32_t             bytes = 0;
+    uint64_t             pa = 0;
+    uint64_t             fullIova = 0;
+    IOMemoryDescriptor  *desc = nullptr;
+    IOMemoryMap         *kmap = nullptr;
+    uint8_t             *kva  = nullptr;
 };
 
 static volatile uint32_t   gCdspStartReq = 0;
@@ -127,16 +132,10 @@ static uint64_t            gCdspSyncExpectedCtx = 0;
 static volatile int32_t    gCdspSyncRv = -1;
 static uint32_t            gCdspSyncSeq = 0x100u;
 
-/* Stage-1 compute_cb2 page tables (L1 4KB + L2 4KB + 32x L3 4KB = 34 x 4KB = 136 KiB) */
-static IOBufferMemoryDescriptor *gCdspPtDesc = nullptr;
-static uint64_t           *gCdspL1 = nullptr;
-static uint64_t           *gCdspL2 = nullptr;
-static uint64_t           *gCdspL3 = nullptr;
-static uint64_t            gCdspPtPa = 0;
+/* Shared EL1 VA64 bypass bank (bank 22) + 16 MiB <4 GiB zero-copy tensor pool state */
 static int32_t             gCdspCb1Bank = -1;
 static int32_t             gCdspCb2Bank = -1;
-static uint32_t            gCdspSmmuPages = 0;
-static uint8_t             gCdspPageBitmap[kCdspCb2Pages / 8u];
+static uint8_t             gCdspPageBitmap[kCdspTensorPages / 8u];
 static CdspTensorSlot      gCdspTensors[YUDI_CDSP_MAX_TENSORS];
 
 static void cdspNote(const char *prefix, const char *txt) {
@@ -163,12 +162,12 @@ static volatile uint8_t *cdspItem(uint16_t id, uint32_t *size) {
         if (size) *size = bytes;
         return gSmemW.va + at;
     }
-    /* Legacy fixed/dynamic SMEM header table fallback (e.g. smp2p-cdsp IN = 94 < 128) */
+    /* Legacy fixed/dynamic SMEM header table fallback (offsetof(struct smem_header, toc) == 0xd0, e.g. smp2p-cdsp IN = 94 < 128) */
     if (id < 512u && gSmemW.va) {
-        const uint32_t e = 0xccu + 16u * static_cast<uint32_t>(id);
+        const uint32_t e = 0xd0u + 16u * static_cast<uint32_t>(id);
         const volatile uint32_t *hdr = reinterpret_cast<const volatile uint32_t *>(gSmemW.va + e);
         const uint32_t alloc = hdr[0], off = hdr[1], sz = hdr[2];
-        if (alloc != 0u && sz > 0u && off >= (0xccu + 512u * 16u) &&
+        if (alloc != 0u && sz > 0u && off >= (0xd0u + 512u * 16u) &&
             off <= gSmem.size && sz <= gSmem.size - off) {
             if (size) *size = sz;
             return gSmemW.va + off;
@@ -258,7 +257,9 @@ static bool cdspProgramStreamsToBank(Window &smmuW, unsigned count, uint32_t ban
         const uint16_t sid = sids[k];
         unsigned freeSlot = 0xffffffffu;
         bool already = false;
-        for (unsigned i = 0; i < count; ++i) {
+        /* Scan top-down so newly allocated SMRs stay in high slots (119..96), leaving low firmware SMRs untouched. */
+        for (unsigned n = count; n > 0u; --n) {
+            const unsigned i = n - 1u;
             const uint32_t smr = cdspSmmuRd(smmuW, 0x800u + 4u * i);
             if (!(smr & 0x80000000u)) {
                 if (freeSlot == 0xffffffffu) freeSlot = i;
@@ -267,14 +268,18 @@ static bool cdspProgramStreamsToBank(Window &smmuW, unsigned count, uint32_t ban
             const uint32_t mask = (smr >> 16) & 0x7fffu;
             if (((smr ^ sid) & 0x7fffu & ~mask) == 0u) {
                 const uint32_t s2cr = cdspSmmuRd(smmuW, 0xc00u + 4u * i);
-                if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) == bank) {
+                const uint32_t s2type = (s2cr >> 16) & 3u;
+                if (s2type == 0u && (s2cr & 0xffu) == bank) {
                     already = true;
                     break;
                 }
-                /* Re-point firmware bypassed/fault SMR to our EL1 bank if unmasked */
-                if (mask == 0u) {
-                    freeSlot = i;
-                    break;
+                /* Re-point firmware bypassed/fault SMR to our EL1 bypass bank if unmasked or matching compute-cb mask */
+                if (s2type != 0u && (mask == 0u || (mask & ~0x0420u) == 0u)) {
+                    cdspSmmuWr(smmuW, 0xc00u + 4u * i, bank);
+                    if (cdspSmmuRd(smmuW, 0xc00u + 4u * i) == bank) {
+                        already = true;
+                        break;
+                    }
                 }
                 return false;
             }
@@ -291,35 +296,13 @@ static bool cdspProgramStreamsToBank(Window &smmuW, unsigned count, uint32_t ban
     return true;
 }
 
-/* Configure SM8475 apps-smmu@15000000 strictly within EL1-safe banks 21..27 (< 28):
- *   1. compute_cb1 (sid_idx=1) -> shared VA64 bypass bank
- *   2. compute_cb2 (sid_idx=2) -> dedicated Stage-1 4K page-table bank (64 MiB tensor aperture) */
+/* Configure SM8475 apps-smmu@15000000 strictly within EL1-safe banks 21..23 (< 24):
+ *   Maps BOTH compute_cb1 (sid_idx=1) and compute_cb2 (sid_idx=2) to the shared VA64 bypass
+ *   bank (bank 22), covering 0xFA000000..0xFB000000 (16 MiB zero-copy tensor pool) and
+ *   0xFB200000..0xFB250000 (FastRPC control + listener DMA) with zero TZ XPU traps. */
 static bool cdspSetupSmmu() {
-    if (!gCdspPtDesc) {
-        const size_t ptBytes = (2u + kCdspCb2L2Count) * 4096u; /* L1 + L2 + 32xL3 = 136 KiB */
-        gCdspPtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task,
-            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
-            ptBytes, 0x0000000fffffffffull /* 36-bit PA */);
-        if (!gCdspPtDesc || gCdspPtDesc->prepare() != kIOReturnSuccess) {
-            OSSafeReleaseNULL(gCdspPtDesc);
-            return false;
-        }
-        uint8_t *ptVa = static_cast<uint8_t *>(gCdspPtDesc->getBytesNoCopy());
-        gCdspPtPa = gCdspPtDesc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-        if (!ptVa || !gCdspPtPa || (gCdspPtPa & 0xfffULL) != 0ULL) return false;
-        bzero(ptVa, ptBytes);
-        gCdspL1 = reinterpret_cast<uint64_t *>(ptVa);
-        gCdspL2 = reinterpret_cast<uint64_t *>(ptVa + 4096u);
-        gCdspL3 = reinterpret_cast<uint64_t *>(ptVa + 8192u);
-        const uint64_t l2Pa = gCdspPtPa + 4096ULL;
-        const uint64_t l3BasePa = gCdspPtPa + 8192ULL;
-        /* T0SZ = 28 (36-bit IAS): L1[2] covers IOVA [0x80000000..0xC0000000) */
-        gCdspL1[2] = (l2Pa & ~0xfffULL) | 3ULL;
-        for (uint32_t j = 0; j < kCdspCb2L2Count; ++j) {
-            gCdspL2[j] = ((l3BasePa + (uint64_t)j * 4096ULL) & ~0xfffULL) | 3ULL;
-        }
-        cleanToPoc(ptVa, ptBytes);
+    if (gCdspCb1Bank >= 21 && gCdspCb1Bank < 24 && gCdspCb2Bank >= 21 && gCdspCb2Bank < 24) {
+        return true;
     }
 
     Window smmuW = {};
@@ -335,12 +318,11 @@ static bool cdspSetupSmmu() {
 
     const uint32_t idr0 = cdspSmmuRd(smmuW, 0x20u);
     const uint32_t idr1 = cdspSmmuRd(smmuW, 0x24u);
-    const uint32_t idr2 = cdspSmmuRd(smmuW, 0x28u);
     unsigned count = idr0 & 255u;
     if (count > 120u) count = 120u; /* SM8475 EL1 SMR cap */
     const unsigned banks = idr1 & 255u;
     const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    bool ok = !((idr1 >> 31) || !count || banks < 24u || pages > 128u || (pages + 28u) * 4096u > kCdspSmmuSize);
+    bool ok = !((idr1 >> 31) || !count || banks < 24u || pages > 128u || (pages + 24u) * 4096u > kCdspSmmuSize);
 
     uint64_t usedBanks = 0;
     if (ok) {
@@ -355,12 +337,11 @@ static bool cdspSetupSmmu() {
         }
     }
 
-    /* 1. Pick or initialize shared VA64 bypass bank in 21..27 (< 28) for compute_cb1 */
+    /* Pick or initialize shared VA64 bypass bank strictly in 21..23 (< 24) */
     uint32_t bypassBank = 0xffffffffu;
     if (ok) {
-        const unsigned maxB = banks < 28u ? banks : 28u;
+        const unsigned maxB = banks < 24u ? banks : 24u;
         for (unsigned b = 21u; b < maxB; ++b) {
-            if (!((usedBanks >> b) & 1ULL)) continue;
             const uint32_t s0 = cdspSmmuRd(smmuW, (pages + b) * 4096u);
             const uint32_t c0 = cdspSmmuRd(smmuW, 0x1000u + 4u * b);
             const uint32_t a0 = cdspSmmuRd(smmuW, 0x1800u + 4u * b);
@@ -381,85 +362,28 @@ static bool cdspSetupSmmu() {
                     cdspSmmuRd(smmuW, 0x1800u + 4u * b) == 1u &&
                     cdspSmmuRd(smmuW, 0x1000u + 4u * b) == 0x10000u) {
                     bypassBank = b;
-                    usedBanks |= (1ULL << b);
                     break;
                 }
             }
         }
         ok = (bypassBank != 0xffffffffu) &&
-             cdspProgramStreamsToBank(smmuW, count, bypassBank, kCdspCb1Sids, 6u);
-    }
-
-    /* 2. Pick a free bank in 21..27 (< 28) for compute_cb2 Stage-1 translation */
-    uint32_t stage1Bank = (gCdspCb2Bank >= 21 && gCdspCb2Bank < 28) ? (uint32_t)gCdspCb2Bank : 0xffffffffu;
-    if (ok && stage1Bank == 0xffffffffu) {
-        const unsigned maxB = banks < 28u ? banks : 28u;
-        for (unsigned b = 21u; b < maxB; ++b) {
-            if (b == bypassBank || ((usedBanks >> b) & 1ULL)) continue;
-            if (cdspSmmuRd(smmuW, (pages + b) * 4096u) & 1u) continue;
-            stage1Bank = b;
-            break;
-        }
-    }
-    if (ok && stage1Bank != 0xffffffffu) {
-        const uint32_t cbOff = (pages + stage1Bank) * 4096u;
-        const uint32_t oasCode = (idr2 >> 4) & 0xfu;
-        const uint32_t paSize = oasCode < 5u ? oasCode : 5u;
-        cdspSmmuWr(smmuW, cbOff + 0x00u, 0u);
-        cdspSmmuWr(smmuW, 0x1800u + 4u * stage1Bank, 1u);       /* CBA2R = VA64 */
-        cdspSmmuWr(smmuW, 0x1000u + 4u * stage1Bank, 0x10000u); /* CBAR = S1_TRANS_S2_BYPASS */
-        cdspSmmuWr(smmuW, cbOff + 0x10u, paSize | (7u << 15));  /* TCR2 */
-        cdspSmmuWr(smmuW, cbOff + 0x30u, 28u | (1u << 23));     /* TCR: T0SZ=28 (36-bit), EPD1=1 */
-        cdspSmmuWr(smmuW, cbOff + 0x20u, (uint32_t)gCdspPtPa);
-        cdspSmmuWr(smmuW, cbOff + 0x24u, (uint32_t)(gCdspPtPa >> 32));
-        cdspSmmuWr(smmuW, cbOff + 0x28u, 0u);
-        cdspSmmuWr(smmuW, cbOff + 0x2cu, 0u);
-        cdspSmmuWr(smmuW, cbOff + 0x38u, 0x44u);                /* MAIR0 attr0 = Normal-NC */
-        cdspSmmuWr(smmuW, cbOff + 0x3cu, 0u);
-        cdspSmmuWr(smmuW, cbOff + 0x618u, 0u);                  /* TLBIALL */
-        cdspSmmuWr(smmuW, cbOff + 0x7f0u, 0u);                  /* TLBSYNC */
-        for (unsigned i = 0; i < 1000u && (cdspSmmuRd(smmuW, cbOff + 0x7f4u) & 1u); ++i) IODelay(5);
-        cdspSmmuWr(smmuW, cbOff + 0x58u, cdspSmmuRd(smmuW, cbOff + 0x58u)); /* clear FSR */
-        cdspSmmuWr(smmuW, cbOff + 0x00u, 1u | (1u << 5));       /* SCTLR: M=1, CFRE=1 */
-        if (!cdspProgramStreamsToBank(smmuW, count, stage1Bank, kCdspCb2Sids, 6u)) {
-            stage1Bank = 0xffffffffu;
-        }
+             cdspProgramStreamsToBank(smmuW, count, bypassBank, kCdspCb1Sids, 6u) &&
+             cdspProgramStreamsToBank(smmuW, count, bypassBank, kCdspCb2Sids, 6u);
     }
 
     if (ok) {
         cdspSmmuWr(smmuW, 0x070u, 0u); /* Global TLBIALLNSNH */
         for (unsigned i = 0; i < 200u && (cdspSmmuRd(smmuW, 0x074u) & 1u); ++i) IODelay(5);
         gCdspCb1Bank = (int32_t)bypassBank;
-        gCdspCb2Bank = (stage1Bank != 0xffffffffu) ? (int32_t)stage1Bank : -1;
-        gCdspSmmuPages = pages;
+        gCdspCb2Bank = (int32_t)bypassBank;
         native_cdsp_stats[8] = gCdspCb1Bank;
         native_cdsp_stats[9] = gCdspCb2Bank;
-        IOLog("[YUDI-CDSP] SMMU ready cb1_bypass=%d cb2_stage1=%d\n", gCdspCb1Bank, gCdspCb2Bank);
+        IOLog("[YUDI-CDSP] SMMU ready cb1_bypass=%d cb2_bypass=%d\n", gCdspCb1Bank, gCdspCb2Bank);
     }
 
     if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
     unmap(smmuW);
     return ok;
-}
-
-static void cdspTlbSyncCb2() {
-    if (gCdspCb2Bank < 21 || gCdspCb2Bank >= 28 || !gCdspSmmuPages) return;
-    Window smmuW = {};
-    if (!mapWindow(smmuW, kCdspSmmuBase, kCdspSmmuSize, kIOMapInhibitCache)) return;
-    bool locked = false;
-    for (unsigned w = 0; w < 200 && !locked; ++w) {
-        if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { locked = true; break; }
-        if (sm8550_apps_smmu_lock()) { locked = true; break; }
-        IOSleep(1);
-    }
-    if (locked) {
-        const uint32_t cbOff = (gCdspSmmuPages + (uint32_t)gCdspCb2Bank) * 4096u;
-        cdspSmmuWr(smmuW, cbOff + 0x618u, 0u);
-        cdspSmmuWr(smmuW, cbOff + 0x7f0u, 0u);
-        for (unsigned i = 0; i < 1000u && (cdspSmmuRd(smmuW, cbOff + 0x7f4u) & 1u); ++i) IODelay(5);
-        if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
-    }
-    unmap(smmuW);
 }
 
 /* Reverse-RPC VFS reader for CDSP (/Users/yudi/.yudi-cdsp/{name} and /Users/yudi/.yudi-cdsp/cdsp/{name}).
@@ -845,6 +769,34 @@ static int cdspVoteRails() {
             if (!rc && hasNsp && !qcom_rpmh_level_index(&nsp, 0x180u, &lnsp)) {
                 (void)sendTcs4(nsp.address, lnsp);
             }
+            /* Vote waipio-nsp_noc ("CO0", rproc_ddr) + aggre2_noc ("CE0", crypto_ddr) BCMs
+             * per capep.dts remoteproc-cdsp interconnects = "rproc_ddr", "crypto_ddr" so
+             * NSP -> GEMNOC -> DDR & SMEM clocks are ungated before PAS_AUTH_AND_RESET(18)! */
+            auto voteBcm = [&](const char *bcmName, uint32_t xy) -> int {
+                auto u16 = [](const uint8_t *v) { return unsigned(v[0]) | (unsigned(v[1]) << 8); };
+                auto u32 = [](const uint8_t *v) {
+                    return unsigned(v[0]) | (unsigned(v[1]) << 8) | (unsigned(v[2]) << 16) | (unsigned(v[3]) << 24);
+                };
+                for (unsigned s = 0; s < 8; ++s) {
+                    const uint8_t *h = db + 8u + s * 16u;
+                    if (!u16(h)) break;
+                    const size_t heads = 144u + u16(h + 2), cnt = u16(h + 6);
+                    if (heads > kCmdDbSize || cnt > (kCmdDbSize - heads) / 24u) break;
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const uint8_t *e = db + heads + 24u * i;
+                        if (strncmp(reinterpret_cast<const char *>(e), bcmName, 8) != 0) continue;
+                        const uint32_t addr = u32(e + 16);
+                        if (!addr) return -2;
+                        const uint32_t word = (1u << 30) | (1u << 29) | ((xy & 0x3fffu) << 14) | (xy & 0x3fffu);
+                        const int br = sendTcs4(addr, word);
+                        IOLog("[YUDI-CDSP] bcm %s addr=0x%x word=0x%x rc=%d\n", bcmName, addr, word, br);
+                        return br;
+                    }
+                }
+                return -2;
+            };
+            (void)voteBcm("CO0", 0x2000u);
+            (void)voteBcm("CE0", 0x1000u);
             IOLog("[YUDI-CDSP] rails rc=%d cx=0x%x(%u) mxc=0x%x(%u)\n", rc, cx.address, lcx, mxc.address, lmxc);
         }
     }
@@ -874,6 +826,11 @@ static void cdspBringUp() {
     }
     native_cdsp_stats[4] = (int32_t)(gCdspImage.size >> 10);
     native_cdsp_stats[0] = 2;
+    IOLog("[YUDI-CDSP] mdt fw_kb=%d reloc=%d segs=%u min=0x%llx max=0x%llx span=0x%llx\n",
+          native_cdsp_stats[4], gCdspImage.mdt.relocatable, gCdspImage.mdt.count,
+          (unsigned long long)gCdspImage.mdt.min_address,
+          (unsigned long long)gCdspImage.mdt.max_address,
+          (unsigned long long)qcom_mdt_span(&gCdspImage.mdt));
 
     cdspServiceSmp2p();
     if (gCdspSlave != 0u) {
@@ -1011,8 +968,13 @@ static void cdspBringUp() {
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_cdsp_stats[5] = (int32_t)(ns / 1000000ULL);
     if (!(gCdspSlave & kReady) || (gCdspSlave & kFatal)) {
-        IOLog("[YUDI-CDSP] slave-kernel wait failed: slave=0x%x in=%p db=%d ms=%d\n",
-              gCdspSlave, gCdspP2p.in, native_cdsp_stats[2], native_cdsp_stats[5]);
+        uint32_t t94a = 0, t94o = 0, t94s = 0;
+        if (gSmemW.va) {
+            const volatile uint32_t *h94 = reinterpret_cast<const volatile uint32_t *>(gSmemW.va + 0xd0u + 16u * 94u);
+            t94a = h94[0]; t94o = h94[1]; t94s = h94[2];
+        }
+        IOLog("[YUDI-CDSP] slave-kernel wait failed: slave=0x%x in=%p db=%d ms=%d toc94=(%u,0x%x,0x%x)\n",
+              gCdspSlave, gCdspP2p.in, native_cdsp_stats[2], native_cdsp_stats[5], t94a, t94o, t94s);
         cdspReadCrashReason();
         abortBoot(7, (gCdspSlave & kFatal) ? -5 : -60,
                   (gCdspSlave & kFatal) ? "cdsp fatal crash" : "cdsp smp2p ready timeout", true);
@@ -1072,7 +1034,7 @@ static void yudi_cdsp_tick() {
         !__atomic_load_n(&gCdspStartReq, __ATOMIC_ACQUIRE)) {
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        if ((nowNs - gCdspAutoBaseNs) >= 6000000000ULL) {
+        if ((nowNs - gCdspAutoBaseNs) >= 22000000000ULL) {
             IOLog("[YUDI-CDSP] auto-start (cdsp=%u): launching Hexagon v69 CDSP NPU\n", gCdspAutoMode);
             __atomic_store_n(&gCdspStartReq, 1u, __ATOMIC_RELEASE);
         }
@@ -1160,12 +1122,30 @@ extern "C" int yudi_cdsp_rpc_open(const char *uri, uint32_t *out_handle, int32_t
     return rc;
 }
 
+static void cdspSyncTensorCache(uint64_t extIova) {
+    if (!extIova || !gCdspSmmuLock) return;
+    IOLockLock(gCdspSmmuLock);
+    for (unsigned s = 0; s < YUDI_CDSP_MAX_TENSORS; ++s) {
+        if (!gCdspTensors[s].used || !gCdspTensors[s].kva) continue;
+        const uint64_t base = gCdspTensors[s].fullIova;
+        const uint64_t end  = base + gCdspTensors[s].bytes;
+        if (extIova >= base && extIova < end) {
+            cleanToPoc(gCdspTensors[s].kva, gCdspTensors[s].bytes);
+            break;
+        }
+    }
+    IOLockUnlock(gCdspSmmuLock);
+}
+
 extern "C" int yudi_cdsp_rpc_invoke(uint32_t handle, uint32_t mid,
                                     const void *in_buf, uint32_t in_len, uint64_t ext_in_iova,
                                     void *out_buf, uint32_t out_len, uint64_t ext_out_iova,
                                     int32_t *out_rv, uint32_t *out_us) {
     if (native_cdsp_stats[0] < 8 || !gCdspDmaReady || !gCdspFrpcCh || !gCdspFrpcCh->up || !gCdspRpcLock) return -19;
     if ((!ext_in_iova && in_len > YUDI_CDSP_INLINE_MAX) || (!ext_out_iova && out_len > YUDI_CDSP_INLINE_MAX)) return -22;
+
+    if (ext_in_iova) cdspSyncTensorCache(ext_in_iova);
+    if (ext_out_iova && ext_out_iova != ext_in_iova) cdspSyncTensorCache(ext_out_iova);
 
     IOLockLock(gCdspRpcLock);
     uint8_t *pageVa = gCdspDma.va + 0x1000u;
@@ -1192,6 +1172,7 @@ extern "C" int yudi_cdsp_rpc_invoke(uint32_t handle, uint32_t mid,
         }
     }
     IOLockUnlock(gCdspRpcLock);
+    if (rc == 0 && ext_out_iova) cdspSyncTensorCache(ext_out_iova);
     return rc;
 }
 
@@ -1212,25 +1193,21 @@ extern "C" int yudi_cdsp_ping(uint32_t *out_us, uint32_t *out_handle, int32_t *o
 
 extern "C" int yudi_cdsp_alloc_tensor(uint32_t reqBytes, uint32_t *outSlot,
                                       uint64_t *outFullIova, uint32_t *outAlignedBytes) {
-    if (!reqBytes || reqBytes > (YUDI_CDSP_TENSOR_APERTURE / 2u) || !outSlot || !outFullIova || !outAlignedBytes)
+    if (!reqBytes || reqBytes > kCdspTensorPoolSz || !outSlot || !outFullIova || !outAlignedBytes)
         return -22;
-    if (!gCdspSmmuLock || !gCdspL3 || gCdspCb2Bank < 21) return -19;
+    if (!gCdspSmmuLock) return -19;
 
     const uint32_t sysMask = (uint32_t)PAGE_SIZE - 1u;
     const uint32_t alignedBytes = (reqBytes + sysMask) & ~sysMask;
     const uint32_t need4k = alignedBytes / 4096u;
-
-    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryKernelUserShared,
-        alignedBytes, PAGE_SIZE);
-    if (!desc) return -12;
-    if (desc->prepare() != kIOReturnSuccess) {
-        desc->release();
-        return -12;
-    }
+    const uint32_t pgAlign = (uint32_t)(PAGE_SIZE / 4096u);
 
     IOLockLock(gCdspSmmuLock);
+    if (gCdspCb2Bank < 21 && !cdspSetupSmmu()) {
+        IOLockUnlock(gCdspSmmuLock);
+        return -19;
+    }
+
     int slot = -1;
     for (unsigned s = 0; s < YUDI_CDSP_MAX_TENSORS; ++s) {
         if (!gCdspTensors[s].used) { slot = (int)s; break; }
@@ -1238,9 +1215,10 @@ extern "C" int yudi_cdsp_alloc_tensor(uint32_t reqBytes, uint32_t *outSlot,
     uint32_t startPg = 0xffffffffu;
     if (slot >= 0) {
         uint32_t run = 0;
-        for (uint32_t p = 0; p < kCdspCb2Pages; ++p) {
+        for (uint32_t p = 0; p < kCdspTensorPages; ++p) {
             const bool busy = (gCdspPageBitmap[p >> 3] & (1u << (p & 7u))) != 0u;
             if (!busy) {
+                if (run == 0u && pgAlign > 1u && (p % pgAlign) != 0u) continue;
                 if (++run == need4k) {
                     startPg = p + 1u - need4k;
                     break;
@@ -1252,53 +1230,41 @@ extern "C" int yudi_cdsp_alloc_tensor(uint32_t reqBytes, uint32_t *outSlot,
     }
     if (slot < 0 || startPg == 0xffffffffu) {
         IOLockUnlock(gCdspSmmuLock);
-        desc->complete();
-        desc->release();
         return -28;
     }
 
-    uint32_t mapped4k = 0;
-    for (IOByteCount off = 0; off < alignedBytes && mapped4k < need4k;) {
-        IOByteCount segLen = 0;
-        const addr64_t pa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
-        if (!pa || !segLen) break;
-        for (IOByteCount sub = 0; sub < segLen && mapped4k < need4k; sub += 4096u) {
-            const uint64_t p4k = ((uint64_t)pa + sub) & 0x0000fffffffff000ULL;
-            const uint32_t idx = startPg + mapped4k;
-            gCdspL3[idx] = p4k | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 3ULL;
-            gCdspPageBitmap[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
-            ++mapped4k;
-        }
-        off += segLen;
-    }
-    if (mapped4k != need4k) {
-        for (uint32_t k = 0; k < mapped4k; ++k) {
-            const uint32_t idx = startPg + k;
-            gCdspL3[idx] = 0ULL;
-            gCdspPageBitmap[idx >> 3] &= (uint8_t)~(1u << (idx & 7u));
-        }
+    const uint64_t pa = kCdspTensorPoolPa + (uint64_t)startPg * 4096ULL;
+    IODeviceMemory *desc = IODeviceMemory::withRange(pa, alignedBytes);
+    if (!desc) {
         IOLockUnlock(gCdspSmmuLock);
-        desc->complete();
+        return -12;
+    }
+    IOMemoryMap *kmap = desc->map(kIOMapAnywhere | kIOMapCopybackCache);
+    if (!kmap || !kmap->getVirtualAddress()) {
+        if (kmap) kmap->release();
         desc->release();
-        return -14;
+        IOLockUnlock(gCdspSmmuLock);
+        return -12;
+    }
+    uint8_t *kva = reinterpret_cast<uint8_t *>(kmap->getVirtualAddress());
+    bzero(kva, alignedBytes);
+    cleanToPoc(kva, alignedBytes);
+
+    for (uint32_t k = 0; k < need4k; ++k) {
+        const uint32_t idx = startPg + k;
+        gCdspPageBitmap[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
     }
 
-    cleanToPoc(&gCdspL3[startPg], (size_t)need4k * sizeof(uint64_t));
-    cdspTlbSyncCb2();
-
-    void *kva = desc->getBytesNoCopy();
-    if (kva) {
-        bzero(kva, alignedBytes);
-        cleanToPoc(kva, alignedBytes);
-    }
-
-    const uint32_t iova32 = YUDI_CDSP_TENSOR_IOVA_BASE + startPg * 4096u;
-    const uint64_t fullIova = qcom_fastrpc_iova_sid(iova32, kCdspSidCb2);
-    gCdspTensors[slot].used = true;
+    const uint64_t fullIova = qcom_fastrpc_iova_sid((uint32_t)pa, kCdspSidCb2);
+    gCdspTensors[slot].used      = true;
     gCdspTensors[slot].firstPage = startPg;
     gCdspTensors[slot].pageCount = need4k;
-    gCdspTensors[slot].fullIova = fullIova;
-    gCdspTensors[slot].desc = desc;
+    gCdspTensors[slot].bytes     = alignedBytes;
+    gCdspTensors[slot].pa        = pa;
+    gCdspTensors[slot].fullIova  = fullIova;
+    gCdspTensors[slot].desc      = desc;
+    gCdspTensors[slot].kmap      = kmap;
+    gCdspTensors[slot].kva       = kva;
 
     native_cdsp_stats[12] = native_cdsp_stats[12] + 1;
     native_cdsp_stats[13] = native_cdsp_stats[13] + (int32_t)need4k;
@@ -1311,7 +1277,7 @@ extern "C" int yudi_cdsp_alloc_tensor(uint32_t reqBytes, uint32_t *outSlot,
 }
 
 extern "C" int yudi_cdsp_free_tensor(uint32_t slot) {
-    if (slot >= YUDI_CDSP_MAX_TENSORS || !gCdspSmmuLock || !gCdspL3) return -22;
+    if (slot >= YUDI_CDSP_MAX_TENSORS || !gCdspSmmuLock) return -22;
     IOLockLock(gCdspSmmuLock);
     if (!gCdspTensors[slot].used) {
         IOLockUnlock(gCdspSmmuLock);
@@ -1319,30 +1285,26 @@ extern "C" int yudi_cdsp_free_tensor(uint32_t slot) {
     }
     const uint32_t startPg = gCdspTensors[slot].firstPage;
     const uint32_t cnt = gCdspTensors[slot].pageCount;
-    IOBufferMemoryDescriptor *desc = gCdspTensors[slot].desc;
+    IOMemoryDescriptor *desc = gCdspTensors[slot].desc;
+    IOMemoryMap *kmap = gCdspTensors[slot].kmap;
     for (uint32_t k = 0; k < cnt; ++k) {
         const uint32_t idx = startPg + k;
-        gCdspL3[idx] = 0ULL;
         gCdspPageBitmap[idx >> 3] &= (uint8_t)~(1u << (idx & 7u));
     }
-    cleanToPoc(&gCdspL3[startPg], (size_t)cnt * sizeof(uint64_t));
-    cdspTlbSyncCb2();
     gCdspTensors[slot] = {};
     native_cdsp_stats[12] = native_cdsp_stats[12] - 1;
     native_cdsp_stats[13] = native_cdsp_stats[13] - (int32_t)cnt;
     IOLockUnlock(gCdspSmmuLock);
 
-    if (desc) {
-        desc->complete();
-        desc->release();
-    }
+    if (kmap) kmap->release();
+    if (desc) desc->release();
     return 0;
 }
 
-extern "C" IOBufferMemoryDescriptor *yudi_cdsp_tensor_memory(uint32_t slot) {
+extern "C" IOMemoryDescriptor *yudi_cdsp_tensor_memory(uint32_t slot) {
     if (slot >= YUDI_CDSP_MAX_TENSORS || !gCdspSmmuLock) return nullptr;
     IOLockLock(gCdspSmmuLock);
-    IOBufferMemoryDescriptor *d = gCdspTensors[slot].used ? gCdspTensors[slot].desc : nullptr;
+    IOMemoryDescriptor *d = gCdspTensors[slot].used ? gCdspTensors[slot].desc : nullptr;
     if (d) d->retain();
     IOLockUnlock(gCdspSmmuLock);
     return d;

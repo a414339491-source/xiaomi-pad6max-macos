@@ -24,7 +24,7 @@ int yudi_cdsp_launch(void);
 int yudi_cdsp_ping(uint32_t *out_us, uint32_t *out_handle, int32_t *out_rv);
 int yudi_cdsp_alloc_tensor(uint32_t reqBytes, uint32_t *outSlot, uint64_t *outFullIova, uint32_t *outAlignedBytes);
 int yudi_cdsp_free_tensor(uint32_t slot);
-IOBufferMemoryDescriptor *yudi_cdsp_tensor_memory(uint32_t slot);
+IOMemoryDescriptor *yudi_cdsp_tensor_memory(uint32_t slot);
 int yudi_cdsp_rpc_open(const char *uri, uint32_t *out_handle, int32_t *out_dlerr, uint32_t *out_us);
 int yudi_cdsp_rpc_invoke(uint32_t handle, uint32_t mid,
                          const void *in_buf, uint32_t in_len, uint64_t ext_in_iova,
@@ -82,9 +82,9 @@ public:
 
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
         if (!options || !memory || type >= YUDI_CDSP_MAX_TENSORS) return kIOReturnBadArgument;
-        IOBufferMemoryDescriptor *m = yudi_cdsp_tensor_memory(type);
+        IOMemoryDescriptor *m = yudi_cdsp_tensor_memory(type);
         if (!m) return kIOReturnNotFound;
-        *options = 0;
+        *options = kIOMapCopybackCache;
         *memory = m; /* caller consumes retained reference */
         return kIOReturnSuccess;
     }

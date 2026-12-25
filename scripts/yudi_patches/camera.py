@@ -15,7 +15,7 @@ Adapts upstream UniXNU/QcomCamera (SM8550 Titan 780) + ShengVirtualUvc to SM8475
   - Titan 680 VFE_LITE 32-bit byte PA & byte stride/frame_incr (camss-vfe-680.c) + CSID680 RUP clear
   - 4nm CSIPHY v2.1.3 (0x101C=0x7A 2PH power-up, deskew gated on link_freq >= 750 MHz)
   - 16 KiB PAGE_SIZE-safe MMIO mapping in QcomCameraDarwin.cpp
-  - SM8475 EL1-safe apps-smmu@15000000 (< 28 context bank, <= 120 SMRs, all 8 IFE SIDs)
+  - SM8475 EL1-safe apps-smmu@15000000 (< 24 context bank 21..23, <= 120 SMRs, all 8 IFE SIDs)
 """
 from __future__ import annotations
 
@@ -30,11 +30,10 @@ SMMU_BYPASS_H_REPLS: list[tuple[str, str]] = [
     (
         "    if (count > 128) count = 128;   // the firmware's reliably accessible groups only\n"
         "    p.bank = banks - 1;",
-        "    if (count > 120) count = 120;   // SM8475 TZ traps SMR >= 120 and CB >= 28 from EL1\n"
-        "    unsigned maxBank = banks < 28 ? banks : 28;\n"
-        "    p.bank = maxBank - 1;\n"
-        "    for (unsigned b = maxBank; b > 21; --b) {\n"
-        "        unsigned cand = b - 1;\n"
+        "    if (count > 120) count = 120;   // SM8475 TZ traps SMR >= 120 and CB >= 24 from EL1\n"
+        "    unsigned maxBank = banks < 24 ? banks : 24;\n"
+        "    p.bank = 22u;\n"
+        "    for (unsigned cand = 21; cand < maxBank; ++cand) {\n"
         "        uint32_t cs = io->rd(io->ctx, (p.pages + cand) * 4096u);\n"
         "        uint32_t cb = io->rd(io->ctx, 0x1000 + 4 * cand);\n"
         "        uint32_t c2 = io->rd(io->ctx, 0x1800 + 4 * cand);\n"
@@ -717,9 +716,9 @@ CAM_VFE_C_REPLS: list[tuple[str, str]] = [
         "\n"
         "    uint32_t slots[2]  = { 0xFFFFFFFFU, 0xFFFFFFFFU };\n"
         "    int      reused[2] = { 0, 0 };",
-        "    /* SM8475 TZ/EL2 traps EL1 accesses to SMR >= 120 and context bank >= 28! */\n"
+        "    /* SM8475 TZ/EL2 traps EL1 accesses to SMR >= 120 and context bank >= 24 (only 21..23 are EL1-safe)! */\n"
         "    if (num_smr > 120U) num_smr = 120U;\n"
-        "    const uint32_t max_cb  = (num_cb < 28U) ? num_cb : 28U;\n"
+        "    const uint32_t max_cb  = (num_cb < 24U) ? num_cb : 24U;\n"
         "    const uint32_t pg_size = 0x1000U;\n"
         "    const uint32_t cb_base = num_page * pg_size;\n"
         "    uint64_t used_banks = 0ULL;\n"
@@ -732,10 +731,9 @@ CAM_VFE_C_REPLS: list[tuple[str, str]] = [
         "            if (b0 < 64U) used_banks |= (1ULL << b0);\n"
         "        }\n"
         "    }\n"
-        "    uint32_t cb_idx = max_cb - 1U;\n"
+        "    uint32_t cb_idx = 22U;\n"
         "    int found_cb = 0;\n"
-        "    for (uint32_t b = max_cb; b > 21U; b--) {\n"
-        "        const uint32_t cand = b - 1U;\n"
+        "    for (uint32_t cand = 21U; cand < max_cb; cand++) {\n"
         "        const uint32_t cs = ops->rd32(ops->ctx, QCOM_CAM_REG_APPS_SMMU, cb_base + cand * pg_size);\n"
         "        const uint32_t cb = ops->rd32(ops->ctx, QCOM_CAM_REG_APPS_SMMU, pg_size + 4U * cand);\n"
         "        const uint32_t c2 = ops->rd32(ops->ctx, QCOM_CAM_REG_APPS_SMMU, pg_size + 0x800U + 4U * cand);\n"
@@ -746,8 +744,7 @@ CAM_VFE_C_REPLS: list[tuple[str, str]] = [
         "        }\n"
         "    }\n"
         "    if (!found_cb) {\n"
-        "        for (uint32_t b = max_cb; b > 21U; b--) {\n"
-        "            const uint32_t cand = b - 1U;\n"
+        "        for (uint32_t cand = 21U; cand < max_cb; cand++) {\n"
         "            if ((used_banks & (1ULL << cand)) != 0ULL) continue;\n"
         "            const uint32_t cs = ops->rd32(ops->ctx, QCOM_CAM_REG_APPS_SMMU, cb_base + cand * pg_size);\n"
         "            if ((cs & 1U) == 0U) { cb_idx = cand; found_cb = 1; break; }\n"
@@ -799,7 +796,7 @@ CAM_VFE_C_REPLS: list[tuple[str, str]] = [
     ),
     (
         "            const uint32_t sctlr = (s2type == 0U && cb < num_cb)",
-        "            const uint32_t sctlr = (s2type == 0U && cb < max_cb)",
+        "            const uint32_t sctlr = (s2type == 0U && cb >= 21U && cb < max_cb)",
     ),
 ]
 
