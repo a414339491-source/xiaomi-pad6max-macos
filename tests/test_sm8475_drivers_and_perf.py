@@ -63,6 +63,9 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("kCdspItemOut    = 432u", cdsp_h)
         self.assertIn("kCdspIpccClient = 6u", cdsp_h)
         self.assertIn("const unsigned maxB = banks < 28u ? banks : 28u;", cdsp_h)
+        self.assertIn("{class: image, res: load_state, name: cdsp, val: on}", cdsp_h)
+        self.assertIn("QCOM_SMEM_HOST_GLOBAL", cdsp_h)
+        self.assertIn("0xccu + 16u * static_cast<uint32_t>(id)", cdsp_h)
 
         cam_py = (REPO / "scripts/yudi_patches/camera.py").read_text(encoding="utf-8")
         self.assertIn("0x0596U", cam_py)
@@ -70,6 +73,14 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("if (num_smr > 120U) num_smr = 120U;", cam_py)
         self.assertIn("(num_cb < 28U) ? num_cb : 28U", cam_py)
         self.assertIn("static_cast<uint64_t>(PAGE_SIZE) - 1ull", cam_py)
+        self.assertIn("0xF8000000ULL", cam_py)
+        self.assertIn("0xF9400000ULL", cam_py)
+        self.assertIn("CSID780_TOP_IRQ_MASK, 0xFFFFFFFFU", cam_py)
+        self.assertIn("qcom_cam_hw_wake_sensors", cam_py)
+
+        uvc_cpp = (REPO / "package/ShengVirtualUvc.cpp").read_text(encoding="utf-8")
+        self.assertIn("kRetryBackoffNs = 5000000000ULL", uvc_cpp)
+        self.assertIn("kMaxStartRetries = 3u", uvc_cpp)
 
         run_host_c(
             r'''

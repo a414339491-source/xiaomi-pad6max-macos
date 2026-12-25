@@ -38,8 +38,9 @@ using sheng_uvc::UsbSetupPacket;
 using sheng_uvc::UvcProbeCommit;
 
 constexpr uint32_t kUsbSpeedHigh = 2u; // High-Speed (480 Mbps)
-constexpr uint64_t kRetryBackoffNs = 500000000ULL; // 500 ms retry throttle on HW start failure
-constexpr uint32_t kIdleCloseMs = 500u;            // 500 ms idle Bulk-IN closes sensor HW
+constexpr uint64_t kRetryBackoffNs = 5000000000ULL; // 5 s retry throttle on HW start failure
+constexpr uint32_t kMaxStartRetries = 3u;           // cap failed HW starts per continuous stream session
+constexpr uint32_t kIdleCloseMs = 500u;             // 500 ms idle Bulk-IN closes sensor HW
 constexpr uint32_t kFrameWaitMs = 100u;
 constexpr uint32_t kWakePollMs  = 500u;
 
@@ -683,6 +684,7 @@ public:
 
         uint32_t openCam = UINT32_MAX;
         uint32_t failedCam = UINT32_MAX;
+        uint32_t failCount = 0;
         uint64_t lastRetryNs = 0;
         uint32_t frameOff = kFrameBytes;
         uint32_t lastSeq = 0;
@@ -695,7 +697,9 @@ public:
 
             if (openCam != qr.camIdx) {
                 const uint64_t nowNs = nowNanoseconds();
-                if (failedCam != qr.camIdx || (nowNs - lastRetryNs) >= kRetryBackoffNs) {
+                if (failedCam != qr.camIdx) failCount = 0;
+                if (failCount < kMaxStartRetries &&
+                    (failedCam != qr.camIdx || (nowNs - lastRetryNs) >= kRetryBackoffNs)) {
                     if (openCam < kCamCount) {
                         qcom_camera_stop(openCam);
                         gUvcStats.streamCloses++;
@@ -703,10 +707,12 @@ public:
                     if (qcom_camera_start(qr.camIdx) == 0) {
                         openCam = qr.camIdx;
                         failedCam = UINT32_MAX;
+                        failCount = 0;
                         gUvcStats.streamOpens++;
                     } else {
                         openCam = UINT32_MAX;
                         failedCam = qr.camIdx;
+                        failCount++;
                         lastRetryNs = nowNs;
                     }
                     frameOff = kFrameBytes;

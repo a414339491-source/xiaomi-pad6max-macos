@@ -153,9 +153,28 @@ static void cdspFail(int st, int err) {
 
 static volatile uint8_t *cdspItem(uint16_t id, uint32_t *size) {
     uint32_t at = 0, bytes = 0;
-    if (qcom_smem_find(&gSmem, &gCdspPart, id, &at, &bytes)) return nullptr;
-    if (size) *size = bytes;
-    return gSmemW.va + at;
+    if (!qcom_smem_find(&gSmem, &gCdspPart, id, &at, &bytes)) {
+        if (size) *size = bytes;
+        return gSmemW.va + at;
+    }
+    QcomSmemPartition global = {};
+    if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) &&
+        !qcom_smem_find(&gSmem, &global, id, &at, &bytes)) {
+        if (size) *size = bytes;
+        return gSmemW.va + at;
+    }
+    /* Legacy fixed/dynamic SMEM header table fallback (e.g. smp2p-cdsp IN = 94 < 128) */
+    if (id < 512u && gSmemW.va) {
+        const uint32_t e = 0xccu + 16u * static_cast<uint32_t>(id);
+        const volatile uint32_t *hdr = reinterpret_cast<const volatile uint32_t *>(gSmemW.va + e);
+        const uint32_t alloc = hdr[0], off = hdr[1], sz = hdr[2];
+        if (alloc != 0u && sz > 0u && off >= (0xccu + 512u * 16u) &&
+            off <= gSmem.size && sz <= gSmem.size - off) {
+            if (size) *size = sz;
+            return gSmemW.va + off;
+        }
+    }
+    return nullptr;
 }
 
 static int cdspAllocItem(uint16_t id, uint32_t size) {
@@ -720,21 +739,61 @@ static void cdspCopyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t n
     while (k < n) { dst[k] = src[k]; ++k; }
 }
 
+static int cdspSetLoadState(bool on) {
+    if (!gAoss.va || !gIpcc.va) return -19;
+    wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    if (gQmp.state != QcomQmpOpen) {
+        qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400u, kickAop, nullptr);
+        for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase) {
+            for (unsigned w = 0; w < 250; ++w) {
+                (void)pollIpccRegs();
+                if (qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0) break;
+                IOSleep(2);
+            }
+        }
+    }
+    if (gQmp.state != QcomQmpOpen) {
+        IOLog("[YUDI-CDSP] qmp open state=%d\n", gQmp.state);
+        return gQmp.state ? gQmp.state : -5;
+    }
+    const char *msg = on ? "{class: image, res: load_state, name: cdsp, val: on}"
+                         : "{class: image, res: load_state, name: cdsp, val: off}";
+    const int sr = qcom_qmp_send(&gQmp, msg);
+    if (sr != QcomQmpSending) {
+        IOLog("[YUDI-CDSP] qmp send(%s) err=%d st=%d\n", on ? "on" : "off", sr, gQmp.state);
+        return sr ? sr : -5;
+    }
+    bool ok = false;
+    for (unsigned w = 0; w < 500; ++w) {
+        (void)pollIpccRegs();
+        if (qcom_qmp_step(&gQmp) == QcomQmpOpen) { ok = true; break; }
+        IOSleep(2);
+    }
+    if (!ok) {
+        qcom_qmp_abandon(&gQmp);
+        IOLog("[YUDI-CDSP] qmp send(%s) timeout\n", on ? "on" : "off");
+        return -60;
+    }
+    IOLog("[YUDI-CDSP] qmp load_state(cdsp=%s) OK\n", on ? "on" : "off");
+    return 0;
+}
+
 static int cdspVoteRails() {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return -12;
     int rc = -2;
     if (readCmdDb(db)) {
-        QcomRpmhResource cx = {}, mxc = {}, nsp = {};
+        QcomRpmhResource xo = {}, cx = {}, mxc = {}, nsp = {};
+        const bool hasXo  = !qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &xo);
         const bool hasCx  = !qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &cx);
         const bool hasMxc = !qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) ||
                             !qcom_cmd_db_find(db, kCmdDbSize, "mx.lvl", &mxc);
         const bool hasNsp = !qcom_cmd_db_find(db, kCmdDbSize, "nsp.lvl", &nsp);
-        uint32_t lcx = 0, lmxc = 0, lnsp = 0;
+        uint32_t lxo = 0, lcx = 0, lmxc = 0, lnsp = 0;
         if (hasCx && hasMxc &&
             !qcom_rpmh_level_index(&cx, 0x180u, &lcx) &&
             !qcom_rpmh_level_index(&mxc, 0x180u, &lmxc)) {
-            /* Vote cx + mxc (+ optional nsp) on Active TCS 4 under sm8550_apps_smmu_lock */
+            /* Vote xo + cx + mxc (+ optional nsp) on Active TCS 4 under sm8550_apps_smmu_lock */
             auto sendTcs4 = [](uint32_t addr, uint32_t val) -> int {
                 bool locked = false;
                 for (unsigned w = 0; w < 200 && !locked; ++w) {
@@ -752,6 +811,7 @@ static int cdspVoteRails() {
                     wr(gRsc, b + 0x14u, rd(gRsc, b + 0x14u) & ~((1u << 24) | (1u << 16)));
                     wr(gRsc, b + 0x1cu, 0u);
                     wr(gRsc, kRscTcs + 8u, 1u << 4);
+                    for (unsigned w = 0; w < 20 && (rd(gRsc, kRscTcs + 4u) & (1u << 4)); ++w) IOSleep(1);
                     wr(gRsc, b + 0x30u, 0x10108u);
                     wr(gRsc, b + 0x34u, addr);
                     wr(gRsc, b + 0x38u, val);
@@ -777,11 +837,15 @@ static int cdspVoteRails() {
                 if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
                 return r;
             };
+            if (hasXo && !qcom_rpmh_level_index(&xo, 0x3u, &lxo)) {
+                (void)sendTcs4(xo.address, lxo);
+            }
             rc = sendTcs4(cx.address, lcx);
             if (!rc) rc = sendTcs4(mxc.address, lmxc);
             if (!rc && hasNsp && !qcom_rpmh_level_index(&nsp, 0x180u, &lnsp)) {
                 (void)sendTcs4(nsp.address, lnsp);
             }
+            IOLog("[YUDI-CDSP] rails rc=%d cx=0x%x(%u) mxc=0x%x(%u)\n", rc, cx.address, lcx, mxc.address, lmxc);
         }
     }
     IOFreeData(db, kCmdDbSize);
@@ -834,31 +898,46 @@ static void cdspBringUp() {
     cdspKickSmp2p();
     native_cdsp_stats[0] = 3;
 
+    /* sm8350_cdsp_resource (.load_state = "cdsp"): AOSS QMP load_state MUST be turned ON
+     * before PAS_INIT_IMAGE / PAS_AUTH_AND_RESET so AOP powers & clocks the NSP island! */
+    const int qmpRc = cdspSetLoadState(true);
     rc = cdspVoteRails();
     if (rc) {
         IOLog("[YUDI-CDSP] rail vote warn rc=%d (continuing with ADSP shared cx/mx)\n", rc);
     }
     native_cdsp_stats[0] = 4;
 
+    auto abortBoot = [&](int st, int err, const char *msg, bool pasShutdown) {
+        if (pasShutdown) (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdsp, 0, 0);
+        if (qmpRc == 0) (void)cdspSetLoadState(false);
+        release(gCdspImage);
+        cdspFail(st, err);
+        if (msg) cdspNote("err: ", msg);
+        gCdspBooted = false;
+        __atomic_store_n(&gCdspStartReq, 0u, __ATOMIC_RELEASE);
+    };
+
     const uint64_t metaBytes = qcom_mdt_metadata_size(&gCdspImage.mdt);
     gCdspImage.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
         metaBytes, 0xfffffffffffff000ull);
     if (!gCdspImage.meta || gCdspImage.meta->prepare() != kIOReturnSuccess) {
-        release(gCdspImage); cdspFail(5, -12); cdspNote("err: ", "cdsp meta alloc failed"); return;
+        abortBoot(5, -12, "cdsp meta alloc failed", false);
+        return;
     }
     uint8_t *metaVa = static_cast<uint8_t *>(gCdspImage.meta->getBytesNoCopy());
     if ((rc = qcom_mdt_metadata(&gCdspImage.mdt, fileRead, gCdspImage.file, metaVa, metaBytes))) {
-        release(gCdspImage); cdspFail(5, -5); cdspNote("err: ", "cdsp mdt metadata failed"); return;
+        abortBoot(5, -5, "cdsp mdt metadata failed", false);
+        return;
     }
     cleanToPoc(metaVa, metaBytes);
     const uint64_t metaPhys = gCdspImage.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     const ScmResult srInit = scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0),
                                  kPasCdsp, metaPhys, 0);
     if (!scmOk(srInit)) {
-        release(gCdspImage);
-        cdspFail(5, (int)(srInit.x0 ? srInit.x0 : (int64_t)srInit.x1));
-        cdspNote("err: ", "PAS_INIT_IMAGE(18) failed");
+        IOLog("[YUDI-CDSP] PAS_INIT_IMAGE(18) failed x0=%lld x1=0x%llx\n",
+              (long long)srInit.x0, (unsigned long long)srInit.x1);
+        abortBoot(5, (int)(srInit.x0 ? srInit.x0 : (int64_t)srInit.x1), "PAS_INIT_IMAGE(18) failed", false);
         return;
     }
     const uint64_t cdspSpan = qcom_mdt_span(&gCdspImage.mdt);
@@ -866,10 +945,9 @@ static void cdspBringUp() {
         const ScmResult srMem = scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0),
                                     kPasCdsp, kCdspBase, cdspSpan);
         if (!scmOk(srMem)) {
-            (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdsp, 0, 0);
-            release(gCdspImage);
-            cdspFail(5, (int)(srMem.x0 ? srMem.x0 : (int64_t)srMem.x1));
-            cdspNote("err: ", "PAS_MEM_SETUP(18) failed");
+            IOLog("[YUDI-CDSP] PAS_MEM_SETUP(18) failed x0=%lld x1=0x%llx\n",
+                  (long long)srMem.x0, (unsigned long long)srMem.x1);
+            abortBoot(5, (int)(srMem.x0 ? srMem.x0 : (int64_t)srMem.x1), "PAS_MEM_SETUP(18) failed", true);
             return;
         }
     }
@@ -905,23 +983,22 @@ static void cdspBringUp() {
         }
     }
     if (rc) {
-        (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdsp, 0, 0);
-        release(gCdspImage);
-        cdspFail(5, rc);
-        cdspNote("err: ", "loadSegments cdsp failed");
+        abortBoot(5, rc, "loadSegments cdsp failed", true);
         return;
     }
     native_cdsp_stats[0] = 5;
 
     const uint64_t began = mach_absolute_time();
     const ScmResult sr = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasCdsp, 0, 0);
-    release(gCdspImage);
     if (!scmOk(sr)) {
-        cdspFail(6, (int)(sr.x0 ? sr.x0 : (int64_t)sr.x1));
-        cdspNote("err: ", "PAS_AUTH_AND_RESET(18) failed");
+        IOLog("[YUDI-CDSP] PAS_AUTH_AND_RESET(18) failed x0=%lld x1=0x%llx\n",
+              (long long)sr.x0, (unsigned long long)sr.x1);
+        abortBoot(6, (int)(sr.x0 ? sr.x0 : (int64_t)sr.x1), "PAS_AUTH_AND_RESET(18) failed", false);
         return;
     }
+    release(gCdspImage);
     native_cdsp_stats[0] = 6;
+    IOLog("[YUDI-CDSP] PAS_AUTH_AND_RESET(18) OK! Waiting for slave-kernel SMP2P(94)...\n");
 
     uint64_t deadline = 0;
     clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
@@ -934,8 +1011,11 @@ static void cdspBringUp() {
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_cdsp_stats[5] = (int32_t)(ns / 1000000ULL);
     if (!(gCdspSlave & kReady) || (gCdspSlave & kFatal)) {
+        IOLog("[YUDI-CDSP] slave-kernel wait failed: slave=0x%x in=%p db=%d ms=%d\n",
+              gCdspSlave, gCdspP2p.in, native_cdsp_stats[2], native_cdsp_stats[5]);
         cdspReadCrashReason();
-        cdspFail(7, (gCdspSlave & kFatal) ? -5 : -60);
+        abortBoot(7, (gCdspSlave & kFatal) ? -5 : -60,
+                  (gCdspSlave & kFatal) ? "cdsp fatal crash" : "cdsp smp2p ready timeout", true);
         return;
     }
     native_cdsp_stats[0] = 7;
@@ -988,7 +1068,8 @@ static void yudi_cdsp_tick() {
         PE_parse_boot_argn("cdsp", &gCdspAutoMode, sizeof(gCdspAutoMode));
         absolutetime_to_nanoseconds(mach_absolute_time(), &gCdspAutoBaseNs);
     }
-    if (gCdspAutoMode >= 1u && !gCdspBooted && !__atomic_load_n(&gCdspStartReq, __ATOMIC_ACQUIRE)) {
+    if (gCdspAutoMode >= 1u && !gCdspBooted && native_cdsp_stats[0] >= 0 &&
+        !__atomic_load_n(&gCdspStartReq, __ATOMIC_ACQUIRE)) {
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
         if ((nowNs - gCdspAutoBaseNs) >= 6000000000ULL) {
