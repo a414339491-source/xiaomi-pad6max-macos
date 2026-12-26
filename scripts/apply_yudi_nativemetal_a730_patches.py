@@ -89,16 +89,11 @@ def main() -> None:
         "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));",
         "        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)\n"
         "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));\n"
-        "        base += \"+a730ff\";",
-        "air_to_nir_cabi.cpp bump compiler revision for A730 front_facing fix",
+        "        if (const char *ffm = std::getenv(\"YUDI_A730_FF_MODE\")) {\n"
+        "            if (ffm[0] == '1' || ffm[0] == '2') base += \"+a730ff\";\n"
+        "        }",
+        "air_to_nir_cabi.cpp conditional compiler revision for YUDI_A730_FF_MODE",
     )
-    # 3a. air_to_nir.cpp: Adreno 730 (a7xx_gen1, has_implicit_fragface_fragcoord_ij_linear=False)
-    #     leaves hrN.x faceness unpopulated unless IJ_LINEAR_PIXEL is allocated as a real FS sysval
-    #     (SP_REG_PROG_ID_1.ij_linear_pixel + SP_PS_CNTL_1.sysval_regs_count + GRAS_CL/RB_INTERP_CNTL).
-    #     Setting GRAS_CL/RB_INTERP_CNTL.ij_linear_pixel without SP_REG_PROG_ID_1 hangs A730v3!
-    #     Keeping a real INTERP_MODE_NOPERSPECTIVE barycentric_pixel load live inside FrontFacing
-    #     fixes RenderBox path_interior signed winding (+1/-1) and eliminates the Lock Screen clock
-    #     bowtie corruption with 100% hardware FIFO consistency across GRAS/RB/SP.
     patch_replace(
         nm / "cpp/air-to-nir/src/air_to_nir.cpp",
         "            case AirArgKind::FrontFacing:\n"
@@ -106,16 +101,19 @@ def main() -> None:
         "                break;",
         "            case AirArgKind::FrontFacing: {\n"
         "                nir_def *ff = nir_load_front_face(&b_, 1);\n"
-        "                struct _nir_load_barycentric_pixel_indices lbi{};\n"
-        "                lbi.interp_mode = INTERP_MODE_NOPERSPECTIVE;\n"
-        "                nir_def *lin_ij = _nir_build_load_barycentric_pixel(&b_, 32, lbi);\n"
-        "                nir_def *lin_x = nir_channel(&b_, lin_ij, 0);\n"
-        "                nir_def *never_true = nir_feq(&b_, lin_x, nir_imm_float(&b_, -1.234567e+30f));\n"
-        "                ff = nir_ixor(&b_, ff, never_true);\n"
+        "                const char *ffm = std::getenv(\"YUDI_A730_FF_MODE\");\n"
+        "                if (ffm && (ffm[0] == '1' || ffm[0] == '2')) {\n"
+        "                    struct _nir_load_barycentric_pixel_indices lbi{};\n"
+        "                    lbi.interp_mode = INTERP_MODE_NOPERSPECTIVE;\n"
+        "                    nir_def *lin_ij = _nir_build_load_barycentric_pixel(&b_, 32, lbi);\n"
+        "                    nir_def *lin_x = nir_channel(&b_, lin_ij, 0);\n"
+        "                    nir_def *never_true = nir_feq(&b_, lin_x, nir_imm_float(&b_, -1.234567e+30f));\n"
+        "                    ff = nir_ixor(&b_, ff, never_true);\n"
+        "                }\n"
         "                av.ssa = cast_sysval_to_type(ff, tid);\n"
         "                break;\n"
         "            }",
-        "air_to_nir.cpp A730 FrontFacing real IJ_LINEAR_PIXEL sysval allocation",
+        "air_to_nir.cpp conditional A730 FrontFacing IJ_LINEAR_PIXEL test modes",
     )
 
     # 3b. Rust metal-plan layout.rs: exact A730 2 MiB GMEM usable budget (0x1F8000 = 2 MiB - 4*8 KiB CCU)
@@ -281,6 +279,67 @@ def main() -> None:
         "        .color_offset = writer.is_a730() ? NM_A730_SYSMEM_COLOR_CCU_OFFSET : 0x180000u,\n"
         "    );",
         "sysmem_3d.cpp A730 sysmem CCU color_offset 0x100000",
+    )
+    patch_replace(
+        nm / "cpp/pm4-a740/src/sysmem_3d.cpp",
+        "    const bool has_varyings = pl.num_nonpos_var > 0u;\n"
+        "    const bool uses_ij_persp = valid_regid(ij_regid[0]);\n"
+        "    const bool enable_varyings = link_ext ? has_varyings : (has_varyings || uses_ij_persp);",
+        "    static const int sYudiFfMode = []() {\n"
+        "        const char *e = std::getenv(\"YUDI_A730_FF_MODE\");\n"
+        "        return (e && e[0] >= '0' && e[0] <= '9') ? (e[0] - '0') : 0;\n"
+        "    }();\n"
+        "    const bool has_varyings = pl.num_nonpos_var > 0u;\n"
+        "    const bool uses_ij_persp = valid_regid(ij_regid[0]);\n"
+        "    const bool a730_ff_force_var = writer.is_a730() && frag_face && (sYudiFfMode == 2 || sYudiFfMode == 4);\n"
+        "    const bool enable_varyings = a730_ff_force_var || (link_ext ? has_varyings : (has_varyings || uses_ij_persp));",
+        "sysmem_3d.cpp conditional A730 frag_face enable_varyings test mode",
+    )
+    patch_replace(
+        nm / "cpp/pm4-a740/src/sysmem_3d.cpp",
+        "    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;\n"
+        "    const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;\n"
+        "    const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);\n"
+        "    const auto gras_interp = GRAS_CL_INTERP_CNTL(\n"
+        "        A7XX,\n"
+        "        .ij_persp_pixel = interp_ij_persp_pixel,\n"
+        "        .ij_persp_centroid = valid_regid(ij_regid[2]),\n"
+        "        .ij_persp_sample = valid_regid(ij_regid[1]),\n"
+        "        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,\n"
+        "        .ij_linear_centroid = valid_regid(ij_regid[5]),\n"
+        "        .ij_linear_sample = valid_regid(ij_regid[6]) || need_size_persamp,\n"
+        "        .coord_mask = fragcoord_compmask,\n"
+        "        .faceness = frag_face,\n"
+        "        .centerrhw = valid_regid(ij_regid[3]),\n"
+        "    );\n"
+        "    const auto rb_interp = A6XX_RB_INTERP_CNTL(\n"
+        "        .ij_persp_pixel = interp_ij_persp_pixel,\n"
+        "        .ij_persp_centroid = valid_regid(ij_regid[2]),\n"
+        "        .ij_persp_sample = valid_regid(ij_regid[1]),\n"
+        "        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size,",
+        "    const bool a730_ff_gras = writer.is_a730() && frag_face && (sYudiFfMode == 3 || sYudiFfMode == 4 || sYudiFfMode == 5);\n"
+        "    const bool a730_ff_rb   = writer.is_a730() && frag_face && (sYudiFfMode == 3 || sYudiFfMode == 4 || sYudiFfMode == 6);\n"
+        "    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;\n"
+        "    const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;\n"
+        "    const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);\n"
+        "    const auto gras_interp = GRAS_CL_INTERP_CNTL(\n"
+        "        A7XX,\n"
+        "        .ij_persp_pixel = interp_ij_persp_pixel,\n"
+        "        .ij_persp_centroid = valid_regid(ij_regid[2]),\n"
+        "        .ij_persp_sample = valid_regid(ij_regid[1]),\n"
+        "        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size || a730_ff_gras,\n"
+        "        .ij_linear_centroid = valid_regid(ij_regid[5]),\n"
+        "        .ij_linear_sample = valid_regid(ij_regid[6]) || need_size_persamp,\n"
+        "        .coord_mask = fragcoord_compmask,\n"
+        "        .faceness = frag_face,\n"
+        "        .centerrhw = valid_regid(ij_regid[3]),\n"
+        "    );\n"
+        "    const auto rb_interp = A6XX_RB_INTERP_CNTL(\n"
+        "        .ij_persp_pixel = interp_ij_persp_pixel,\n"
+        "        .ij_persp_centroid = valid_regid(ij_regid[2]),\n"
+        "        .ij_persp_sample = valid_regid(ij_regid[1]),\n"
+        "        .ij_linear_pixel = valid_regid(ij_regid[4]) || need_size || a730_ff_rb,",
+        "sysmem_3d.cpp conditional A730 frag_face ij_linear_pixel test modes",
     )
 
     # 5b. ib_writer.cpp: A730 UCHE_CACHE_WAYS=0 + full A2D sysmem clear-sync blit/UCHE/depth cache coherency
