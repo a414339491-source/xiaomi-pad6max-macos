@@ -509,18 +509,18 @@ jobs:
             git -C .cache-qcom-iris fetch --prune origin || true
           fi
           git -C .cache-qcom-iris checkout --force "$QIRIS_SHA"
-          if [ ! -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c ]; then
-            python3 .cache-qcom-iris/tools/fetch-sources.py || {
-              mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
-              for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
-                curl -fsSL --retry 4 --retry-delay 2 \
-                  -H "Accept: application/vnd.github.raw" \
-                  -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-                  -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" \
-                  "https://api.github.com/repos/torvalds/linux/contents/drivers/media/platform/qcom/iris/$f?ref=d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
-              done
-            }
-          fi
+          # Fetch pinned Linux v7.3.3 iris files via api.github.com (fast & proxy-safe on M1 Pro; avoids git.kernel.org stalls)
+          mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
+          for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
+            if [ ! -s ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" ]; then
+              curl -fsSL --max-time 30 --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" \
+                "https://api.github.com/repos/torvalds/linux/contents/drivers/media/platform/qcom/iris/$f?ref=d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
+            fi
+          done
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
           # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via api.github.com (verified working on runner)
           mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
           for f in btqca.c btqca.h; do
