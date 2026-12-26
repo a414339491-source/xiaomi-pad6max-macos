@@ -580,22 +580,31 @@ def main() -> None:
         "                            _error == nil);\n"
         "            }",
         "            BOOL canAsync = NO;\n"
-        "            BOOL checkSatisfiedWaits = NO;\n"
         "            NMV2_LOCK(self) {\n"
-        "                const BOOL baseOk = (!_hasDirectCaptureWrite &&\n"
-        "                                     _presentedDrawables.count == 0 &&\n"
-        "                                     _curBatchShadowSyncs.count == 0 &&\n"
-        "                                     _committedShadowWriteRoots.count == 0 &&\n"
-        "                                     _error == nil);\n"
-        "                if (baseOk) {\n"
-        "                    if (!_hasEventWaits) canAsync = YES;\n"
-        "                    else checkSatisfiedWaits = YES;\n"
+        "                BOOL hasCpuBlitSeg = NO;\n"
+        "                for (NMV2CmdSegment *seg in _segments) {\n"
+        "                    if (seg && seg->_kind == kNMV2SegCpuBlit) { hasCpuBlitSeg = YES; break; }\n"
         "                }\n"
-        "            }\n"
-        "            if (checkSatisfiedWaits && !nm_v2_cb_has_unsatisfied_event_wait(self)) {\n"
-        "                canAsync = YES;\n"
+        "                // Inside beginExternalUpdate..finishExternalUpdate, finishExternalUpdate strictly\n"
+        "                // drains _rtSubmitExecutor via nm_v2_ws_drain_pending_submits() before DPU scanout,\n"
+        "                // so offloading client MTLSharedEvent waits to _rtSubmitExecutor overlaps event\n"
+        "                // wait + PM4 emit + kernel submit with WindowServer main-thread work (zero race).\n"
+        "                canAsync = (!_hasDirectCaptureWrite &&\n"
+        "                            _presentedDrawables.count == 0 &&\n"
+        "                            !hasCpuBlitSeg &&\n"
+        "                            _curBatchShadowSyncs.count == 0 &&\n"
+        "                            _committedShadowWriteRoots.count == 0 &&\n"
+        "                            _error == nil);\n"
         "            }",
-        "NativeAdrenoMetalV2.mm offload WindowServer commitAndWaitUntilSubmitted with satisfied event waits",
+        "NativeAdrenoMetalV2.mm offload WindowServer commitAndWaitUntilSubmitted with event waits",
+    )
+    patch_replace(
+        objc_mm,
+        "    const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&\n"
+        "                               pthread_equal(pthread_self(), gNmCpuProf.mainTid);",
+        "    const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&\n"
+        "                               nm_v2_is_window_server_proc();",
+        "NativeAdrenoMetalV2.mm measure COMMIT_SUB seeds/ffi on WS async submit thread too",
     )
     patch_replace(
         objc_mm,
@@ -605,6 +614,21 @@ def main() -> None:
         "    // Enabled by default on yudi 120 Hz panel (disable with ca-free-wakeup=0 or /tmp/nm_disable_free_wakeup).\n"
         "    if (!nm_v2_bootarg_set(\"ca-free-wakeup=0\")) {",
         "NativeAdrenoMetalV2.mm enable ca-free-wakeup by default for 120Hz WindowServer pacing",
+    )
+    patch_replace(
+        objc_mm,
+        "            const double due = start + effRefresh - 0.0005;\n"
+        "            const double ahead = start + 1.25 * effRefresh + 0.001;\n"
+        "            if (now < due) return due < grid ? due : grid;\n"
+        "            return now > ahead ? now : ahead;",
+        "            // Remove artificial +0.25*effRefresh+1ms (+3.08ms @ 120Hz -> 87.6 FPS cap) sleep penalty\n"
+        "            // on frames finishing between 7.83ms and 11.42ms: wake at start+effRefresh (8.33ms = 120Hz)\n"
+        "            // or immediately if already past the 120Hz deadline.\n"
+        "            const double due = start + effRefresh - 0.0005;\n"
+        "            const double ahead = start + effRefresh;\n"
+        "            if (now < due) return due < grid ? due : grid;\n"
+        "            return now > ahead ? now : ahead;",
+        "NativeAdrenoMetalV2.mm fix ca-free-wakeup ahead=start+effRefresh (removes 87.6 FPS cap)",
     )
     patch_replace(
         objc_mm,

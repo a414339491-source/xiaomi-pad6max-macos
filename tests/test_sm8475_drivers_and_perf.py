@@ -855,7 +855,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("a730_compact_linear_fb_keep_gmem", nm)
         self.assertIn("(pass_draw_count <= 16u)", nm)
         self.assertNotIn("a730_linear_present_keep_gmem", nm)
-        self.assertIn("offload WindowServer commitAndWaitUntilSubmitted with satisfied event waits", nm)
+        self.assertIn("offload WindowServer commitAndWaitUntilSubmitted with event waits", nm)
+        self.assertIn("fix ca-free-wakeup ahead=start+effRefresh", nm)
         self.assertIn("enable scheduled present on single-ring A730", nm)
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
