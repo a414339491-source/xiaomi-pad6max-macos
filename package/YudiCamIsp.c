@@ -215,11 +215,20 @@ static inline void split_bayer(QcomCamBayerFmt fmt, int32_t p00, int32_t p01,
 
 /* Smooth EMA state for AWB/AE so brightness and white balance never flicker frame-to-frame */
 static uint32_t gEmaGainR = 0U, gEmaGainG = 0U, gEmaGainB = 0U;
+static uint32_t gEmaRawW = 0U;
+static uint32_t gEmaFmt = 0xFFFFFFFFU;
 
 static void compute_ae_awb_gains(const uint8_t *raw, uint32_t raw_w, uint32_t raw_h,
                                  uint32_t raw_stride, QcomCamBayerFmt fmt, int32_t blk,
                                  uint32_t *out_gain_r, uint32_t *out_gain_g, uint32_t *out_gain_b)
 {
+    if (gEmaRawW != raw_w || gEmaFmt != (uint32_t)fmt) {
+        gEmaGainR = 0U;
+        gEmaGainG = 0U;
+        gEmaGainB = 0U;
+        gEmaRawW = raw_w;
+        gEmaFmt = (uint32_t)fmt;
+    }
     /* Center-weighted 30x16 sampling grid in full 10-bit precision */
     uint64_t sum_r = 0ULL, sum_g = 0ULL, sum_b = 0ULL;
     uint32_t weight_total = 0U;

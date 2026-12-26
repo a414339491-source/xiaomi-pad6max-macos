@@ -699,12 +699,18 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("20ull * NSEC_PER_MSEC", btn)
         self.assertIn("br_read8(gObs.va, &gArb, gPon, kRtSts, &rt)", btn)
 
-        # 2. Camera lock-free 10-bit Color ISP + batch UVC Bulk-IN + direct GIC SPI wake + hardware AE
+        # 2. Camera lock-free 10-bit Color ISP + batch UVC Bulk-IN + direct GIC SPI wake + hardware AE + clean stop/reset + RGGB
         cam = (REPO / "scripts/yudi_patches/camera.py").read_text(encoding="utf-8")
         self.assertIn("YudiCamIsp.c", cam)
         self.assertIn("[YUDI-CAM-ISP]", cam)
         self.assertIn("if (gCam.irqAttached[idx])", cam)
         self.assertIn("qcom_cam_sensor_set_exposure(&gCam.pipe.ops, d->id, exp)", cam)
+        self.assertIn(".bayer_fmt         = QCOM_CAM_BAYER_RGGB,", cam)
+        self.assertIn("CSID780_SELECT_HW_RST | (1U << 1) | CSID780_SELECT_IRQ_RST", cam)
+        self.assertIn("qcom_cam_csid_rup_aup(&p->ops, d->csid_region, 0U);", cam)
+        self.assertIn('dc civac, %0', cam)
+        isp_c = (REPO / "package/YudiCamIsp.c").read_text(encoding="utf-8")
+        self.assertIn("if (gEmaRawW != raw_w || gEmaFmt != (uint32_t)fmt)", isp_c)
         uvc = (REPO / "package/ShengVirtualUvc.cpp").read_text(encoding="utf-8")
         self.assertIn("kBulkBatchMax = 8", uvc)
         self.assertIn("completeReqBatchOnWorkLoop", uvc)
