@@ -56,4 +56,15 @@ extern "C" void *arm64_platform_idle_enter_hook = nullptr;
 extern "C" void *arm64_platform_idle_resume_hook = nullptr;
 extern "C" volatile uint32_t native_external_display_active = 0;
 extern "C" void sheng_gpu_note_display_wait(void) {}
+/* Optional planar IOSurface & DSI backlight hooks referenced by GopFramebuffer@94af491. */
+extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) { return 0; }
+extern "C" uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) { return 0; }
+extern "C" OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) { return nullptr; }
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+extern "C" IOReturn sheng_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
+extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) { return kIOReturnUnsupported; }
 '''
