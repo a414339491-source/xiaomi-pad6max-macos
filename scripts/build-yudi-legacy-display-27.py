@@ -371,6 +371,25 @@ if 'copyRotatedBgra(' not in nld_txt:
     require(anchor_helper in nld_txt, 'NativeLegacyDisplay.cpp missing convertHalfRows anchor')
     nld_txt = nld_txt.replace(anchor_helper, ROT_HELPER + anchor_helper, 1)
 
+    old_val_v2 = '''                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                const bool layer0Ok=word(0x268u)==0u && word(0x214u)<=1u &&
+                                    (word(0x258u)&0x7fffffffu)==0u && (bytes[0x22du+8u]&1u)==0u;
+                if(width && height &&
+                   native_legacy_rect_in_bounds(srcRect,16384,16384) &&
+                   native_legacy_rect_in_bounds(dstRect,width,height) &&
+                   options && layer0Ok && word(kRequestDims)==width && word(kRequestDims+4)==height) {'''
+    new_val_v2 = '''                const uint32_t opt0=word(kRequestOptions), opt1=word(kRequestOptions+4), opt2=word(kRequestOptions+8);
+                const uint32_t dimW=word(kRequestDims), dimH=word(kRequestDims+4);
+                const bool swapRect=(srcRect[0]==0 && srcRect[1]==0 && srcRect[2]==height && srcRect[3]==width);
+                const bool options=((opt0 & ~0x7u)==0 && opt1==0 && opt2==0);
+                const bool layer0Ok=word(0x268u)==0u && word(0x214u)<=1u &&
+                                    (word(0x258u)&0x7fffffffu)==0u && (bytes[0x22du+8u]&1u)==0u;
+                const bool dstOk=native_legacy_rect_in_bounds(dstRect,width,height) ||
+                    (swapRect && dstRect[0]==0 && dstRect[1]==0 && dstRect[2]==height && dstRect[3]==width);
+                const bool dimsOk=(dimW==width && dimH==height) || (swapRect && dimW==height && dimH==width);
+                if(width && height &&
+                   native_legacy_rect_in_bounds(srcRect,16384,16384) &&
+                   dstOk && options && layer0Ok && dimsOk) {'''
     old_val = '''                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
@@ -386,8 +405,11 @@ if 'copyRotatedBgra(' not in nld_txt:
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
                    dstOk && options && dimsOk) {'''
-    require(old_val in nld_txt, 'NativeLegacyDisplay.cpp missing validateSwap anchor')
-    nld_txt = nld_txt.replace(old_val, new_val, 1)
+    if old_val_v2 in nld_txt:
+        nld_txt = nld_txt.replace(old_val_v2, new_val_v2, 1)
+    else:
+        require(old_val in nld_txt, 'NativeLegacyDisplay.cpp missing validateSwap anchor')
+        nld_txt = nld_txt.replace(old_val, new_val, 1)
 
     old_xfer = '''        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
            !nativeScanoutFormat(format,planes) ||
