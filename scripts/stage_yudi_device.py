@@ -762,20 +762,8 @@ def main() -> int:
         "__attribute__((weak, visibility(\\"hidden\\"))) int native_gpu_role_thread(void) { return 0; }\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) int nw_awdl_diag_rxcfg(void) { return 0; }\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) uint64_t *native_legacy_vsync_ring = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_stage = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_opens = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_messages = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_paravirt_refused = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_sessions = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_in = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_out = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_frames_dropped = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_errors = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile uint32_t vt_host_error_stage = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) volatile int32_t vt_host_error_value = 0;\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_thermal_level_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_board_clock_probe(void) {}\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_video_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_wifi_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_adsp_probe(void) {}\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) void sheng_battery_probe(void) {}\\n"
@@ -1079,12 +1067,31 @@ def stage_device(
             )
         cam_sub = cam_cache
 
+    iris_sub = sheng_dir / "drivers" / "QcomIris"
+    if not (iris_sub / "include" / "QcomIrisDevice.h").is_file():
+        iris_cache = ws_root / ".cache-qcom-iris"
+        if not (iris_cache / "include" / "QcomIrisDevice.h").is_file():
+            if iris_cache.exists():
+                shutil.rmtree(iris_cache)
+            subprocess.run(
+                ["git", "clone", "https://github.com/UniXNU/QcomIris.git", str(iris_cache)],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(iris_cache), "checkout", "--force", "3944d59"],
+                check=True,
+            )
+            subprocess.run(["python3", str(iris_cache / "tools" / "fetch-sources.py")], check=True)
+        iris_sub = iris_cache
+
     for drv in ("ShengHidInput", "QcomDwc3", "QcaBluetooth"):
         src_drv = sheng_dir / "drivers" / drv
         if src_drv.is_dir():
             shutil.copytree(src_drv, yudi_dev / "drivers" / drv, dirs_exist_ok=True)
     if (cam_sub / "include" / "QcomCamPipeline.h").is_file():
         shutil.copytree(cam_sub, yudi_dev / "drivers" / "QcomCamera", dirs_exist_ok=True)
+    if (iris_sub / "include" / "QcomIrisDevice.h").is_file():
+        shutil.copytree(iris_sub, yudi_dev / "drivers" / "QcomIris", dirs_exist_ok=True)
 
     pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
     if pol_src.is_dir():

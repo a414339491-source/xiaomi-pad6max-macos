@@ -22,6 +22,7 @@ from yudi_patches.cpufreq_thermal import CF_REPLS, TH_HREPLS, TH_REPLS
 from yudi_patches.display_support import LEGACY_DISPLAY_SUPPORT_CPP
 from yudi_patches.keyboard import KBP_REPLS
 from yudi_patches.usb_dwc3 import DWC_REPLS
+from yudi_patches.video_venus import build_video_venus
 import struct
 import subprocess
 import sys
@@ -1521,7 +1522,22 @@ cam_objs = build_camera(
     discriminator_fn=discriminator,
 )
 
-print('Six-track build: ADSP+CDSP NPU (PAS 1 + PAS 18) + Battery + Audio (8xCS35L43+4xDMIC) + Wi-Fi + BT + Camera (IMX596+S5KJN1 UVC 1.1)')
+# Track 6: SM8475 Venus/Iris2 VPU 2.0 (vpu20_4v.mbn, HFI Gen2) + AppleVideoToolboxParavirtualizationDriver
+IRIS_DIR = Path(os.environ.get('QCOM_IRIS_DIR') or (DEVICE / 'drivers/QcomIris'))
+video_objs = build_video_venus(
+    out_root=OUT,
+    root_dir=ROOT,
+    device_dir=DEVICE,
+    kits_dir=KITS,
+    iris_dir=IRIS_DIR,
+    llvm_dir=llvm,
+    run_fn=run,
+    require_fn=require,
+    compile_c_fn=compile_c,
+    compile_cpp_fn=compile_cpp,
+)
+
+print('Seven-track build: ADSP+CDSP NPU (PAS 1+18) + Battery + Audio + Wi-Fi + BT + Camera (UVC 1.1) + Venus/Iris2 VideoToolbox')
 
 # 4. Archive everything into libNativeLegacyDisplay.late.a
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -1542,7 +1558,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', cdsp_svc_late, *adsp_c_objs,
      BATT_OUT / 'YudiBattmgr.o', BATT_OUT / 'YudiBatteryProbe.o', batt_late,
      AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
-     *wifi_objs, *bt_objs, *cam_objs])
+     *wifi_objs, *bt_objs, *cam_objs, *video_objs])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',

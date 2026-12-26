@@ -120,6 +120,25 @@ extern volatile int32_t native_slpi_frpc[8] __attribute__((weak_import));
 extern volatile uint32_t native_slpi_svcs[16] __attribute__((weak_import));
 extern char native_slpi_text[128] __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern char native_video_text[128] __attribute__((weak_import));
+extern char native_video_fw_error[6][200] __attribute__((weak_import));
+extern volatile uint32_t native_video_fw_errors __attribute__((weak_import));
+extern volatile int native_vtpv_stats[4] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_opens __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_messages __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_refused __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_sent __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_dropped __attribute__((weak_import));
+extern volatile uint32_t vt_host_sessions __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_in __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+extern volatile uint32_t vt_host_frames_dropped __attribute__((weak_import));
+extern volatile uint32_t vt_host_errors __attribute__((weak_import));
+extern volatile uint32_t vt_host_error_stage __attribute__((weak_import));
+extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
 }
 
 namespace YudiCdc {
@@ -648,7 +667,7 @@ static int parseIntList(const char *s, int32_t *out, int maxN) {
 static void handleConsoleCmd(const char *cmd) {
     char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | video | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
     } else if (!strcmp(cmd, "stats")) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
@@ -1046,6 +1065,55 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint(buf);
         } else {
             conPrint("usage: cam stop [0|1]\r\n");
+        }
+    } else if (!strcmp(cmd, "video")) {
+        if (&native_video_stats) {
+            snprintf(buf, sizeof(buf),
+                     "video st=%d err=%d bank=%d asid=%d oas=%d irq=%d thr=%d core=%d syserr=0x%x rec=%d susp=%d fw=%d vcc=0x%x scm=(%d,%d) rpmh=0x%x mmu=%d kb=%d bufs=%d\r\n",
+                     native_video_stats[0], native_video_stats[1],
+                     native_video_stats[2] & 0xff, (native_video_stats[2] >> 8) & 0xff, (native_video_stats[2] >> 24) & 0xff,
+                     native_video_stats[3], native_video_stats[4], native_video_stats[5],
+                     (unsigned)native_video_stats[6], native_video_stats[7], native_video_stats[8],
+                     native_video_stats[10], (unsigned)native_video_stats[11],
+                     native_video_stats[12], native_video_stats[13], (unsigned)native_video_stats[14],
+                     native_video_stats[15], native_video_stats[16] * 4, native_video_stats[17]);
+            conPrint(buf);
+        } else {
+            conPrint("video: unavailable\r\n");
+        }
+        if (&native_video_text && native_video_text[0]) {
+            snprintf(buf, sizeof(buf), "video_fw: %s\r\n", native_video_text);
+            conPrint(buf);
+        }
+        if (&vt_paravirt_stage && &vt_host_sessions) {
+            snprintf(buf, sizeof(buf),
+                     "vtpv attach=%d stage=%u opens=%u msg=%u ref=%u sent=%u drop=%u | host sess=%u in=%u out=%u drop=%u err=%u(st=%u,val=%d)\r\n",
+                     &native_vtpv_stats ? native_vtpv_stats[0] : -99,
+                     vt_paravirt_stage, &vt_paravirt_opens ? vt_paravirt_opens : 0u,
+                     &vt_paravirt_messages ? vt_paravirt_messages : 0u,
+                     &vt_paravirt_refused ? vt_paravirt_refused : 0u,
+                     &vt_paravirt_sent ? vt_paravirt_sent : 0u,
+                     &vt_paravirt_dropped ? vt_paravirt_dropped : 0u,
+                     vt_host_sessions, &vt_host_frames_in ? vt_host_frames_in : 0u,
+                     &vt_host_frames_out ? vt_host_frames_out : 0u,
+                     &vt_host_frames_dropped ? vt_host_frames_dropped : 0u,
+                     &vt_host_errors ? vt_host_errors : 0u,
+                     &vt_host_error_stage ? vt_host_error_stage : 0u,
+                     &vt_host_error_value ? vt_host_error_value : 0);
+            conPrint(buf);
+        }
+        if (&iris_media_stats) {
+            snprintf(buf, sizeof(buf),
+                     "iris_media [%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]\r\n",
+                     iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[3],
+                     iris_media_stats[4], iris_media_stats[5], iris_media_stats[6], iris_media_stats[7],
+                     iris_media_stats[8], iris_media_stats[9]);
+            conPrint(buf);
+        }
+        if (&native_video_fw_errors && native_video_fw_errors && &native_video_fw_error) {
+            const uint32_t e = native_video_fw_errors;
+            snprintf(buf, sizeof(buf), "video_fw_err(%u): %s\r\n", e, native_video_fw_error[0]);
+            conPrint(buf);
         }
     } else if (!strcmp(cmd, "modem check")) {
         if (yudi_modem_probe) {
