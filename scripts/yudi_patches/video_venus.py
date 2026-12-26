@@ -135,91 +135,20 @@ VIDEO_PROBE_REPLS = [
         'int setHwmode(void *) {return sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true) ? 0 : -EIO;}',
         'int setHwmode(void *)\n'
         '{\n'
-        '    IOLog("[YUDI-VID] setHwmode: pulsing 0xa0160 + MVS0 HW_CTRL\\n");\n'
         '    wr(v.vpu, 0xa0160u, 3u);\n'
         '    wr(v.vpu, 0xa0160u, 2u);\n'
         '    wr(v.vpu, 0xa0160u, 0u);\n'
-        '    const bool ok = sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true);\n'
-        '    IOLog("[YUDI-VID] setHwmode -> %d\\n", ok ? 1 : 0);\n'
-        '    return ok ? 0 : -EIO;\n'
+        '    return sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true) ? 0 : -EIO;\n'
         '}',
     ),
-    # Step-by-step live bringup telemetry for vote / powerOnController / powerOnHardware / loadFirmwareImage / start
-    (
-        '    v.voted = ok;\n'
-        '    return ok;\n'
-        '}',
-        '    IOLog("[YUDI-VID] vote -> ok=%d found=0x%x\\n", ok ? 1 : 0, (unsigned)native_video_stats[14]);\n'
-        '    v.voted = ok;\n'
-        '    return ok;\n'
-        '}',
-    ),
-    (
-        'int powerOnController(void *)\n'
-        '{\n'
-        '    if (!vote()) return -EIO;\n'
-        '    if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {\n'
-        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
-        '        return -EIO;\n'
-        '    }\n'
-        '    return 0;\n'
-        '}',
-        'int powerOnController(void *)\n'
-        '{\n'
-        '    IOLog("[YUDI-VID] powerOnController: enter\\n");\n'
-        '    if (!vote()) return -EIO;\n'
-        '    IOLog("[YUDI-VID] powerOnController: video_cc_configure(%u)\\n", kMvs0Hz);\n'
-        '    if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz)) {\n'
-        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
-        '        IOLog("[YUDI-VID] video_cc_configure FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
-        '        return -EIO;\n'
-        '    }\n'
-        '    IOLog("[YUDI-VID] powerOnController: controller_on (mvs0c_div=%u mvs0_div=%u)\\n", v.cc.mvs0c_div, v.cc.mvs0_div);\n'
-        '    if (!sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {\n'
-        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
-        '        IOLog("[YUDI-VID] controller_on FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
-        '        return -EIO;\n'
-        '    }\n'
-        '    IOLog("[YUDI-VID] powerOnController: OK\\n");\n'
-        '    return 0;\n'
-        '}',
-    ),
-    (
-        'int powerOnHardware(void *)\n'
-        '{\n'
-        '    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) return 0;\n'
-        '    native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
-        '    return -EIO;\n'
-        '}',
-        'int powerOnHardware(void *)\n'
-        '{\n'
-        '    IOLog("[YUDI-VID] powerOnHardware: enter\\n");\n'
-        '    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {\n'
-        '        IOLog("[YUDI-VID] powerOnHardware: OK\\n");\n'
-        '        return 0;\n'
-        '    }\n'
-        '    native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
-        '    IOLog("[YUDI-VID] powerOnHardware FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
-        '    return -EIO;\n'
-        '}',
-    ),
-    (
-        '    if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;\n'
-        '    // tz_cp_config_vpu3\n'
-        '    if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {',
-        '    IOLog("[YUDI-VID] loadFw: segs loaded rc=%d -> PAS_AUTH_AND_RESET(9)\\n", rc);\n'
-        '    if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;\n'
-        '    IOLog("[YUDI-VID] loadFw: PAS_AUTH rc=%d x0=%d x1=0x%x -> MP_VIDEO_VAR\\n", rc, native_video_stats[12], (unsigned)native_video_stats[13]);\n'
-        '    // tz_cp_config_vpu2/vpu3 (identical: 0, 0x25800000, 0x01000000, 0x24800000)\n'
-        '    if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {',
-    ),
+    # Concise one-shot start() summary log
     (
         '    __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);\n'
         '    native_video_stats[0] = StReady;\n'
         '    return true;',
         '    __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);\n'
         '    native_video_stats[0] = StReady;\n'
-        '    IOLog("[YUDI-VID] start READY: bank=%u asid=%u out_bits=%u uc_iova=0x%x\\n", v.domain.bank, v.domain.asid, (unsigned)v.mmu.arena.config.output_bits, v.uc.iova);\n'
+        '    IOLog("[YUDI-VID] SM8475 Venus/Iris2 VPU 2.0 ready: bank=%u asid=%u oas=%u uc=0x%x\\n", v.domain.bank, v.domain.asid, (unsigned)v.mmu.arena.config.output_bits, v.uc.iova);\n'
         '    return true;',
     ),
     # 3-path firmware lookup: /private/var/ngpu -> /Users/yudi/.yudi-firmware -> modem:vpu20_4v
@@ -308,6 +237,22 @@ IRIS_CORE_VPU2_REPLS = [
     ),
 ]
 
+IRIS_SESSION_VPU2_REPLS = [
+    # SM8475 VPU 2.0 (vpu20_4v.mbn / msm_vdec.c line 1315): HFI_CMD_RESUME takes HFI_PAYLOAD_NONE, NULL, 0
+    # (SM8550 VPU 3.0's HFI_PAYLOAD_U32 triggers vCmd_ParseC2Command(1439): Error in HFI_CMD_RESUME on VPU 2.0).
+    (
+        'static int resume(struct qcom_iris_session *s, bool input, uint32_t what)\n'
+        '{\n'
+        '    return command(s, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_U32, &what, 4);\n'
+        '}',
+        'static int resume(struct qcom_iris_session *s, bool input, uint32_t what)\n'
+        '{\n'
+        '    (void)what;\n'
+        '    return command(s, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);\n'
+        '}',
+    ),
+]
+
 VTHOST_VPU2_REPLS = [
     # SM8475 VPU 2.0 supports H.264, HEVC 8/10-bit, and VP9 in hardware; AV1 is VPU 3.0+ only.
     (
@@ -363,10 +308,14 @@ def build_video_venus(
     c_out = video_out / 'c'
     c_out.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage SM8475-patched IrisCore.c and compile all QcomIris C modules + iris_vpu_buffer.c
+    # 1. Stage SM8475-patched IrisCore.c + IrisSession.c and compile all QcomIris C modules + iris_vpu_buffer.c
     patched_core = video_out / 'IrisCore.c'
     core_txt = apply_replacements((iris_dir / 'src/IrisCore.c').read_text(), IRIS_CORE_VPU2_REPLS, 'IrisCore.c')
     patched_core.write_text(core_txt)
+
+    patched_sess = video_out / 'IrisSession.c'
+    sess_txt = apply_replacements((iris_dir / 'src/IrisSession.c').read_text(), IRIS_SESSION_VPU2_REPLS, 'IrisSession.c')
+    patched_sess.write_text(sess_txt)
 
     c_inc = (
         '-Os',
@@ -380,7 +329,12 @@ def build_video_venus(
     )
     objs: list[Path] = []
     for src in sorted((iris_dir / 'src').glob('*.c')):
-        actual = patched_core if src.name == 'IrisCore.c' else src
+        if src.name == 'IrisCore.c':
+            actual = patched_core
+        elif src.name == 'IrisSession.c':
+            actual = patched_sess
+        else:
+            actual = src
         obj = c_out / (src.stem + '.o')
         compile_c_fn(actual, obj, extra=c_inc)
         objs.append(obj)

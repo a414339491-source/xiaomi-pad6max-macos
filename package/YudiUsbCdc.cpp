@@ -1104,10 +1104,12 @@ static void handleConsoleCmd(const char *cmd) {
         }
         if (&iris_media_stats) {
             snprintf(buf, sizeof(buf),
-                     "iris_media [%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]\r\n",
+                     "iris_media open=%u close=%u psc=%u unsup=%u fail=%u err=0x%x drop=%u bit=0x%x dim=%ux%u inQ=%u outQ=%u outOk=%u outErr=%u ioctl=0x%x\r\n",
                      iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[3],
                      iris_media_stats[4], iris_media_stats[5], iris_media_stats[6], iris_media_stats[7],
-                     iris_media_stats[8], iris_media_stats[9]);
+                     iris_media_stats[8] >> 16, iris_media_stats[8] & 0xffffu,
+                     iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
+                     iris_media_stats[13]);
             conPrint(buf);
         }
         if (&native_video_fw_errors && native_video_fw_errors && &native_video_fw_error) {
