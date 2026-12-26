@@ -1067,22 +1067,29 @@ def stage_device(
             )
         cam_sub = cam_cache
 
-    iris_sub = sheng_dir / "drivers" / "QcomIris"
-    if not (iris_sub / "include" / "QcomIrisDevice.h").is_file():
-        iris_cache = ws_root / ".cache-qcom-iris"
-        if not (iris_cache / "include" / "QcomIrisDevice.h").is_file():
-            if iris_cache.exists():
-                shutil.rmtree(iris_cache)
-            subprocess.run(
-                ["git", "clone", "https://github.com/UniXNU/QcomIris.git", str(iris_cache)],
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-C", str(iris_cache), "checkout", "--force", "3944d59"],
-                check=True,
-            )
-            subprocess.run(["python3", str(iris_cache / "tools" / "fetch-sources.py")], check=True)
+    # Always prefer the pinned QcomIris cache (3944d59 + verified Linux v7.3.3 iris sources) over
+    # UniXNU-sheng@632d260's older vendored drivers/QcomIris (which lacks deps/linux and newer fixes).
+    iris_cache = ws_root / ".cache-qcom-iris"
+    iris_linux_rel = Path("deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c")
+    if (iris_cache / "include" / "QcomIrisDevice.h").is_file() and (iris_cache / iris_linux_rel).is_file():
         iris_sub = iris_cache
+    else:
+        iris_sub = sheng_dir / "drivers" / "QcomIris"
+        if not ((iris_sub / "include" / "QcomIrisDevice.h").is_file() and (iris_sub / iris_linux_rel).is_file()):
+            if not (iris_cache / "include" / "QcomIrisDevice.h").is_file():
+                if iris_cache.exists():
+                    shutil.rmtree(iris_cache)
+                subprocess.run(
+                    ["git", "clone", "https://github.com/UniXNU/QcomIris.git", str(iris_cache)],
+                    check=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(iris_cache), "checkout", "--force", "3944d59"],
+                    check=True,
+                )
+            if not (iris_cache / iris_linux_rel).is_file():
+                subprocess.run(["python3", str(iris_cache / "tools" / "fetch-sources.py")], check=True)
+            iris_sub = iris_cache
 
     for drv in ("ShengHidInput", "QcomDwc3", "QcaBluetooth"):
         src_drv = sheng_dir / "drivers" / drv

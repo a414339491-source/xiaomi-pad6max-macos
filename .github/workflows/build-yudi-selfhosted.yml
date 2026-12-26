@@ -435,7 +435,9 @@ jobs:
             git_retry git clone https://github.com/UniXNU/UniXNU.git UniXNU
           else
             git -C UniXNU checkout -- .
-            git_retry git -C UniXNU fetch --prune origin
+            if ! git -C UniXNU cat-file -e "${CORE_REF}^{commit}" 2>/dev/null; then
+              git_retry git -C UniXNU fetch --prune origin
+            fi
           fi
           git -C UniXNU checkout --force "origin/${CORE_REF}" 2>/dev/null || git -C UniXNU checkout --force "${CORE_REF}"
           # Initialize/repair submodules one-by-one with --force and retry (recovers any partial/dirty tree)
@@ -460,11 +462,15 @@ jobs:
           # owned_coherent default, IFPC preemption/SMMU OOB fixes) while keeping UniXNU core @ 6a8a363.
           GOP_SHA="94af491"
           ADRENO_SHA="f24b2ab"
-          git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
+          if ! git -C UniXNU/drivers/GopFramebuffer cat-file -e "${GOP_SHA}^{commit}" 2>/dev/null; then
+            git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
+          fi
           git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
           # Mark GopFramebuffer tracked file locally modified so unixnu/feeds.py preserves our 94af491 pin instead of reverting to 6a8a363's gitlink.
           printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
-          git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
+          if ! git -C UniXNU/drivers/Adreno740 cat-file -e "${ADRENO_SHA}^{commit}" 2>/dev/null; then
+            git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
+          fi
           git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
           echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
           echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
@@ -483,7 +489,7 @@ jobs:
           SHENG_SHA="632d260efe314b07a481d260367b4d4984a2c4b2"
           if [ ! -d UniXNU-sheng/.git ]; then
             git_retry git clone https://github.com/UniXNU/UniXNU-sheng.git UniXNU-sheng
-          else
+          elif ! git -C UniXNU-sheng cat-file -e "${SHENG_SHA}^{commit}" 2>/dev/null; then
             git -C UniXNU-sheng fetch --prune origin || true
           fi
           git -C UniXNU-sheng checkout --force "$SHENG_SHA"
@@ -495,7 +501,7 @@ jobs:
           if [ ! -d .cache-qcom-camera/.git ]; then
             rm -rf .cache-qcom-camera
             git_retry git clone https://github.com/UniXNU/QcomCamera.git .cache-qcom-camera
-          else
+          elif ! git -C .cache-qcom-camera cat-file -e "${QCAM_SHA}^{commit}" 2>/dev/null; then
             git -C .cache-qcom-camera fetch --prune origin || true
           fi
           git -C .cache-qcom-camera checkout --force "$QCAM_SHA"
@@ -505,7 +511,7 @@ jobs:
           if [ ! -d .cache-qcom-iris/.git ]; then
             rm -rf .cache-qcom-iris
             git_retry git clone https://github.com/UniXNU/QcomIris.git .cache-qcom-iris
-          else
+          elif ! git -C .cache-qcom-iris cat-file -e "${QIRIS_SHA}^{commit}" 2>/dev/null; then
             git -C .cache-qcom-iris fetch --prune origin || true
           fi
           git -C .cache-qcom-iris checkout --force "$QIRIS_SHA"
@@ -521,6 +527,7 @@ jobs:
             fi
           done
           python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+          test -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
           # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via api.github.com (verified working on runner)
           mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
           for f in btqca.c btqca.h; do
