@@ -646,18 +646,19 @@ static void slpiBringUp() {
     }
     IOLog("[YUDI-SLPI] 5d:slpiLoadSegments(0x%llx, 0x%llx)\n", (unsigned long long)kSlpiBase, (unsigned long long)kSlpiSize);
     {
-        /* 4 KiB single-page static bounce buffer + strictly-aligned Device-safe copy (no unaligned stp q on Device memory!). */
-        static uint8_t gSlpiBounce[4096] __attribute__((aligned(4096)));
+        /* 4 KiB heap bounce buffer + strictly-aligned Device-safe copy (keeps static __DATA compact). */
+        constexpr size_t kBounceSize = 4096u;
+        uint8_t *gSlpiBounce = static_cast<uint8_t *>(IOMallocData(kBounceSize));
         unsigned loadedSegs = 0;
-        rc = 0;
+        rc = gSlpiBounce ? 0 : -12;
         for (unsigned i = 0; !rc && i < gSlpiImage.mdt.count; ++i) {
             const QcomMdtSegment &s = gSlpiImage.mdt.segment[i];
             uint64_t at = 0;
             if (!s.load) continue;
             if (qcom_mdt_place(&gSlpiImage.mdt, i, kSlpiBase, kSlpiSize, &at)) { rc = -7; break; }
             for (uint64_t done = 0; !rc && done < s.memory_size;) {
-                const size_t n = (s.memory_size - done < sizeof(gSlpiBounce))
-                    ? (size_t)(s.memory_size - done) : sizeof(gSlpiBounce);
+                const size_t n = (s.memory_size - done < kBounceSize)
+                    ? (size_t)(s.memory_size - done) : kBounceSize;
                 const size_t file = (done < s.file_size)
                     ? ((s.file_size - done < n) ? (size_t)(s.file_size - done) : n)
                     : 0u;
@@ -677,6 +678,7 @@ static void slpiBringUp() {
             }
             ++loadedSegs;
         }
+        if (gSlpiBounce) IOFreeData(gSlpiBounce, kBounceSize);
         IOLog("[YUDI-SLPI] 5d6:done rc=%d segs=%u\n", rc, loadedSegs);
         IOSleep(15);
     }

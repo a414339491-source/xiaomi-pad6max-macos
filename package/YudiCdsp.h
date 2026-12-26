@@ -910,7 +910,12 @@ static void cdspBringUp() {
     }
 
     {
-        static uint8_t gCdspBounce[16384] __attribute__((aligned(4096)));
+        constexpr size_t kBounceSize = 16384u;
+        uint8_t *gCdspBounce = static_cast<uint8_t *>(IOMallocData(kBounceSize));
+        if (!gCdspBounce) {
+            abortBoot(5, -12, "alloc cdsp bounce failed", true);
+            return;
+        }
         const uint64_t pmask = static_cast<uint64_t>(PAGE_SIZE) - 1ull;
         rc = 0;
         for (unsigned i = 0; !rc && i < gCdspImage.mdt.count; ++i) {
@@ -919,8 +924,8 @@ static void cdspBringUp() {
             if (!s.load) continue;
             if (qcom_mdt_place(&gCdspImage.mdt, i, kCdspBase, kCdspSize, &at)) { rc = -7; break; }
             for (uint64_t done = 0; !rc && done < s.memory_size;) {
-                const size_t n = (s.memory_size - done < sizeof(gCdspBounce))
-                    ? (size_t)(s.memory_size - done) : sizeof(gCdspBounce);
+                const size_t n = (s.memory_size - done < kBounceSize)
+                    ? (size_t)(s.memory_size - done) : kBounceSize;
                 const size_t file = (done < s.file_size)
                     ? ((s.file_size - done < n) ? (size_t)(s.file_size - done) : n) : 0u;
                 const uint64_t phys = kCdspBase + at + done;
@@ -938,6 +943,7 @@ static void cdspBringUp() {
                 done += n;
             }
         }
+        IOFreeData(gCdspBounce, kBounceSize);
     }
     if (rc) {
         abortBoot(5, rc, "loadSegments cdsp failed", true);

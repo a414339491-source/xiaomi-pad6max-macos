@@ -333,7 +333,7 @@ static unsigned gConTxBytes = 0;
 static char gCmdLine[96] = {};
 static unsigned gCmdLen = 0;
 static bool gCmdDiscard = false;
-static uint8_t gConOutBuf[16384] = {};
+static uint8_t gConOutBuf[8192] = {};
 static unsigned gConOutHead = 0, gConOutSize = 0;
 static const char *gMsgBufPtr = nullptr;
 static int gMsgBufSize = 0;
@@ -351,7 +351,7 @@ static bool gSshRxActive = false;
 static bool gSshTxActive = false;
 static bool gSshZlp = false;
 static unsigned gSshTxBytes = 0;
-static uint8_t gSshRxRing[32768] = {};
+static uint8_t gSshRxRing[8192] = {};
 static unsigned gSshRxHead = 0, gSshRxSize = 0;
 
 // Diagnostics
