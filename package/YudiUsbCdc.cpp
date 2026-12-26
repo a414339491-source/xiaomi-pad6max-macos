@@ -103,7 +103,6 @@ int qcom_camera_probe(void) __attribute__((weak_import));
 int qcom_camera_start(uint32_t) __attribute__((weak_import));
 void qcom_camera_stop(uint32_t) __attribute__((weak_import));
 void qcom_camera_idle(void) __attribute__((weak_import));
-int qcom_camera_diag_step(uint32_t) __attribute__((weak_import));
 void sheng_uvc_start(void) __attribute__((weak_import));
 size_t sheng_uvc_report(char *, size_t) __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
@@ -1015,16 +1014,6 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint(buf);
         } else {
             conPrint("usage: cam start [0|1]\r\n");
-        }
-    } else if (!strncmp(cmd, "cam diag ", 9)) {
-        int32_t step = 0;
-        (void)parseIntList(cmd + 9, &step, 1);
-        if (qcom_camera_diag_step && step > 0) {
-            const int rc = qcom_camera_diag_step(static_cast<uint32_t>(step));
-            snprintf(buf, sizeof(buf), "cam_diag(%d) rc=%d\r\n", step, rc);
-            conPrint(buf);
-        } else {
-            conPrint("usage: cam diag <1|2|3|30|4|5|6|7>\r\n");
         }
     } else if (!strcmp(cmd, "cam stop") || !strncmp(cmd, "cam stop ", 9)) {
         int32_t idx = 1;
