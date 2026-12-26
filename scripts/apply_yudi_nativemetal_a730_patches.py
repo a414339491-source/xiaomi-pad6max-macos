@@ -83,6 +83,40 @@ def main() -> None:
         "         ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_730) && a740_preamble_consts_enabled()))) {",
         "air_to_nir_cabi.cpp A730 preamble_consts parity",
     )
+    patch_replace(
+        nm / "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
+        "        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)\n"
+        "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));",
+        "        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)\n"
+        "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));\n"
+        "        base += \"+a730ff\";",
+        "air_to_nir_cabi.cpp bump compiler revision for A730 front_facing fix",
+    )
+    # 3a. air_to_nir.cpp: Adreno 730 (a7xx_gen1, has_implicit_fragface_fragcoord_ij_linear=False)
+    #     leaves hrN.x faceness unpopulated unless IJ_LINEAR_PIXEL is allocated as a real FS sysval
+    #     (SP_REG_PROG_ID_1.ij_linear_pixel + SP_PS_CNTL_1.sysval_regs_count + GRAS_CL/RB_INTERP_CNTL).
+    #     Setting GRAS_CL/RB_INTERP_CNTL.ij_linear_pixel without SP_REG_PROG_ID_1 hangs A730v3!
+    #     Keeping a real INTERP_MODE_NOPERSPECTIVE barycentric_pixel load live inside FrontFacing
+    #     fixes RenderBox path_interior signed winding (+1/-1) and eliminates the Lock Screen clock
+    #     bowtie corruption with 100% hardware FIFO consistency across GRAS/RB/SP.
+    patch_replace(
+        nm / "cpp/air-to-nir/src/air_to_nir.cpp",
+        "            case AirArgKind::FrontFacing:\n"
+        "                av.ssa = cast_sysval_to_type(nir_load_front_face(&b_, 1), tid);\n"
+        "                break;",
+        "            case AirArgKind::FrontFacing: {\n"
+        "                nir_def *ff = nir_load_front_face(&b_, 1);\n"
+        "                struct _nir_load_barycentric_pixel_indices lbi{};\n"
+        "                lbi.interp_mode = INTERP_MODE_NOPERSPECTIVE;\n"
+        "                nir_def *lin_ij = _nir_build_load_barycentric_pixel(&b_, 32, lbi);\n"
+        "                nir_def *lin_x = nir_channel(&b_, lin_ij, 0);\n"
+        "                nir_def *never_true = nir_feq(&b_, lin_x, nir_imm_float(&b_, -1.234567e+30f));\n"
+        "                ff = nir_ixor(&b_, ff, never_true);\n"
+        "                av.ssa = cast_sysval_to_type(ff, tid);\n"
+        "                break;\n"
+        "            }",
+        "air_to_nir.cpp A730 FrontFacing real IJ_LINEAR_PIXEL sysval allocation",
+    )
 
     # 3b. Rust metal-plan layout.rs: exact A730 2 MiB GMEM usable budget (0x1F8000 = 2 MiB - 4*8 KiB CCU)
     patch_replace(
@@ -247,23 +281,6 @@ def main() -> None:
         "        .color_offset = writer.is_a730() ? NM_A730_SYSMEM_COLOR_CCU_OFFSET : 0x180000u,\n"
         "    );",
         "sysmem_3d.cpp A730 sysmem CCU color_offset 0x100000",
-    )
-    # 5a. sysmem_3d.cpp: Adreno 730 (a7xx_gen1) has has_implicit_fragface_fragcoord_ij_linear = False!
-    #     Mesa tu_shader.cc:2721-2729 requires ij_linear_pixel=1 whenever frag_face is used.
-    #     Without this, [[front_facing]] is permanently false on A730 for shaders without linear varyings,
-    #     breaking RenderBox path_interior signed winding accumulation (+1/-1 into RG16F) and producing
-    #     giant bowtie wedges between macOS 27 Lock Screen Liquid Glass clock digits!
-    patch_replace(
-        nm / "cpp/pm4-a740/src/sysmem_3d.cpp",
-        "    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,\n"
-        "    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!\n"
-        "    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;",
-        "    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,\n"
-        "    // tu_shader.cc:2426-2485), whereas A730 (a7xx_gen1) has `has_implicit_fragface_fragcoord_ij_linear = False`\n"
-        "    // (tu_shader.cc:2721-2729): A730 MUST set ij_linear_pixel when frag_face is used!\n"
-        "    const bool a730_need_size = writer.is_a730() && frag_face;\n"
-        "    const bool need_size = a730_need_size || (valid_regid(ij_regid[3]) && !sample_shading);",
-        "sysmem_3d.cpp A730 a7xx_gen1 frag_face ij_linear_pixel fix",
     )
 
     # 5b. ib_writer.cpp: A730 UCHE_CACHE_WAYS=0 + full A2D sysmem clear-sync blit/UCHE/depth cache coherency
