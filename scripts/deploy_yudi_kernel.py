@@ -130,12 +130,12 @@ def pack_boot_image(
         return f"/workspace/yudi/{rel}"
 
     gpu_addon = gpu_addon_override or (
-        SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v11-p16384/desktop-addon-bt-lean.bin"
+        SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v12-p16384/desktop-addon-bt-lean.bin"
         if page_size == 16384
         else SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v4-p4096/desktop-addon-bt-lean.bin"
     )
     trustcache = trustcache_override or (
-        SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v11-bt-audio16k-npu-p16384.bin"
+        SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v12-bt-audio16k-npu-p16384.bin"
         if page_size == 16384
         else SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v4-bt-audio-p4096.bin"
     )
