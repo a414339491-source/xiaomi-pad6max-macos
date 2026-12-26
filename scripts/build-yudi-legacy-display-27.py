@@ -598,20 +598,36 @@ probe_txt = probe_txt.replace(
     1,
 )
 # Pull SM8475 YudiDpu81Backend.o strongly out of libNativeLegacyDisplay.late.a (registers NativeDpuBackend + UBWC 4.0).
-require('extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));' in probe_txt,
-        'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe weak_import declaration')
-require('if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();' in probe_txt,
-        'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe call')
-probe_txt = probe_txt.replace(
-    'extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));',
-    'extern "C" void sheng_dpu9_backend_probe(void);',
-    1,
-)
-probe_txt = probe_txt.replace(
-    'if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();',
-    'sheng_dpu9_backend_probe();',
-    1,
-)
+if 'sheng_dpu9_backend_probe' in probe_txt:
+    require('extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe weak_import declaration')
+    require('if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe call')
+    probe_txt = probe_txt.replace(
+        'extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));',
+        'extern "C" void sheng_dpu9_backend_probe(void);',
+        1,
+    )
+    probe_txt = probe_txt.replace(
+        'if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();',
+        'sheng_dpu9_backend_probe();',
+        1,
+    )
+else:
+    require('extern "C" void sheng_dpu_probe(void);' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_dpu_probe declaration')
+    require('sheng_dpu_probe();' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_dpu_probe call')
+    probe_txt = probe_txt.replace(
+        'extern "C" void sheng_dpu_probe(void);',
+        'extern "C" void sheng_dpu9_backend_probe(void);\nextern "C" void sheng_dpu_probe(void);',
+        1,
+    )
+    probe_txt = probe_txt.replace(
+        '    sheng_dpu_probe();',
+        '    sheng_dpu9_backend_probe();\n    sheng_dpu_probe();',
+        1,
+    )
 # Pull SM8475 WCN6855 BluetoothProbe.o strongly out of libYudiLegacyDisplay.a (opt-in via bluetooth=1).
 QBT_DIR = DEVICE / 'drivers/QcaBluetooth'
 if QBT_DIR.is_dir():
