@@ -533,6 +533,7 @@ BOOT_DIAG_EXPORT_C = """\
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <IOKit/IOLib.h>
 #include <stdint.h>
@@ -548,6 +549,7 @@ int boot_diag_stream(int (*emit)(const void *, uint32_t, void *), void *ctx) { (
 void boot_diag_shot_tick(unsigned sec) { (void)sec; }
 
 SYSCTL_DECL(_kern);
+SYSCTL_DECL(_hw);
 #define YUDI_LOAD32(sym) (&(sym) ? __atomic_load_n(&(sym), __ATOMIC_RELAXED) : 0u)
 extern _Bool native_aks_state_enabled(void) __attribute__((weak_import));
 extern uint32_t native_aks_lock_state(void) __attribute__((weak_import));
@@ -651,6 +653,35 @@ extern volatile uint32_t native_gpu_dcvs[6] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
+extern volatile int32_t yudi_dpu81_stats[8] __attribute__((weak_import));
+extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+
+static int unixnu_require_root(const struct sysctl_req *req) {
+  if (!req->newptr) return 0;
+  return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
+}
+
+static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const _Bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
+  int value = (ready && &native_dpu9_ubwc_mode)
+      ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)
+      : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  if (value && !ready) return ENOTSUP;
+  if (!&native_dpu9_ubwc_mode) return ENOTSUP;
+  __atomic_store_n(&native_dpu9_ubwc_mode, (int32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu_ubwc_scanout, "I", "Enable SM8475 DPU 8.1 UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)");
+
 static int yudi_telemetry SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char *buf = IOMallocData(2048);
@@ -679,6 +710,18 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     int n = snprintf(buf + off, 2048 - off,
                      "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u mhz=%u busy=%u\\n",
                      opp, native_gpu_perf_vote[1], dcvs_on, dcvs_lvl, mhz, dcvs_busy);
+    if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
+  }
+  if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {
+    const int32_t mode = &native_dpu9_ubwc_mode ? __atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE) : 0;
+    int n = snprintf(buf + off, 2048 - off,
+                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ubwc_rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u ent=%u\\n",
+                     yudi_dpu81_stats[0], yudi_dpu81_stats[1], yudi_dpu81_stats[2],
+                     yudi_dpu81_stats[3], yudi_dpu81_stats[4],
+                     yudi_dpu81_ubwc_diag[0], mode, yudi_dpu81_ubwc_diag[1],
+                     yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
+                     yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],
+                     yudi_dpu81_ubwc_diag[8]);
     if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
   }
   if (&sheng_cpufreq_snapshot_text) {

@@ -459,15 +459,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
 
     def test_dpu_cache_hit_and_a730_tile_max_1024(self) -> None:
         # Guard against returning false from native_dpu_ubwc_companion_matches (causes 2x/frame 20MB SMMU remaps + TLBIALL)
+        dpu = (REPO / "package/YudiDpu81Backend.cpp").read_text(encoding="utf-8")
+        self.assertIn("return (found == cur_active) && (!found || cur == comp_desc);", dpu)
         sup = (REPO / "scripts/yudi_patches/display_support.py").read_text(encoding="utf-8")
-        self.assertIn(
-            'native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *comp_desc, bool cur_active) { return !cur_active && !comp_desc; }',
-            sup,
-        )
-        self.assertNotIn(
-            'native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool) { return false; }',
-            sup,
-        )
+        self.assertNotIn("native_dpu_ubwc_companion_matches(", sup)
         # Guard Adreno 730v3 (FD725) hardware 1024x1024 GMEM tile limit + 0x100000 Sysmem CCU offset
         nm_patch = (REPO / "scripts/apply_yudi_nativemetal_a730_patches.py").read_text(encoding="utf-8")
         self.assertIn("NM_A730_TILE_MAX_W", nm_patch)
@@ -871,6 +866,43 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
 
         cdc = (REPO / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
         self.assertIn("fwait=(avg=%uus max=%uus >=8ms=%u) lat=(avg=%uus max=%uus)", cdc)
+
+    def test_dpu81_ubwc4_hardware_scanout_backend(self) -> None:
+        dpu = (REPO / "package/YudiDpu81Backend.cpp").read_text(encoding="utf-8")
+        for sym in (
+            "sm8475-dpu81-yudi",
+            "kUbwcBgraUnpackWzyx    = 0x03010002u",
+            "kUbwcStaticCtrlRgb40   = 1u << 30",
+            "kMdssUbwcDecHwVer      = 0x0058u",
+            "kMdssUbwcStaticReg     = 0x0144u",
+            "native_dpu_ubwc_ready",
+            "native_adreno_dpu_ubwc_ready",
+            "native_dpu_set_scanout_slot",
+            "native_adreno_is_dpu_scanout_surface",
+            "native_adreno_note_ubwc_companion",
+            "native_dpu_retain_ubwc_companion",
+            "native_dpu_ubwc_companion_matches",
+            "sheng_dpu9_backend_probe",
+        ):
+            self.assertIn(sym, dpu)
+
+        sup = (REPO / "scripts/yudi_patches/display_support.py").read_text(encoding="utf-8")
+        self.assertNotIn("native_dpu_ubwc_ready(void) { return false; }", sup)
+
+        bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertIn("YudiDpu81Backend.cpp", bld)
+        self.assertIn("YudiDpu81Backend.o", bld)
+        self.assertIn('extern "C" void sheng_dpu9_backend_probe(void);', bld)
+
+        stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("unixnu_dpu_ubwc_scanout", stg)
+        self.assertIn("SYSCTL_DECL(_hw);", stg)
+
+        bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertIn("dpu-ubwc=2", bwp)
+
+        cdc = (REPO / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
+        self.assertIn("dpu81 reg=%d pres=%d", cdc)
 
 
 if __name__ == "__main__":

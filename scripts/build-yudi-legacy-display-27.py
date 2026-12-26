@@ -597,6 +597,21 @@ probe_txt = probe_txt.replace(
     'sheng_sleep_probe();',
     1,
 )
+# Pull SM8475 YudiDpu81Backend.o strongly out of libNativeLegacyDisplay.late.a (registers NativeDpuBackend + UBWC 4.0).
+require('extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));' in probe_txt,
+        'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe weak_import declaration')
+require('if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();' in probe_txt,
+        'LegacyDisplayProbe.cpp missing sheng_dpu9_backend_probe call')
+probe_txt = probe_txt.replace(
+    'extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));',
+    'extern "C" void sheng_dpu9_backend_probe(void);',
+    1,
+)
+probe_txt = probe_txt.replace(
+    'if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();',
+    'sheng_dpu9_backend_probe();',
+    1,
+)
 # Pull SM8475 WCN6855 BluetoothProbe.o strongly out of libYudiLegacyDisplay.a (opt-in via bluetooth=1).
 QBT_DIR = DEVICE / 'drivers/QcaBluetooth'
 if QBT_DIR.is_dir():
@@ -1263,7 +1278,9 @@ dpu_txt = dpu_txt.replace('for (unsigned p = 0; p < 10; ++p) {', 'for (unsigned 
 dpu_src.write_text(dpu_txt)
 compile_cpp(dpu_src, CF_OUT / 'DisplayTimingProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
 compile_cpp(KITS / 'YudiDpuVblank.cpp', CF_OUT / 'YudiDpuVblank.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
-print('CpuFreq+Thermal+DPU: compiled SM8475 3-cluster EPSS governor + L3 DCVS + 2xTSENS v2 + DPU 8.0 inspector')
+compile_cpp(KITS / 'YudiDpu81Backend.cpp', CF_OUT / 'YudiDpu81Backend.o',
+            ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
+print('CpuFreq+Thermal+DPU: compiled SM8475 3-cluster EPSS governor + L3 DCVS + 2xTSENS v2 + DPU 8.1 UBWC 4.0 backend')
 
 # SM8475 (yudi) ADSP (PAS 1, no PAS 36 DTB) + GLINK + PMIC Battery (IOPMPowerSource)
 # Dual-source verified against stock yudi capep.dts & PongAdsp.cpp:
@@ -1456,7 +1473,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'YudiTrackpadMtFrame.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', BL_OUT / 'YudiPanelEsd.o', bl_late,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',
-     CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o', CF_OUT / 'YudiDpuVblank.o',
+     CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o', CF_OUT / 'YudiDpuVblank.o', CF_OUT / 'YudiDpu81Backend.o',
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', cdsp_svc_late, *adsp_c_objs,
      BATT_OUT / 'YudiBattmgr.o', BATT_OUT / 'YudiBatteryProbe.o', batt_late,
      AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,

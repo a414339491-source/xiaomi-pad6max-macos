@@ -68,6 +68,9 @@ extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint64_t yudi_dpu_vblank_irqs __attribute__((weak_import));
 extern volatile uint32_t yudi_dpu_vblank_stats[9] __attribute__((weak_import));
+extern volatile int32_t yudi_dpu81_stats[8] __attribute__((weak_import));
+extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 size_t yudi_backlight_info(char *, size_t) __attribute__((weak_import));
@@ -817,6 +820,18 @@ static void handleConsoleCmd(const char *cmd) {
                      (unsigned long long)yudi_dpu_vblank_irqs,
                      yudi_dpu_vblank_stats[2], yudi_dpu_vblank_stats[3], yudi_dpu_vblank_stats[5],
                      yudi_dpu_vblank_stats[6], yudi_dpu_vblank_stats[7], yudi_dpu_vblank_stats[8]);
+            conPrint(buf);
+        }
+        if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {
+            const int32_t mode = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
+            snprintf(buf, sizeof(buf),
+                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ubwc=(rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u last=0x%x ent=%u)\r\n",
+                     yudi_dpu81_stats[0], yudi_dpu81_stats[1], yudi_dpu81_stats[2],
+                     yudi_dpu81_stats[3], yudi_dpu81_stats[4],
+                     yudi_dpu81_ubwc_diag[0], mode, yudi_dpu81_ubwc_diag[1],
+                     yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
+                     yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],
+                     yudi_dpu81_ubwc_diag[7], yudi_dpu81_ubwc_diag[8]);
             conPrint(buf);
         }
     } else if (!strcmp(cmd, "buttons")) {
