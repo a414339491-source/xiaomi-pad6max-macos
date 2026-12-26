@@ -424,9 +424,11 @@ def main() -> None:
         "ib_writer.cpp FD730 UCHE_CACHE_WAYS=0",
     )
 
-    # 5c. emitter.cpp: enable UBWC-UCHE coherent barriers & 2 MiB GMEM-friendly 120 Hz policy on A730
-    #     (exclude a740_high_tile_color_early/demote & fb_persistent_1x_ok, keep 2880x1800 linear FB-fetch
-    #      Liquid Glass passes in on-chip 2 MiB GMEM SRAM, and reset primitive_restart across tiles!)
+    # 5c. emitter.cpp: enable UBWC-UCHE coherent barriers & silicon-tuned A730 SYSMEM-first 120 Hz policy
+    #     (full A740 parity for high-tile & persistent 1x FB-fetch SYSMEM demotion — live A730 benchmarks
+    #      proved SYSMEM is 2.0x faster on UBWC FB-fetch [0.77ms vs 1.53ms] and 1.76x faster on 48-draw
+    #      LINEAR FB-fetch [1.52ms vs 2.67ms] without HW-VSC! Keep only compact <=16-draw full-screen
+    #      LINEAR FB-fetch Glass passes in 2 MiB GMEM, and reset primitive_restart across tiles.)
     emitter_path = nm / "cpp/pm4-a740/src/emitter.cpp"
     for old_e, new_e, lbl in [
         (
@@ -451,6 +453,13 @@ def main() -> None:
             "emitter.cpp a740_gmem_clear_ubwc A730 parity",
         ),
         (
+            "                                const bool a740_high_tile_color_early =\n"
+            "                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&",
+            "                                const bool a740_high_tile_color_early =\n"
+            "                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&",
+            "emitter.cpp a740_high_tile_color_early A730 parity",
+        ),
+        (
             "                                const bool a740_zero_draw_linear_multi_tile =\n"
             "                                    limits.chip_id == NM_ADRENO740_CHIP_ID && !sDisableZeroDrawSysmem &&",
             "                                const bool a740_zero_draw_linear_multi_tile =\n"
@@ -465,6 +474,15 @@ def main() -> None:
             "emitter.cpp a740_3d_sysmem_1x A730 parity",
         ),
         (
+            "                            bool fb_persistent_1x_ok = false;\n"
+            "                            if (limits.chip_id == NM_ADRENO740_CHIP_ID &&\n"
+            "                                a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&",
+            "                            bool fb_persistent_1x_ok = false;\n"
+            "                            if ((limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
+            "                                a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&",
+            "emitter.cpp fb_persistent_1x_ok A730 parity (SYSMEM for multi-tile UBWC/high-draw FB-fetch)",
+        ),
+        (
             "                        if (limits.chip_id == NM_ADRENO740_CHIP_ID &&\n"
             "                            a740_gmem_clear_ubwc_enabled() &&",
             "                        if ((limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
@@ -477,6 +495,13 @@ def main() -> None:
             "                        const bool a740_linear_mrt_ls_demote =\n"
             "                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&",
             "emitter.cpp a740_linear_mrt_ls_demote A730 parity",
+        ),
+        (
+            "                        const bool a740_high_tile_color_demote =\n"
+            "                            limits.chip_id == NM_ADRENO740_CHIP_ID &&",
+            "                        const bool a740_high_tile_color_demote =\n"
+            "                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&",
+            "emitter.cpp a740_high_tile_color_demote A730 parity",
         ),
         (
             "                                        case NM_CMD_DRAW_PRIMITIVES:\n"
@@ -497,87 +522,81 @@ def main() -> None:
             "emitter.cpp compute_tile_reset_mask NM_DYN_RESET_PRIM_RESTART",
         ),
         (
-            "                                if (((is_a750_chip &&\n"
-            "                                      (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||\n"
-            "                                     (a740_prefer_sysmem_1x &&\n"
-            "                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&\n"
-            "                                    !keep_a750_vsc_transient) {\n"
-            "                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;\n"
-            "                                } else if (!keep_a750_vsc_transient &&",
-            "                                const bool a730_linear_present_keep_gmem =\n"
-            "                                    (limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
-            "                                    !rp.has_depth_stencil &&\n"
-            "                                    (rp.color_count == 1u) &&\n"
-            "                                    (rp.colors[0].layout == NM_LAYOUT_LINEAR) &&\n"
-            "                                    (early_rp_pixels >= 1500000ULL) &&\n"
-            "                                    (plan.total_tiles <= 12u) &&\n"
-            "                                    (early_draw_count >= 4u) &&\n"
-            "                                    (early_draw_count <= 32u);\n"
-            "                                if (((is_a750_chip &&\n"
-            "                                      (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||\n"
-            "                                     (a740_prefer_sysmem_1x &&\n"
-            "                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&\n"
-            "                                    !keep_a750_vsc_transient &&\n"
-            "                                    !a730_linear_present_keep_gmem) {\n"
-            "                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;\n"
-            "                                } else if (!keep_a750_vsc_transient &&\n"
-            "                                           !a730_linear_present_keep_gmem &&",
-            "emitter.cpp keep A730 2880x1800 low-draw linear present passes in 2 MiB GMEM (avoid 1 MiB CCU overflow)",
-        ),
-        (
-            "                        const bool base_high_tile_demote =\n"
-            "                            !post_a740_gmem_clear_ubwc &&\n"
-            "                            (all_persistent_tiled63_1x ||\n"
-            "                             (!preferGmem1x && !vsc_eligible_base &&\n"
-            "                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&\n"
-            "                              !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&",
-            "                        const bool post_a730_linear_present_keep_gmem =\n"
-            "                            (limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
-            "                            !rp.has_depth_stencil &&\n"
-            "                            (rp.color_count == 1u) &&\n"
-            "                            (rp.colors[0].layout == NM_LAYOUT_LINEAR) &&\n"
-            "                            (static_cast<uint64_t>(rp.render_width) * static_cast<uint64_t>(rp.render_height) >= 1500000ULL) &&\n"
-            "                            (gmem_active_tiles <= 12u) &&\n"
-            "                            (pass_draw_count >= 4u) &&\n"
-            "                            (pass_draw_count <= 32u);\n"
-            "                        const bool base_high_tile_demote =\n"
-            "                            !post_a740_gmem_clear_ubwc &&\n"
-            "                            !post_a730_linear_present_keep_gmem &&\n"
-            "                            (all_persistent_tiled63_1x ||\n"
-            "                             (!preferGmem1x && !vsc_eligible_base &&\n"
-            "                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&\n"
-            "                              !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&",
-            "emitter.cpp preserve A730 2880x1800 linear present in post base_high_tile_demote",
-        ),
-        (
             "                            if (!pre_vsc_fb_guard_disabled() &&\n"
             "                                !a750_linear_heavy_fb_keep_gmem &&\n"
             "                                !a750_vsc_fb_keep_gmem &&",
-            "                            const bool a730_linear_fb_keep_gmem =\n"
+            "                            // Keep only compact (<=16 draws) full-screen LINEAR FB-fetch passes\n"
+            "                            // (e.g. Liquid Glass full-screen backdrop blend) in 2 MiB GMEM; all\n"
+            "                            // UBWC/TILE6_3 and >16-draw UI FB-fetch passes take faster SYSMEM.\n"
+            "                            const bool a730_compact_linear_fb_keep_gmem =\n"
             "                                (limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
             "                                ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&\n"
             "                                !rp.has_depth_stencil &&\n"
             "                                (rp.color_count == 1u) &&\n"
-            "                                (gmem_active_tiles <= 16u) &&\n"
-            "                                (pass_draw_count <= 128u) &&\n"
-            "                                ((rp.colors[0].layout == NM_LAYOUT_LINEAR && fb_rp_pixels >= 400000ULL) ||\n"
-            "                                 ((rp.colors[0].layout == NM_LAYOUT_UBWC_4 || rp.colors[0].layout == NM_LAYOUT_TILED_6_3) &&\n"
-            "                                  gmem_active_tiles <= 12u && fb_fetch_barrier_count >= 1u));\n"
+            "                                (rp.colors[0].layout == NM_LAYOUT_LINEAR) &&\n"
+            "                                fb_has_loaded_color &&\n"
+            "                                (fb_rp_pixels >= 1500000ULL) &&\n"
+            "                                (gmem_active_tiles <= 12u) &&\n"
+            "                                (fb_fetch_barrier_count >= 1u) &&\n"
+            "                                (pass_draw_count <= 16u);\n"
             "                            if (!pre_vsc_fb_guard_disabled() &&\n"
-            "                                !a730_linear_fb_keep_gmem &&\n"
+            "                                !a730_compact_linear_fb_keep_gmem &&\n"
             "                                !a750_linear_heavy_fb_keep_gmem &&\n"
             "                                !a750_vsc_fb_keep_gmem &&",
-            "emitter.cpp keep A730 Liquid Glass / Dock / 2880x1800 FB-fetch passes in 2 MiB GMEM",
+            "emitter.cpp keep only compact <=16-draw LINEAR FB-fetch Glass passes in A730 2 MiB GMEM",
         ),
     ]:
         patch_replace(emitter_path, old_e, new_e, lbl)
 
     # 5d. NativeAdrenoMetalV2.mm: report accurate Qualcomm Adreno 730 device & product name,
     #     enable TILE6_3 mipmaps, enable ca-free-wakeup early WindowServer pacing by default
-    #     (runtime-toggleable via /tmp/nm_disable_free_wakeup or ca-free-wakeup=0), and raise
-    #     trivial-present spin-loop pace ceiling from 60 Hz (16.67 ms) to ~133 Hz (7.5 ms) so
-    #     native 120 Hz Metal / WebGPU / 2D apps are never throttled to 48-60 FPS!
+    #     (runtime-toggleable via /tmp/nm_disable_free_wakeup or ca-free-wakeup=0), raise
+    #     trivial-present spin-loop pace ceiling from 60 Hz (16.67 ms) to ~133 Hz (7.5 ms),
+    #     allow already-satisfied MTLSharedEvent waits in WindowServer commitAndWaitUntilSubmitted
+    #     to offload to PRI 79R _rtSubmitExecutor, and enable scheduled-time CAMetalDrawable
+    #     present on A730 when dual-ring preemption is inactive.
     objc_mm = nm / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    patch_replace(
+        objc_mm,
+        "    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {\n"
+        "        return NO;\n"
+        "    }\n"
+        "    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;",
+        "    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {\n"
+        "        return NO;\n"
+        "    }\n"
+        "    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO730_CHIP_ID) ? YES : NO;",
+        "NativeAdrenoMetalV2.mm enable scheduled present on single-ring A730",
+    )
+    patch_replace(
+        objc_mm,
+        "            BOOL canAsync = NO;\n"
+        "            NMV2_LOCK(self) {\n"
+        "                canAsync = (!_hasDirectCaptureWrite &&\n"
+        "                            _presentedDrawables.count == 0 &&\n"
+        "                            !_hasEventWaits &&\n"
+        "                            _curBatchShadowSyncs.count == 0 &&\n"
+        "                            _committedShadowWriteRoots.count == 0 &&\n"
+        "                            _error == nil);\n"
+        "            }",
+        "            BOOL canAsync = NO;\n"
+        "            BOOL checkSatisfiedWaits = NO;\n"
+        "            NMV2_LOCK(self) {\n"
+        "                const BOOL baseOk = (!_hasDirectCaptureWrite &&\n"
+        "                                     _presentedDrawables.count == 0 &&\n"
+        "                                     _curBatchShadowSyncs.count == 0 &&\n"
+        "                                     _committedShadowWriteRoots.count == 0 &&\n"
+        "                                     _error == nil);\n"
+        "                if (baseOk) {\n"
+        "                    if (!_hasEventWaits) canAsync = YES;\n"
+        "                    else checkSatisfiedWaits = YES;\n"
+        "                }\n"
+        "            }\n"
+        "            if (checkSatisfiedWaits && !nm_v2_cb_has_unsatisfied_event_wait(self)) {\n"
+        "                canAsync = YES;\n"
+        "            }",
+        "NativeAdrenoMetalV2.mm offload WindowServer commitAndWaitUntilSubmitted with satisfied event waits",
+    )
     patch_replace(
         objc_mm,
         "    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook\n"
