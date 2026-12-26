@@ -222,6 +222,7 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("kIntrCfgRisingLatchNoIrq", esd)
         self.assertIn("armEsdRisingLatch", esd)
         self.assertIn("dualChipFault || singleChipSustained", esd)
+        self.assertIn("liveMask == 3u && highStreak >= 120u", esd)
         self.assertIn("if (__atomic_load_n(&gPanel.recovering, __ATOMIC_ACQUIRE) != 0u)", esd)
         self.assertIn("pulses=%u", esd)
         self.assertIn("curBl < 100", esd)

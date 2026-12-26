@@ -316,8 +316,9 @@ public:
         // macOS's default systemPreferredCamera on a tablet).
         uint32_t camsToExpose[kCamCount]{};
         uint32_t nCams = 0;
-        if (camIsProbed(kCamRear))  camsToExpose[nCams++] = kCamRear;
+        // Expose Front camera first on Port 1 so Photo Booth, FaceTime, and video apps default to Front.
         if (camIsProbed(kCamFront)) camsToExpose[nCams++] = kCamFront;
+        if (camIsProbed(kCamRear))  camsToExpose[nCams++] = kCamRear;
         if (nCams > numPorts) nCams = numPorts;
 
         for (uint32_t i = 0; i < nCams; ++i) {

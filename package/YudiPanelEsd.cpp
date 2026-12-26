@@ -509,19 +509,18 @@ void panelEsdWorker(void *, wait_result_t) {
         const uint32_t liveMask = (lv1 << 1) | lv0;
         const uint32_t edgeMask = (ed1 << 1) | ed0;
         if (edgeMask) gPanel.edgeLatches++;
-        if (liveMask || edgeMask) {
+        if (liveMask) {
             if (highStreak == 0u && pulseMask == 0u) gPanel.esdPulses++;
             pulseMask |= (liveMask | edgeMask);
             gPanel.lastEsdMask = pulseMask;
-            if (liveMask) {
-                ++highStreak;
-                if (highStreak > gPanel.maxStreak) gPanel.maxStreak = highStreak;
-            }
-            // Recover immediately (<25ms detection -> ~240ms total) on ANY dual-chip fault
-            // (pulseMask == 3: both GPIO 20 & GPIO 116 pulsed HIGH, even a 60..95ms video ESD pulse
-            // that already dropped back to 0!), OR on a single-chip pulse confirmed across >=25ms.
-            const bool dualChipFault = (pulseMask == 3u);
-            const bool singleChipSustained = (highStreak >= 2u) || (edgeMask != 0u && liveMask != 0u);
+            ++highStreak;
+            if (highStreak > gPanel.maxStreak) gPanel.maxStreak = highStreak;
+            // Require >= 3.0 s (120 x 25 ms) of continuously stuck-HIGH live ESD_ERR before pulsing
+            // GPIO 0 hardware reset. Live silicon logs on stage114/115 proved that transient edge=3
+            // glitches with esd=(0,0) right after corebrightnessd brightness changes false-triggered
+            // doRecover() and blacked out a healthy working screen.
+            const bool dualChipFault = (liveMask == 3u && highStreak >= 120u);
+            const bool singleChipSustained = (liveMask != 0u && highStreak >= 120u);
             if (dualChipFault || singleChipSustained) {
                 const int rc = doRecover();
                 clearEsdLatch(kPinEsd0);
@@ -537,6 +536,10 @@ void panelEsdWorker(void *, wait_result_t) {
                 pwmZeroStreak = 0;
             }
             continue;
+        }
+        if (edgeMask) {
+            gPanel.esdPulses++;
+            gPanel.lastEsdMask = edgeMask;
         }
         highStreak = 0;
         pulseMask = 0u;
