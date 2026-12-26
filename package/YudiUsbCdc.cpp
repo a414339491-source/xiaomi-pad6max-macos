@@ -997,8 +997,20 @@ static void handleConsoleCmd(const char *cmd) {
         int32_t idx = 1;
         if (!strncmp(cmd, "cam start ", 10)) (void)parseIntList(cmd + 10, &idx, 1);
         if (qcom_camera_start && (idx == 0 || idx == 1)) {
-            const int rc = qcom_camera_start(static_cast<uint32_t>(idx));
-            snprintf(buf, sizeof(buf), "cam_start(%d) rc=%d\r\n", idx, rc);
+            static auto camStartWorker = [](void *arg, wait_result_t) {
+                const uint32_t cidx = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+                const int rc = qcom_camera_start(cidx);
+                IOLog("[YUDI-CDC] cam_start(%u) async rc=%d\n", cidx, rc);
+                thread_terminate(current_thread());
+            };
+            thread_t thr = nullptr;
+            if (kernel_thread_start(camStartWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(idx)), &thr) == KERN_SUCCESS) {
+                thread_deallocate(thr);
+                snprintf(buf, sizeof(buf), "cam_start(%d) launched async\r\n", idx);
+            } else {
+                const int rc = qcom_camera_start(static_cast<uint32_t>(idx));
+                snprintf(buf, sizeof(buf), "cam_start(%d) rc=%d\r\n", idx, rc);
+            }
             conPrint(buf);
         } else {
             conPrint("usage: cam start [0|1]\r\n");
