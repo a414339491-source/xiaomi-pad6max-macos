@@ -845,6 +845,27 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_global_120hz_pacing_and_a730_gmem_policy(self) -> None:
+        nm = (REPO / "scripts/apply_yudi_nativemetal_a730_patches.py").read_text(encoding="utf-8")
+        self.assertIn('if (!nm_v2_bootarg_set(\\"ca-free-wakeup=0\\")) {', nm)
+        self.assertIn("constexpr uint64_t kPaceNs = 7500000ULL;", nm)
+        self.assertIn("a730_linear_present_keep_gmem", nm)
+        self.assertIn("post_a730_linear_present_keep_gmem", nm)
+        self.assertIn("(gmem_active_tiles <= 16u)", nm)
+        self.assertIn("(pass_draw_count <= 128u)", nm)
+
+        bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertIn("gpu-dcvs-display-wake=2", bwp)
+
+        stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)
+
+        bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertIn("const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;", bld)
+
+        cdc = (REPO / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
+        self.assertIn("fwait=(avg=%uus max=%uus >=8ms=%u) lat=(avg=%uus max=%uus)", cdc)
+
 
 if __name__ == "__main__":
     unittest.main()

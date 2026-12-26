@@ -798,10 +798,16 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint(buf);
         }
         if (&native_legacy_direct) {
+            const uint32_t fl = native_legacy_direct[0];
+            const uint32_t wt = native_legacy_direct[9];
+            const uint32_t latAvg = fl ? (native_legacy_direct[5] / fl) : 0u;
+            const uint32_t fwaitAvg = wt ? (native_legacy_direct[10] / wt) : 0u;
             snprintf(buf, sizeof(buf),
-                     "direct fl=%u map=%u mfail=%u fb=%u slow=%u wait=%u\r\n",
-                     native_legacy_direct[0], native_legacy_direct[1], native_legacy_direct[2],
-                     native_legacy_direct[7], native_legacy_direct[3], native_legacy_direct[9]);
+                     "direct fl=%u map=%u mfail=%u fb=%u slow=%u wait=%u fwait=(avg=%uus max=%uus >=8ms=%u) lat=(avg=%uus max=%uus)\r\n",
+                     fl, native_legacy_direct[1], native_legacy_direct[2],
+                     native_legacy_direct[7], native_legacy_direct[3], wt,
+                     fwaitAvg, native_legacy_direct[11], native_legacy_direct[13],
+                     latAvg, native_legacy_direct[4]);
             conPrint(buf);
         }
         if (&yudi_dpu_vblank_stats && &yudi_dpu_vblank_irqs) {

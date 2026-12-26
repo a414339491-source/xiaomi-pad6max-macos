@@ -494,6 +494,14 @@ GPU_DCVS_POLICY_REPLS: list[tuple[str, str]] = [
         "static const uint32_t sheng_gpu_mhz[SHENG_GPU_TOP + 1u] SHENG_GPU_RO_CONST = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};",
         "static const uint32_t sheng_gpu_mhz[SHENG_GPU_TOP + 1u] SHENG_GPU_RO_CONST = {0u, 220u, 317u, 439u, 515u, 580u, 645u, 710u, 765u, 815u, 862u, 900u};",
     ),
+    (
+        "    if (thermal_level >= 1u) {\n"
+        "        cfg.display_wake = false;",
+        "    if (thermal_level >= 1u) {\n"
+        "        /* Keep explicit SHENG_GPU_DISPLAY_WAKE_ALWAYS active during CPU Moderate/Heavy (level 1-2)\n"
+        "         * while GPU die itself is cool (<90 C); still disable at Trapping/Sleeping (level >= 3). */\n"
+        "        if (cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u) cfg.display_wake = false;",
+    ),
 ]
 
 # SM8475 Adreno 730v3 + 14-inch aluminum chassis thermal/DCVS tuning for UniXNU-sheng@632d260 ThermalPolicy.h:

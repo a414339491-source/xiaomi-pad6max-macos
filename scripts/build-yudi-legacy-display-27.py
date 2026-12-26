@@ -265,6 +265,61 @@ if 'IODeviceMemory::withRange(0xae01000,0x8f000);' in nld_txt:
         1,
     )
 require('IODeviceMemory::withRange(0xae00000,0x84000);' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi 16K-aligned MDP range 0xae00000+0x84000')
+# Lock vsyncTick() cadence to the panel's real measured hardware latch period (~8314 us / 120.28 Hz)
+# instead of nominal 8333.3 us (120.00 Hz), eliminating 19 us/frame beat drift and testufo SYNC FAILURE.
+VSYNC_OLD = (
+    '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
+    '        native_legacy_vsync_observed(1,vsyncHz);\n'
+    '        vsyncNext+=vsyncInterval;\n'
+    '        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}\n'
+    '        if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
+    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {\n'
+    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;\n'
+    '            if(rem<=vsyncInterval/2) {\n'
+    '                uint64_t step=rem/2;\n'
+    '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
+    '                const uint64_t minNext=now+vsyncInterval/2;\n'
+    '                if(vsyncNext>minNext) {\n'
+    '                    const uint64_t avail=vsyncNext-minNext;\n'
+    '                    if(step>avail)step=avail;\n'
+    '                    vsyncNext-=step;\n'
+    '                }\n'
+    '            } else {\n'
+    '                uint64_t step=(vsyncInterval-rem)/2;\n'
+    '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
+    '                vsyncNext+=step;\n'
+    '            }\n'
+    '        }'
+)
+VSYNC_NEW = (
+    '        const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
+    '        native_legacy_vsync_observed(1,vsyncHz);\n'
+    '        vsyncNext+=effInt;\n'
+    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz);}\n'
+    '        if(gopVsyncPll && effInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
+    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=effInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
+    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%effInt;\n'
+    '            if(rem<=effInt/2) {\n'
+    '                uint64_t step=rem/2;\n'
+    '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
+    '                const uint64_t minNext=now+effInt/2;\n'
+    '                if(vsyncNext>minNext) {\n'
+    '                    const uint64_t avail=vsyncNext-minNext;\n'
+    '                    if(step>avail)step=avail;\n'
+    '                    vsyncNext-=step;\n'
+    '                }\n'
+    '            } else {\n'
+    '                uint64_t step=(effInt-rem)/2;\n'
+    '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
+    '                vsyncNext+=step;\n'
+    '            }\n'
+    '        }'
+)
+if VSYNC_OLD in nld_txt:
+    nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
+require('const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;' in nld_txt,
+        'NativeLegacyDisplay.cpp missing yudi measuredPeriod VSync lock')
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height,uint32_t rotOpt,bool swapped) {
