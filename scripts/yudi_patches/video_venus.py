@@ -108,6 +108,24 @@ VIDEO_PROBE_REPLS = [
         '    uint64_t size = 0;\n'
         '    int rc = sheng_fw_open(kFirmware, &file, &size);\n'
         '    if (rc) return -rc;',
+        'static void videoCopyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t n)\n'
+        '{\n'
+        '    size_t i = 0;\n'
+        '    while (i < n && (((uintptr_t)(dst + i)) & 7u)) { dst[i] = src[i]; ++i; }\n'
+        '    for (; i + 8u <= n; i += 8u) {\n'
+        '        uint64_t w = 0;\n'
+        '        memcpy(&w, src + i, 8u);\n'
+        '        *reinterpret_cast<volatile uint64_t *>(dst + i) = w;\n'
+        '    }\n'
+        '    for (; i < n; ++i) dst[i] = src[i];\n'
+        '}\n'
+        'static void videoZeroDevice(volatile uint8_t *dst, size_t n)\n'
+        '{\n'
+        '    size_t i = 0;\n'
+        '    while (i < n && (((uintptr_t)(dst + i)) & 7u)) { dst[i] = 0; ++i; }\n'
+        '    for (; i + 8u <= n; i += 8u) *reinterpret_cast<volatile uint64_t *>(dst + i) = 0;\n'
+        '    for (; i < n; ++i) dst[i] = 0;\n'
+        '}\n'
         'int loadFirmwareImage()\n'
         '{\n'
         '    void *file = nullptr;\n'
@@ -116,6 +134,25 @@ VIDEO_PROBE_REPLS = [
         '    if (rc) rc = sheng_fw_open(kFirmwareUser, &file, &size);\n'
         '    if (rc) rc = sheng_fw_open(kFirmwareModem, &file, &size);\n'
         '    if (rc) return (native_gpu_addon_stage < 1) ? -EAGAIN : -rc;',
+    ),
+    # XNU ARM64 kIOMapWriteCombineCache maps as Device-GRE: memcpy/bzero (stp q / dc zva) panics with Alignment Fault!
+    (
+        '        uint8_t *to = const_cast<uint8_t *>(region.va) + at;\n'
+        '        for (uint64_t done = 0; !rc && done < s.file_size;) {\n'
+        '            const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;\n'
+        '            if (sheng_fw_read(file, s.file_offset + done, bounce, n)) {rc = -EIO; break;}\n'
+        '            memcpy(to + done, bounce, n);\n'
+        '            done += n;\n'
+        '        }\n'
+        '        if (!rc && s.memory_size > s.file_size) bzero(to + s.file_size, (size_t)(s.memory_size - s.file_size));',
+        '        volatile uint8_t *to = region.va + at;\n'
+        '        for (uint64_t done = 0; !rc && done < s.file_size;) {\n'
+        '            const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;\n'
+        '            if (sheng_fw_read(file, s.file_offset + done, bounce, n)) {rc = -EIO; break;}\n'
+        '            videoCopyToDevice(to + done, bounce, n);\n'
+        '            done += n;\n'
+        '        }\n'
+        '        if (!rc && s.memory_size > s.file_size) videoZeroDevice(to + s.file_size, (size_t)(s.memory_size - s.file_size));',
     ),
     # Backport cache-clean after bzero in QcomIrisDeviceAllocate and start() (v.uc) so stale zero lines never overwrite VPU DMA
     (
