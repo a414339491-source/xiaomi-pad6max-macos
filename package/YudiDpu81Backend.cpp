@@ -37,8 +37,7 @@ constexpr uint32_t kYudiPanelWidth        = 2880u;
 constexpr uint32_t kYudiPanelHeight       = 1800u;
 constexpr uint32_t kYudiDefaultHz         = 120u;
 
-constexpr uint64_t kMdssPhysBase          = 0x0ae00000ULL;
-constexpr uint64_t kMdpMapPhysBase        = 0x0ae00000ULL; // 16 KiB aligned; MDP begins at +0x1000
+constexpr uint64_t kMdpMapPhysBase        = 0x0ae00000ULL; // 16 KiB aligned; MDSS at +0, MDP at +0x1000
 constexpr uint64_t kMdpMapSize            = 0x00084000ULL; // 0xae00000..0xae84000 (covers MDSS+MDP)
 constexpr uint32_t kMdpOffsetInMap        = 0x00001000u;
 
