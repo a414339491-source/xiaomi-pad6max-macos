@@ -10,8 +10,9 @@ Adapts upstream UniXNU/QcomCamera (SM8550 Titan 780) + ShengVirtualUvc to SM8475
     RESET gpio127, CSIPHY2 0x0ACE8000 -> CSID_LITE1 0x0ACCA000 SPI 359 -> VFE_LITE1 0x0ACCB000 SPI 360,
     2592x1472 RAW10 @ 30fps, RGGB after 0x0101=0x03 H+V flip, 678.4 MHz link freq)
   - Rear Samsung S5KJN1 (CCI0 M1 gpio112/113 @ 0x10, ID 0x38E1 @ 0x0000, MCLK2 gpio102 19.2 MHz,
-    RESET gpio126, CSIPHY3 0x0ACEA000 -> CSID_LITE0 0x0ACC6000 SPI 468 -> VFE_LITE0 0x0ACC7000 SPI 469,
-    4080x2296 RAW10 @ 30fps, GRBG, 857.6 MHz link freq)
+    RESET gpio126, CSIPHY3 0x0ACEA000 -> CSID_LITE1 0x0ACCA000 SPI 359 -> VFE_LITE1 0x0ACCB000 SPI 360,
+    4080x2296 RAW10 @ 30fps, GRBG, 857.6 MHz link freq; shares CSID_LITE1/VFE_LITE1 with Front via
+    Titan 680 CSI2_RX PHY crossbar mux since both cameras are mutually exclusive on shared DMA)
   - Titan 680 VFE_LITE 32-bit byte PA & byte stride/frame_incr (camss-vfe-680.c) + CSID680 RUP clear
   - 4nm CSIPHY v2.1.3 (0x101C=0x7A 2PH power-up, deskew gated on link_freq >= 750 MHz)
   - 16 KiB PAGE_SIZE-safe MMIO mapping in QcomCameraDarwin.cpp
@@ -924,8 +925,50 @@ CAM_SENSOR_H_REPLS: list[tuple[str, str]] = [
 
 CAM_SENSOR_C_REPLS: list[tuple[str, str]] = [
     ('#include "QcomCamSensorTables.h"', '#include "YudiCamSensorTables.h"'),
-    ("        .mclk_hz           = 24000000U,\n        .link_freq_hz      = 857600000ULL,",
-     "        .mclk_hz           = 19200000U,\n        .link_freq_hz      = 857600000ULL,"),
+    (
+        "        .csiphy_id         = 3,\n"
+        "        .csiphy_region     = QCOM_CAM_REG_CSIPHY3,\n"
+        "        .csid_region       = QCOM_CAM_REG_CSID_LITE0,\n"
+        "        .vfe_region        = QCOM_CAM_REG_VFE_LITE0,\n"
+        "        .csi_lanes         = 4,\n"
+        "        .lane_pos          = { 0, 1, 2, 3 },\n"
+        "        .lane_assign       = 0x3210U,\n"
+        "        .reset_gpio        = SHENG_CAM_GPIO_RST_REAR,\n"
+        "        .mclk_hz           = 24000000U,\n"
+        "        .link_freq_hz      = 857600000ULL,\n"
+        "        .raw_width         = S5KJN1_RAW_WIDTH,\n"
+        "        .raw_height        = S5KJN1_RAW_HEIGHT,\n"
+        "        .raw_stride        = S5KJN1_RAW_STRIDE,\n"
+        "        .raw_bytes         = S5KJN1_RAW_BYTES,\n"
+        "        .bayer_fmt         = QCOM_CAM_BAYER_GRBG,\n"
+        "        .chip_id_reg       = 0x0000U,\n"
+        "        .chip_id_reg_bytes = 2U,\n"
+        "        .chip_id_val_bytes = 2U,\n"
+        "        .expected_chip_id  = 0x38E1U,\n"
+        "        .csid_spi          = SM8550_CAM_SPI_CSID_LITE0,\n"
+        "        .vfe_spi           = SM8550_CAM_SPI_VFE_LITE0,",
+        "        .csiphy_id         = 3,\n"
+        "        .csiphy_region     = QCOM_CAM_REG_CSIPHY3,\n"
+        "        .csid_region       = QCOM_CAM_REG_CSID_LITE1,\n"
+        "        .vfe_region        = QCOM_CAM_REG_VFE_LITE1,\n"
+        "        .csi_lanes         = 4,\n"
+        "        .lane_pos          = { 0, 1, 2, 3 },\n"
+        "        .lane_assign       = 0x3210U,\n"
+        "        .reset_gpio        = SHENG_CAM_GPIO_RST_REAR,\n"
+        "        .mclk_hz           = 19200000U,\n"
+        "        .link_freq_hz      = 857600000ULL,\n"
+        "        .raw_width         = S5KJN1_RAW_WIDTH,\n"
+        "        .raw_height        = S5KJN1_RAW_HEIGHT,\n"
+        "        .raw_stride        = S5KJN1_RAW_STRIDE,\n"
+        "        .raw_bytes         = S5KJN1_RAW_BYTES,\n"
+        "        .bayer_fmt         = QCOM_CAM_BAYER_GRBG,\n"
+        "        .chip_id_reg       = 0x0000U,\n"
+        "        .chip_id_reg_bytes = 2U,\n"
+        "        .chip_id_val_bytes = 2U,\n"
+        "        .expected_chip_id  = 0x38E1U,\n"
+        "        .csid_spi          = SM8550_CAM_SPI_CSID_LITE1,\n"
+        "        .vfe_spi           = SM8550_CAM_SPI_VFE_LITE1,",
+    ),
     (
         "    {\n"
         "        .id                = QCOM_CAM_FRONT,\n"
@@ -1644,8 +1687,8 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "void setCamSpiMasked(uint32_t idx, bool masked)\n"
         "{\n"
         "    if (idx >= QCOM_CAM_ACTIVE_STREAMS || !gCam.irqAttached[idx] || !&armcpu_spi_mask) return;\n"
-        "    const uint32_t spi = (idx == 0u) ? SM8550_CAM_SPI_CSID_LITE0 : SM8550_CAM_SPI_CSID_LITE1;\n"
-        "    (void)armcpu_spi_mask(32u + spi, masked);\n"
+        "    /* Both Rear S5KJN1 (CSIPHY3) and Front IMX596 (CSIPHY2) share CSID_LITE1 (SPI 359). */\n"
+        "    (void)armcpu_spi_mask(32u + SM8550_CAM_SPI_CSID_LITE1, masked);\n"
         "}\n"
         "\n"
         "void csidIrqDispatch(uint32_t idx)\n"
@@ -1702,6 +1745,16 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "}",
     ),
     (
+        "void csidLite0Isr(void *) { csidIrqDispatch(0u); }\n"
+        "void csidLite1Isr(void *) { csidIrqDispatch(1u); }",
+        "void csidLite1Isr(void *)\n"
+        "{\n"
+        "    /* Dispatch shared CSID_LITE1 IRQ to whichever stream is active (mutually exclusive). */\n"
+        "    const uint32_t idx = __atomic_load_n(&gCam.pipe.streams[0].streaming, __ATOMIC_ACQUIRE) ? 0u : 1u;\n"
+        "    csidIrqDispatch(idx);\n"
+        "}",
+    ),
+    (
         "    if (&armcpu_spi_attach) {\n"
         "        uint64_t flags = 0u;\n"
         "        if (armcpu_spi_attach(32u + SM8550_CAM_SPI_CSID_LITE0, true, csidLite0Isr, nullptr,\n"
@@ -1714,14 +1767,14 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "        }\n"
         "    }",
         "    if (&armcpu_spi_attach) {\n"
-        "        if (armcpu_spi_attach(32u + SM8550_CAM_SPI_CSID_LITE0, true, csidLite0Isr, nullptr,\n"
-        "                              &gCam.irqIntid[0], &gCam.irqRouter[0]) == 0) {\n"
-        "            gCam.irqAttached[0] = true;\n"
-        "            setCamSpiMasked(0u, true);\n"
-        "        }\n"
+        "        /* Attach ONLY CSID_LITE1 (SPI 359, shared by Front IMX596 & Rear S5KJN1 via PHY crossbar).\n"
+        "         * Avoids CSID_LITE0/SPI 468 which freezes SM8475 on reset. Keep masked until start(). */\n"
         "        if (armcpu_spi_attach(32u + SM8550_CAM_SPI_CSID_LITE1, true, csidLite1Isr, nullptr,\n"
         "                              &gCam.irqIntid[1], &gCam.irqRouter[1]) == 0) {\n"
+        "            gCam.irqAttached[0] = true;\n"
         "            gCam.irqAttached[1] = true;\n"
+        "            gCam.irqIntid[0]    = gCam.irqIntid[1];\n"
+        "            gCam.irqRouter[0]   = gCam.irqRouter[1];\n"
         "            setCamSpiMasked(1u, true);\n"
         "        }\n"
         "    }",

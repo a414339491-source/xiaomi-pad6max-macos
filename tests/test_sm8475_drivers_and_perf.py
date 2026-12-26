@@ -709,7 +709,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn(".bayer_fmt         = QCOM_CAM_BAYER_RGGB,", cam)
         self.assertIn("CSID780_SELECT_HW_RST | (1U << 1)", cam)
         self.assertIn("CSID780_TOP_IRQ_RESET_DONE | (1U << (8U + (uint32_t)rdi)) | (1U << 13)", cam)
-        self.assertIn("armcpu_spi_mask(32u + spi, masked)", cam)
+        self.assertIn("armcpu_spi_mask(32u + SM8550_CAM_SPI_CSID_LITE1, masked)", cam)
         self.assertIn("gCam.irqUnhandledRun[idx] >= 16u || gCam.irqBurstCount[idx] >= 64u", cam)
         self.assertIn("qcom_cam_csid_rup_aup(&p->ops, d->csid_region, 0U);", cam)
         self.assertIn('dc civac, %0', cam)
