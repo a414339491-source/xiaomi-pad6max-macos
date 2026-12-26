@@ -63,6 +63,48 @@ VIDEO_CC_REPLS = [
         '    return ((rd(io, Sm8550VideoCc, gdscr) & (1u << 31)) != 0) == on;\n'
         '}',
     ),
+    # SM8475: wait for GCC_VIDEO_AHB_CLK / GCC_VIDEO_XO_CLK to un-halt before touching 0x0aaf0000 (VIDEO_CC)
+    (
+        '    /* gcc-sm8550 probe: qcom_branch_set_clk_en for the critical video branches */\n'
+        '    update(io, Sm8550VideoGcc, GccVideoAhbCbcr, CBCR_ENABLE, CBCR_ENABLE);\n'
+        '    update(io, Sm8550VideoGcc, GccVideoXoCbcr, CBCR_ENABLE, CBCR_ENABLE);',
+        '    /* SM8475 gcc-sm8450: enable and wait for GCC_VIDEO_AHB/XO before touching 0x0aaf0000 */\n'
+        '    (void)branch(io, Sm8550VideoGcc, GccVideoAhbCbcr, true, false, false);\n'
+        '    (void)branch(io, Sm8550VideoGcc, GccVideoXoCbcr, true, false, false);\n'
+        '    io->delay_us(io->context, 10);',
+    ),
+]
+
+APPS_SMMU_REPLS = [
+    # SM8475 (yudi): EL1-writable SMR slots < 120 and EL1-writable translating context banks are 21..27
+    # (banks 0..20 and >= 28 are TZ/HYP-protected on CapeP; Wi-Fi uses 21, CDSP uses 22, CDC uses 24).
+    (
+        '    for (unsigned i = 0; i < slots; ++i) {',
+        '    const unsigned el1_slots = slots > 120 ? 120 : slots;\n'
+        '    for (unsigned i = 0; i < el1_slots; ++i) {',
+    ),
+    (
+        '    unsigned bank = banks;\n'
+        '    for (unsigned i = 1; i < banks; ++i) {\n'
+        '        if (used[i]) continue;\n'
+        '        d->unused_banks++;\n'
+        '        const unsigned cb = (pages + i) * 4096;\n'
+        '        if (rd(io, 0x1000 + i * 4) || rd(io, 0x1800 + i * 4) || (rd(io, cb) & 1) || (rd(io, cb + 0x58) & 0xc00001feu)) continue;\n'
+        '        bank = i;\n'
+        '        break;\n'
+        '    }',
+        '    unsigned bank = banks;\n'
+        '    static const unsigned kEl1Banks[] = {25, 26, 27, 23, 21, 22, 24};\n'
+        '    for (unsigned idx = 0; idx < sizeof(kEl1Banks) / sizeof(kEl1Banks[0]); ++idx) {\n'
+        '        const unsigned i = kEl1Banks[idx];\n'
+        '        if (i >= banks || used[i]) continue;\n'
+        '        d->unused_banks++;\n'
+        '        const unsigned cb = (pages + i) * 4096;\n'
+        '        if (rd(io, 0x1000 + i * 4) || rd(io, 0x1800 + i * 4) || (rd(io, cb) & 1) || (rd(io, cb + 0x58) & 0xc00001feu)) continue;\n'
+        '        bank = i;\n'
+        '        break;\n'
+        '    }',
+    ),
 ]
 
 VIDEO_PROBE_REPLS = [
@@ -93,11 +135,92 @@ VIDEO_PROBE_REPLS = [
         'int setHwmode(void *) {return sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true) ? 0 : -EIO;}',
         'int setHwmode(void *)\n'
         '{\n'
+        '    IOLog("[YUDI-VID] setHwmode: pulsing 0xa0160 + MVS0 HW_CTRL\\n");\n'
         '    wr(v.vpu, 0xa0160u, 3u);\n'
         '    wr(v.vpu, 0xa0160u, 2u);\n'
         '    wr(v.vpu, 0xa0160u, 0u);\n'
-        '    return sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true) ? 0 : -EIO;\n'
+        '    const bool ok = sm8550_video_cc_hardware_mode(&v.ccIo, &v.cc, true);\n'
+        '    IOLog("[YUDI-VID] setHwmode -> %d\\n", ok ? 1 : 0);\n'
+        '    return ok ? 0 : -EIO;\n'
         '}',
+    ),
+    # Step-by-step live bringup telemetry for vote / powerOnController / powerOnHardware / loadFirmwareImage / start
+    (
+        '    v.voted = ok;\n'
+        '    return ok;\n'
+        '}',
+        '    IOLog("[YUDI-VID] vote -> ok=%d found=0x%x\\n", ok ? 1 : 0, (unsigned)native_video_stats[14]);\n'
+        '    v.voted = ok;\n'
+        '    return ok;\n'
+        '}',
+    ),
+    (
+        'int powerOnController(void *)\n'
+        '{\n'
+        '    if (!vote()) return -EIO;\n'
+        '    if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz) || !sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {\n'
+        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
+        '        return -EIO;\n'
+        '    }\n'
+        '    return 0;\n'
+        '}',
+        'int powerOnController(void *)\n'
+        '{\n'
+        '    IOLog("[YUDI-VID] powerOnController: enter\\n");\n'
+        '    if (!vote()) return -EIO;\n'
+        '    IOLog("[YUDI-VID] powerOnController: video_cc_configure(%u)\\n", kMvs0Hz);\n'
+        '    if (!sm8550_video_cc_configure(&v.ccIo, &v.cc, kMvs0Hz)) {\n'
+        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
+        '        IOLog("[YUDI-VID] video_cc_configure FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
+        '        return -EIO;\n'
+        '    }\n'
+        '    IOLog("[YUDI-VID] powerOnController: controller_on (mvs0c_div=%u mvs0_div=%u)\\n", v.cc.mvs0c_div, v.cc.mvs0_div);\n'
+        '    if (!sm8550_video_cc_controller_on(&v.ccIo, &v.cc)) {\n'
+        '        native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
+        '        IOLog("[YUDI-VID] controller_on FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
+        '        return -EIO;\n'
+        '    }\n'
+        '    IOLog("[YUDI-VID] powerOnController: OK\\n");\n'
+        '    return 0;\n'
+        '}',
+    ),
+    (
+        'int powerOnHardware(void *)\n'
+        '{\n'
+        '    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) return 0;\n'
+        '    native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
+        '    return -EIO;\n'
+        '}',
+        'int powerOnHardware(void *)\n'
+        '{\n'
+        '    IOLog("[YUDI-VID] powerOnHardware: enter\\n");\n'
+        '    if (sm8550_video_cc_hardware_on(&v.ccIo, &v.cc)) {\n'
+        '        IOLog("[YUDI-VID] powerOnHardware: OK\\n");\n'
+        '        return 0;\n'
+        '    }\n'
+        '    native_video_stats[11] = (int32_t)(v.cc.failed_step | v.cc.failed_value << 8);\n'
+        '    IOLog("[YUDI-VID] powerOnHardware FAIL step=%u val=0x%x\\n", v.cc.failed_step, v.cc.failed_value);\n'
+        '    return -EIO;\n'
+        '}',
+    ),
+    (
+        '    if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;\n'
+        '    // tz_cp_config_vpu3\n'
+        '    if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {',
+        '    IOLog("[YUDI-VID] loadFw: segs loaded rc=%d -> PAS_AUTH_AND_RESET(9)\\n", rc);\n'
+        '    if (!rc && !scmOk(scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, QCOM_IRIS_PAS_ID, 0, 0, 0))) rc = -EIO;\n'
+        '    IOLog("[YUDI-VID] loadFw: PAS_AUTH rc=%d x0=%d x1=0x%x -> MP_VIDEO_VAR\\n", rc, native_video_stats[12], (unsigned)native_video_stats[13]);\n'
+        '    // tz_cp_config_vpu2/vpu3 (identical: 0, 0x25800000, 0x01000000, 0x24800000)\n'
+        '    if (!rc && !scmOk(scm(kSvcMp, kMpVideoVar, 4, 0, 0x25800000, 0x01000000, 0x24800000))) {',
+    ),
+    (
+        '    __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);\n'
+        '    native_video_stats[0] = StReady;\n'
+        '    return true;',
+        '    __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);\n'
+        '    native_video_stats[0] = StReady;\n'
+        '    IOLog("[YUDI-VID] start READY: bank=%u asid=%u out_bits=%u uc_iova=0x%x\\n", v.domain.bank, v.domain.asid, (unsigned)v.mmu.arena.config.output_bits, v.uc.iova);\n'
+        '    return true;',
     ),
     # 3-path firmware lookup: /private/var/ngpu -> /Users/yudi/.yudi-firmware -> modem:vpu20_4v
     (
@@ -276,8 +399,11 @@ def build_video_venus(
     compile_c_fn(patched_vcc, vcc_obj, extra=('-Os', '-I', str(plat_dir)))
     objs.append(vcc_obj)
 
+    patched_smmu = video_out / 'Sm8550AppsSmmu.c'
+    smmu_txt = apply_replacements((plat_dir / 'Sm8550AppsSmmu.c').read_text(), APPS_SMMU_REPLS, 'Sm8550AppsSmmu.c')
+    patched_smmu.write_text(smmu_txt)
     smmu_obj = video_out / 'Sm8550AppsSmmu.o'
-    compile_c_fn(plat_dir / 'Sm8550AppsSmmu.c', smmu_obj, extra=('-Os', '-I', str(plat_dir)))
+    compile_c_fn(patched_smmu, smmu_obj, extra=('-Os', '-I', str(plat_dir)))
     objs.append(smmu_obj)
 
     # 3. Stage SM8475-patched VideoProbe.cpp + VtHost.cpp and compile C++ QcomIris & VideoToolbox host
