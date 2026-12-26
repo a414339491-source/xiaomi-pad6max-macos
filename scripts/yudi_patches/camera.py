@@ -8,7 +8,7 @@ Adapts upstream UniXNU/QcomCamera (SM8550 Titan 780) + ShengVirtualUvc to SM8475
     Rear DVDD gpio85=1, Depth AVDD gpio118=1)
   - Front Sony IMX596 (CCI0 M0 gpio110/111 @ 0x10, ID 0x0596 @ 0x0016, MCLK5 gpio105 19.2 MHz,
     RESET gpio127, CSIPHY2 0x0ACE8000 -> CSID_LITE1 0x0ACCA000 SPI 359 -> VFE_LITE1 0x0ACCB000 SPI 360,
-    2592x1472 RAW10 @ 30fps, RGGB after 0x0101=0x03 H+V flip, 678.4 MHz link freq)
+    2592x1472 RAW10 @ 30fps, BGGR after 0x0101=0x03 H+V flip of native RGGB, 678.4 MHz link freq)
   - Rear Samsung S5KJN1 (CCI0 M1 gpio112/113 @ 0x10, ID 0x38E1 @ 0x0000, MCLK2 gpio102 19.2 MHz,
     RESET gpio126, CSIPHY3 0x0ACEA000 -> CSID_LITE1 0x0ACCA000 SPI 359 -> VFE_LITE1 0x0ACCB000 SPI 360,
     4080x2296 RAW10 @ 30fps, GRBG, 857.6 MHz link freq; shares CSID_LITE1/VFE_LITE1 with Front via
@@ -1054,7 +1054,7 @@ CAM_SENSOR_C_REPLS: list[tuple[str, str]] = [
         "        .raw_height        = OV32D40_RAW_HEIGHT,\n"
         "        .raw_stride        = OV32D40_RAW_STRIDE,\n"
         "        .raw_bytes         = OV32D40_RAW_BYTES,\n"
-        "        .bayer_fmt         = QCOM_CAM_BAYER_RGGB,\n"
+        "        .bayer_fmt         = QCOM_CAM_BAYER_BGGR,\n"
         "        .chip_id_reg       = 0x0016U,\n"
         "        .chip_id_reg_bytes = 2U,\n"
         "        .chip_id_val_bytes = 2U,\n"

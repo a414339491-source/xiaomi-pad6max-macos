@@ -515,11 +515,11 @@ void panelEsdWorker(void *, wait_result_t) {
             gPanel.lastEsdMask = pulseMask;
             ++highStreak;
             if (highStreak > gPanel.maxStreak) gPanel.maxStreak = highStreak;
-            // Require >= 3.0 s (120 x 25 ms) of continuously stuck-HIGH live ESD_ERR before pulsing
-            // GPIO 0 hardware reset. Live silicon logs on stage114/115 proved that transient edge=3
-            // glitches with esd=(0,0) right after corebrightnessd brightness changes false-triggered
-            // doRecover() and blacked out a healthy working screen.
-            const bool dualChipFault = (liveMask == 3u && highStreak >= 120u);
+            // Require >= 200 ms (8 x 25 ms) of continuously stuck-HIGH dual-chip live ESD_ERR (or
+            // >= 3.0 s single-chip live HIGH) before pulsing GPIO 0 hardware reset. Transient edge=3
+            // glitches with liveMask == 0 (esd=(0,0)) are NEVER allowed to reset a healthy screen,
+            // while genuine dual-chip ESD lockups recover quickly (~0.45 s instead of 3.2 s).
+            const bool dualChipFault = (liveMask == 3u && highStreak >= 8u);
             const bool singleChipSustained = (liveMask != 0u && highStreak >= 120u);
             if (dualChipFault || singleChipSustained) {
                 const int rc = doRecover();

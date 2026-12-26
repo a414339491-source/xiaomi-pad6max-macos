@@ -346,10 +346,11 @@ static inline void debayer_px_srgb(const uint8_t *r0, const uint8_t *r1, uint32_
     const int32_t gw = clamp_10((int32_t)(((uint32_t)g_lin * gain_g) >> 8));
     const int32_t bw = clamp_10((int32_t)(((uint32_t)b_lin * gain_b) >> 8));
 
-    /* 3x3 sRGB Color Correction Matrix (Q8, exact row sums = 256 -> white balance preserved) */
-    const int32_t rc = (422 * rw - 115 * gw -  51 * bw + 128) >> 8;
-    const int32_t gc = (-64 * rw + 384 * gw -  64 * bw + 128) >> 8;
-    const int32_t bc = (-26 * rw - 115 * gw + 397 * bw + 128) >> 8;
+    /* Natural 3x3 sRGB Color Correction Matrix (Q8, exact row sums = 256 -> white balance preserved,
+     * gentle off-diagonals prevent green-channel underflow / magenta cast in dark eyes & shadows). */
+    const int32_t rc = (333 * rw - 51 * gw -  26 * bw + 128) >> 8;
+    const int32_t gc = (-38 * rw + 332 * gw - 38 * bw + 128) >> 8;
+    const int32_t bc = (-26 * rw - 51 * gw + 333 * bw + 128) >> 8;
 
     *out_r = gamma10_to_srgb8(rc);
     *out_g = gamma10_to_srgb8(gc);
@@ -451,17 +452,26 @@ int qcom_cam_debayer_raw10_to_yuy2(const uint8_t *raw, uint32_t raw_w, uint32_t 
             const int32_t gm = ((int32_t)g0p + (int32_t)g1p + 1) >> 1;
             const int32_t bm = ((int32_t)b0p + (int32_t)b1p + 1) >> 1;
 
-            const uint8_t u8 = clamp_u8(((-38 * rm - 74 * gm + 112 * bm + 128) >> 8) + 128);
-            const uint8_t v8 = clamp_u8(((112 * rm - 94 * gm - 18 * bm + 128) >> 8) + 128);
+            const uint8_t y0 = clamp_u8(((66 * r0p + 129 * g0p + 25 * b0p + 128) >> 8) + 16);
+            const uint8_t y1 = clamp_u8(((66 * r1p + 129 * g1p + 25 * b1p + 128) >> 8) + 16);
+            int32_t du = (-38 * rm - 74 * gm + 112 * bm + 128) >> 8;
+            int32_t dv = (112 * rm - 94 * gm -  18 * bm + 128) >> 8;
+            /* Shadow chroma roll-off: suppress high-gain color noise in dark regions (eyes/hair/shadows) */
+            const int32_t ym = ((int32_t)y0 + (int32_t)y1) >> 1;
+            if (ym < 56) {
+                const int32_t scale = (ym > 16) ? (ym - 16) : 0; /* 0..40 */
+                du = (du * scale) / 40;
+                dv = (dv * scale) / 40;
+            }
+            const uint8_t u8 = clamp_u8(du + 128);
+            const uint8_t v8 = clamp_u8(dv + 128);
 
-            dst_row[dx * 2U + 0U] = clamp_u8(((66 * r0p + 129 * g0p + 25 * b0p + 128) >> 8) + 16);
+            dst_row[dx * 2U + 0U] = y0;
             dst_row[dx * 2U + 1U] = u8;
-            dst_row[dx * 2U + 2U] = clamp_u8(((66 * r1p + 129 * g1p + 25 * b1p + 128) >> 8) + 16);
+            dst_row[dx * 2U + 2U] = y1;
             dst_row[dx * 2U + 3U] = v8;
 
             if (sample_row && ((dx & 15U) == 0U)) {
-                const int32_t du = (int32_t)u8 - 128;
-                const int32_t dv = (int32_t)v8 - 128;
                 chroma_acc += (uint64_t)((du < 0 ? -du : du) + (dv < 0 ? -dv : dv));
                 chroma_cnt++;
             }

@@ -707,7 +707,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("if (gCam.irqAttached[idx] || __atomic_load_n(&gCam.pollRunning, __ATOMIC_ACQUIRE))", cam)
         self.assertIn("const bool wasStreaming = (gCam.pipe.streams[idx].streaming != 0);", cam)
         self.assertIn("qcom_cam_sensor_set_exposure(&gCam.pipe.ops, d->id, exp)", cam)
-        self.assertIn(".bayer_fmt         = QCOM_CAM_BAYER_RGGB,", cam)
+        self.assertIn(".bayer_fmt         = QCOM_CAM_BAYER_BGGR,", cam)
         self.assertIn("CSID780_SELECT_HW_RST | (1U << 1)", cam)
         self.assertIn("CSID780_TOP_IRQ_RESET_DONE | (1U << (8U + (uint32_t)rdi)) | (1U << 13)", cam)
         self.assertIn("cameraPollThread", cam)
