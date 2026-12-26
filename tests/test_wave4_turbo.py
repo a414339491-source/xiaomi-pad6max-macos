@@ -103,7 +103,7 @@ class TestWave4Turbo(unittest.TestCase):
         for knob in (
             "gpu-dcvs-span=1",
             "gpu-dcvs-min=3",
-            "gpu-dcvs-active-min=7",
+            "gpu-dcvs-active-min=8",
             "gpu-dcvs-display-top=1",
             "gpu-dcvs-boost-ms=2000",
             "cpufreq-min=1400",

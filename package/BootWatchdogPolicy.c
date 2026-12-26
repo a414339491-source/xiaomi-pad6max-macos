@@ -95,7 +95,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed"
     " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391 text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294 text-fixup2=MenuBarAgent,cf9698,04b00094,20008052 text-fixup3=MenuBarAgent,cff278,0c990094,20008052 text-fixup4=MenuBarAgent,57e134,55b40094,20008052 text-fixup5=MenuBarAgent,583d94,3d9d0094,20008052"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 cdsp=1 cam=1 adsp=2 battery=1 audio=5 audio-smmu=1"
-    " gpu-dcvs-span=1 gpu-dcvs-min=3 gpu-dcvs-active-min=7 gpu-dcvs-display-top=1 gpu-dcvs-display-wake=2 gpu-dcvs-boost-ms=2000 cpufreq-min=1400 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=80 cpufreq-boost-ms=2000"
+    " gpu-dcvs-span=1 gpu-dcvs-min=3 gpu-dcvs-active-min=8 gpu-dcvs-display-top=1 gpu-dcvs-display-wake=2 gpu-dcvs-boost-ms=2000 cpufreq-min=1400 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=80 cpufreq-boost-ms=2000"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -129,6 +129,8 @@ static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,_
  "com.apple.siriappintentsd,com.apple.siriusergroundingd,"
  "com.apple.visualintelligenced,"
  "com.apple.imageplaygroundd,com.apple.intelligenceflowd,"
+ "com.apple.intelligencecontextd,com.apple.intelligencetasksd,"
+ "com.apple.intelligentroutingd,com.apple.callintelligenced,"
  "com.apple.mlhostd,com.apple.biomesyncd,"
  "com.apple.suggestd,com.apple.parsecd,com.apple.homed,"
  "com.apple.homeenergyd,com.apple.heard,com.apple.accessibility.heard,"
