@@ -40,6 +40,27 @@ sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
 ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
+# Upgrade macOS 27.3 (26C5035r) vtable slots to match GopFramebuffer@94af491 (UniXNU-sheng 8076f35):
+#   slot 470 = are_timings_enabled() const (NEVER wipe live swap queue from slot 470!)
+#   slot 471 = clear_up_swap_queue_gated() (called on 5s timeout/cancel)
+#   slot 333 = getDigitalModeBlock(...) const (macOS IOMobileFramebufferGetDigitalOutMode block 65)
+if BUILD == '26C5035r' and 'clear_up_swap_queue_gated' not in abi['methods']:
+    abi['methods'].pop('cancelSwapsAfterTimeout', None)
+    abi['methods']['are_timings_enabled'] = 470
+    abi['methods']['clear_up_swap_queue_gated'] = 471
+    abi['methods']['getDigitalModeBlock'] = 333
+    abi['prototypes'].pop('cancelSwapsAfterTimeout', None)
+    abi['prototypes']['are_timings_enabled'] = 'bool are_timings_enabled() const'
+    abi['prototypes']['clear_up_swap_queue_gated'] = 'void clear_up_swap_queue_gated()'
+    abi['prototypes']['getDigitalModeBlock'] = (
+        'IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const'
+    )
+    abi['bindings']['__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'] = '0xfffffe000ac26dbc'
+    for old_k in ('cancelSwapsAfterTimeout', 'opaque471', 'opaque333'):
+        abi['names'].pop(old_k, None)
+    abi['names']['are_timings_enabled'] = ['are_timings_enabled', 'Ev']
+    abi['names']['clear_up_swap_queue_gated'] = ['clear_up_swap_queue_gated', 'Ev']
+    abi['names']['getDigitalModeBlock'] = ['opaque333_35712', 'EP4taskjjPKyjPhm']
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
 slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
@@ -139,11 +160,18 @@ PURE_TARGET = int(abi['pure_target'], 16)
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
 renames = []
 for base, (name, suffix) in abi['names'].items():
-    mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+    cv = 'K' if PROTOTYPES.get(base, '').endswith(' const') else ''
+    mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
     slot = abi['methods'].get(base) or int(base[len('opaque'):])
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
+PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+CLEAR_QUEUE_DEFINE = (
+    '#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1\n' if 'clear_up_swap_queue_gated' in abi['methods']
+    else '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
+)
+DIGITAL_MODE_BLOCK_DEFINE = '#define NATIVE_LEGACY_DIGITAL_MODE_BLOCK 1\n' if 'getDigitalModeBlock' in abi['methods'] else ''
 MACOS_CONSTANTS = (
     '#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
@@ -163,8 +191,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
-{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{CLEAR_QUEUE_DEFINE}{DIGITAL_MODE_BLOCK_DEFINE}{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];

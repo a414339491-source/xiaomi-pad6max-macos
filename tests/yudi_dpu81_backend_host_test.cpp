@@ -67,26 +67,50 @@ int main() {
     assert(strcmp(ops->name, "sm8475-dpu81-yudi") == 0);
 
     // 1. MDSS UBWC 4.0 start + QoS on all 8 pipes + LM_OP_MODE preservation
+    //    + BGRX bootloader VIG0 (0x236ff) auto-upgraded to ALPHA_ENABLE (0x237ff)
+    //    + INTF_1 & INTF_2 timing enable + frame counter
     MockMmio mmio;
     mmio.mdss[kMdssUbwcDecHwVer / 4u] = 0x40000000u;
-    mmio.mdp[(kPipeBases[0] + kSsppSrcFormat) / 4u] = 0x000237ffu;
+    mmio.mdp[(kPipeBases[0] + kSsppSrcFormat) / 4u] = 0x000236ffu; // BGRX without ALPHA_ENABLE
     mmio.mdp[(kPipeBases[0] + kSsppSrcUnpackPat) / 4u] = 0x03020001u;
-    mmio.mdp[(kPipeBases[0] + kSsppFetchConfig) / 4u] = 0x00000087u;
+    mmio.mdp[(kPipeBases[0] + kSsppSrcOpMode) / 4u] = (1u << 10) | kMdpOpFlipLr; // VIG-only + flip bit
+    mmio.mdp[(kPipeBases[0] + kSsppFetchConfig) / 4u] = 0x000c0087u; // HBB bits set -> must mask off for linear
     mmio.mdp[(kLmBases[1] + kLmOpMode) / 4u] = (1u << 31); // SPLIT_LEFT_RIGHT
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 1u;
+    mmio.mdp[(kIntf2Base + kIntfTimingEn) / 4u] = 1u;
+    mmio.mdp[(kIntf1Base + kIntfFrameCount) / 4u] = 420u;
+    mmio.mdp[(kIntf2Base + kIntfFrameCount) / 4u] = 421u;
     resetGlobal(mmio);
 
     assert(ops->start(ops->context, 2880u, 1800u, 120u));
     assert(native_dpu_ubwc_ready());
+    assert(gDpu81.bootBgraFmt == 0x000237ffu); // ALPHA_ENABLE enforced!
+    assert(gDpu81.bootFetchCfg == 0x00000087u); // HBB masked off linear fetchCfg!
+    assert(gDpu81.bootOpModeBase == (1u << 10)); // flip masked off!
     assert(mmio.mdss[kMdssUbwcStaticReg / 4u] == 0x103eu);
     assert(mmio.mdss[kMdssUbwcCtrl2Reg / 4u] == 2u);
     assert(mmio.mdss[kMdssUbwcPredModeReg / 4u] == 1u);
+    // Hardware INTF_1/2 lagging frameCounter check
+    assert(ops->frameCounter(ops->context) == 420u);
+    mmio.mdp[(kIntf2Base + kIntfFrameCount) / 4u] = 419u;
+    assert(ops->frameCounter(ops->context) == 419u);
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 0u;
+    assert(ops->frameCounter(ops->context) == 0u);
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 1u;
+    mmio.mdp[(kIntf2Base + kIntfFrameCount) / 4u] = 421u;
     for (unsigned p = 0; p < kPipeCount; ++p) {
         assert(mmio.mdp[(kPipeBases[p] + kSsppDangerLut) / 4u] == 0x03ffffffu);
         assert(mmio.mdp[(kPipeBases[p] + kSsppCreqLut0) / 4u] == 0x77777777u);
     }
+    // LM_BLEND0..2 initialized opaque (0x400)
+    for (unsigned s = 0; s < 2u; ++s) {
+        for (unsigned stg = 0; stg < 3u; ++stg) {
+            assert(mmio.mdp[(kLmBases[s] + kLmBlendBase + stg * kLmBlendStride + kLmBlendOp) / 4u] == 0x00000400u);
+        }
+    }
 
-    // 2. 2-Layer Present: UBWC 4.0 full-screen desktop (Layer 0 -> VIG0+VIG1 stage 5)
-    //    + Split-straddling CursorPlane 64x64 at dx=1420, dy=500 (Layer 1 -> DMA0+DMA1 stage 6)
+    // 2. 2-Layer Present: UBWC 4.0 companion desktop (Layer 0 -> VIG0+VIG1 stage 5, first != anchorPa)
+    //    + Split-straddling linear CursorPlane 64x64 at dx=1420, dy=500 (Layer 1 -> DMA0+DMA1 stage 6)
     native_dpu::LayerDesc layers[4]{};
     layers[0].active = true;
     layers[0].format = native_dpu::kFmtBgra8;
@@ -94,32 +118,43 @@ int main() {
     layers[0].iova = 0x14000000u;
     layers[0].geom = {0u, 0u, 2880u, 1800u, 0u, 0u, 2880u, 1800u};
     layers[0].ubwc = {true, 0x16000u, 0x2d00u, 0xc0u, 20918272u};
-    layers[0].surface = {0x90000000ULL, 0x90800000ULL, 0x91000000ULL, 0x14000000u, 5107u, 1u};
+    layers[0].surface = {0x95000000ULL, 0x95800000ULL, 0x96000000ULL, 0x14000000u, 5107u, 1u, 0x90000000ULL};
 
     layers[1].active = true;
     layers[1].format = native_dpu::kFmtBgra8;
     layers[1].stride = 256u;
     layers[1].iova = 0x16000000u;
     layers[1].geom = {0u, 0u, 64u, 64u, 1420u, 500u, 64u, 64u};
-    layers[1].surface = {0x92000000ULL, 0x92001000ULL, 0x92003000ULL, 0x16000000u, 4u, 2u};
+    layers[1].surface = {0x92000000ULL, 0x92001000ULL, 0x92003000ULL, 0x16000000u, 4u, 2u, 0x92000000ULL};
 
     assert(ops->canScanout(ops->context, layers, 2u));
     assert(ops->presentWithBackground(ops->context, layers, 2u, 0xff000000u, false, nullptr));
     assert(yudi_dpu81_stats[1] == 1 && yudi_dpu81_stats[7] == 1); // 1 multi-layer flip
-    assert(ops->frameCounter(ops->context) == 1u);
+    assert(ops->frameCounter(ops->context) == 420u);
 
-    // Check cursor split across DMA0 (pipe 4, LM0: x=1420..1440, w=20, srcX=0) and DMA1 (pipe 5, LM1: x=0..44, w=44, srcX=20)
+    // v404 scanoutBusy scope check:
+    //   - UBWC companion (first=0x95000000 != anchorPa=0x90000000) MUST be busy (both first & anchorPa)
+    //   - Linear unscaled cursor (first == anchorPa == 0x92000000) MUST NOT be busy!
+    assert(ops->scanoutBusy(ops->context, 0x95000000ULL));
+    assert(ops->scanoutBusy(ops->context, 0x90000000ULL));
+    assert(!ops->scanoutBusy(ops->context, 0x92000000ULL));
+
+    // Check cursor split across DMA0 (pipe 4, LM0) and DMA1 (pipe 5, LM1),
+    // AND verify DMA0/DMA1 did NOT inherit VIG0 opModeBase (1<<10), and have ALPHA_ENABLE format!
     assert(mmio.mdp[(kPipeBases[4] + kSsppSrcSize) / 4u] == ((64u << 16) | 20u));
     assert(mmio.mdp[(kPipeBases[4] + kSsppSrcXy) / 4u] == 0u);
     assert(mmio.mdp[(kPipeBases[4] + kSsppOutXy) / 4u] == ((500u << 16) | 1420u));
+    assert(mmio.mdp[(kPipeBases[4] + kSsppSrcOpMode) / 4u] == kMdpOpPeOverride);
+    assert(mmio.mdp[(kPipeBases[4] + kSsppSrcFormat) / 4u] == 0x000237ffu);
     assert(mmio.mdp[(kPipeBases[5] + kSsppSrcSize) / 4u] == ((64u << 16) | 44u));
     assert(mmio.mdp[(kPipeBases[5] + kSsppSrcXy) / 4u] == 20u);
     assert(mmio.mdp[(kPipeBases[5] + kSsppOutXy) / 4u] == ((500u << 16) | 0u));
+    assert(mmio.mdp[(kPipeBases[5] + kSsppSrcOpMode) / 4u] == kMdpOpPeOverride);
 
-    // Check LM0/LM1 blend ops: stage 5 (0x68) opaque 0x100, stage 6 (0x80) premultiplied alpha 0x600
+    // Check LM0/LM1 blend ops: stage 5 (0x68) opaque 0x400, stage 6 (0x80) premultiplied alpha 0x600
     for (unsigned s = 0; s < 2u; ++s) {
-        assert(mmio.mdp[(kLmBases[s] + 0x68u + kLmBlendOp) / 4u] == kLmBlendOpOpaque);
-        assert(mmio.mdp[(kLmBases[s] + 0x80u + kLmBlendOp) / 4u] == kLmBlendOpPremulti);
+        assert(mmio.mdp[(kLmBases[s] + 0x68u + kLmBlendOp) / 4u] == 0x00000400u);
+        assert(mmio.mdp[(kLmBases[s] + 0x80u + kLmBlendOp) / 4u] == 0x00000600u);
     }
     // Check LM1 preserved SPLIT_LEFT_RIGHT bit 31
     assert((mmio.mdp[(kLmBases[1] + kLmOpMode) / 4u] & (1u << 31)) != 0u);
@@ -166,6 +201,13 @@ int main() {
     assert(!native_dpu_query_ubwc_surface(0x90000000ULL, &qTot, &qOff, &qPitch, &qFlag));
     assert(native_dpu_ubwc_companion_matches(0x90000000ULL, nullptr, false));
 
-    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + lm_blend + ubwc4 + ubw0 + v2)\n");
+    // 6. blank(true) clears busy & forces frameCounter==0, blank(false) restores frameCounter
+    assert(ops->blank(ops->context, true));
+    assert(ops->frameCounter(ops->context) == 0u);
+    assert(!ops->scanoutBusy(ops->context, 0x95000000ULL));
+    assert(ops->blank(ops->context, false));
+    assert(ops->frameCounter(ops->context) == 420u);
+
+    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + v404-busy + intf-fc + lm_blend-400 + ubwc4 + ubw0 + v2)\n");
     return 0;
 }
