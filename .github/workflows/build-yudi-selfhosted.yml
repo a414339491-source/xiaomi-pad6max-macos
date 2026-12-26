@@ -462,16 +462,19 @@ jobs:
           ADRENO_SHA="f24b2ab"
           git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
           git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
+          # Mark GopFramebuffer tracked file locally modified so unixnu/feeds.py preserves our 94af491 pin instead of reverting to 6a8a363's gitlink.
+          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
           git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
           git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
           echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
           echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
           # Refresh driver archives inside persistent out/ when driver SHAs change (preserves build/xnu cache!)
           STAMP_FILE="UniXNU/out/.yudi_drv_stamp"
-          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_dpu12"
+          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_dpu12_v2"
           if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$NEW_STAMP" ]; then
             echo "Driver SHA changed -> refreshing cached ShengUfs/Adreno740/GopFramebuffer objects (preserving build/xnu)..."
             find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "sheng-ufs" -o -name "native-legacy-display" \) -exec rm -rf {} + 2>/dev/null || true
+            find UniXNU/out/yudi -maxdepth 6 -path "*/tree/drivers/GopFramebuffer" -type d -exec rm -rf {} + 2>/dev/null || true
             mkdir -p UniXNU/out
             printf '%s\n' "$NEW_STAMP" > "$STAMP_FILE"
           fi
