@@ -825,9 +825,9 @@ static void handleConsoleCmd(const char *cmd) {
         if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {
             const int32_t mode = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
             snprintf(buf, sizeof(buf),
-                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ubwc=(rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u last=0x%x ent=%u)\r\n",
+                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ml=%d ubwc=(rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u last=0x%x ent=%u)\r\n",
                      yudi_dpu81_stats[0], yudi_dpu81_stats[1], yudi_dpu81_stats[2],
-                     yudi_dpu81_stats[3], yudi_dpu81_stats[4],
+                     yudi_dpu81_stats[3], yudi_dpu81_stats[4], yudi_dpu81_stats[7],
                      yudi_dpu81_ubwc_diag[0], mode, yudi_dpu81_ubwc_diag[1],
                      yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
                      yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],

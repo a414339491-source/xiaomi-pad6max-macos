@@ -125,10 +125,15 @@ def patch_native_ufs_and_smmu(unixnu: Path) -> None:
                 1,
             )
             modified = True
+        # Expand DPU SMMU direct scanout slots from 4 -> 12 (384 MiB @ 0x10000000..0x28000000)
+        # so 4-layer DPU + macOS CursorPlane=1 (internalSlotMask 0x0f0f: slots 0..3 & 8..11) maps cleanly.
+        if "kDpuSlots = 4," in txt:
+            txt = txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)
+            modified = True
         if "gDpuAttrs" in txt:
             if modified:
                 native_ufs.write_text(txt, encoding="utf-8")
-                print(f"Patched {native_ufs} (16K PAGE_SIZE verification storage)")
+                print(f"Patched {native_ufs} (16K PAGE_SIZE + 12 DPU SMMU slots)")
             continue
         txt = txt.replace("smmuBypassStream (0x60,", "smmuBypassStream (0xe0,")
         txt = txt.replace("(((smr ^ 0x60U)", "(((smr ^ 0xe0U)")

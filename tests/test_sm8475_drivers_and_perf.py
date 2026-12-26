@@ -880,11 +880,23 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "native_dpu_set_scanout_slot",
             "native_adreno_is_dpu_scanout_surface",
             "native_adreno_note_ubwc_companion",
+            "native_adreno_clear_ubwc_by_anchor",
+            "native_dpu_query_ubwc_surface",
             "native_dpu_retain_ubwc_companion",
             "native_dpu_ubwc_companion_matches",
+            "kBackendAbiVersionV2",
+            "kCapDefaultMultiLayer",
+            "kLmBlendOpPremulti",
             "sheng_dpu9_backend_probe",
         ):
             self.assertIn(sym, dpu)
+
+        patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
+        self.assertIn('txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)', patcher)
+
+        wf = (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
+        self.assertIn('GOP_SHA="94af491"', wf)
+        self.assertIn('ADRENO_SHA="f24b2ab"', wf)
 
         sup = (REPO / "scripts/yudi_patches/display_support.py").read_text(encoding="utf-8")
         self.assertNotIn("native_dpu_ubwc_ready(void) { return false; }", sup)

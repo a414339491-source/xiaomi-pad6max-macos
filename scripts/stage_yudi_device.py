@@ -715,9 +715,9 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
   if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {
     const int32_t mode = &native_dpu9_ubwc_mode ? __atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE) : 0;
     int n = snprintf(buf + off, 2048 - off,
-                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ubwc_rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u ent=%u\\n",
+                     "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ml=%d ubwc_rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u ent=%u\\n",
                      yudi_dpu81_stats[0], yudi_dpu81_stats[1], yudi_dpu81_stats[2],
-                     yudi_dpu81_stats[3], yudi_dpu81_stats[4],
+                     yudi_dpu81_stats[3], yudi_dpu81_stats[4], yudi_dpu81_stats[7],
                      yudi_dpu81_ubwc_diag[0], mode, yudi_dpu81_ubwc_diag[1],
                      yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
                      yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],

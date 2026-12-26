@@ -455,6 +455,27 @@ jobs:
           test -f UniXNU/drivers/ArmDTPlatform/ArmDTPlatform.cpp
           test -f UniXNU/drivers/ArmCpu/ArmCpu.cpp
 
+          # Fast-forward GopFramebuffer -> 94af491 (4-layer DPU frontend, CursorPlane=1, serialized CTL_FLUSH latch,
+          # cached UBWC anchor PA, HW VBlank CoarseOvershoot fix) and Adreno740 -> f24b2ab (UBW0 anchor unpair,
+          # owned_coherent default, IFPC preemption/SMMU OOB fixes) while keeping UniXNU core @ 6a8a363.
+          GOP_SHA="94af491"
+          ADRENO_SHA="f24b2ab"
+          git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
+          git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
+          git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
+          git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
+          echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
+          echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
+          # Refresh driver archives inside persistent out/ when driver SHAs change (preserves build/xnu cache!)
+          STAMP_FILE="UniXNU/out/.yudi_drv_stamp"
+          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_dpu12"
+          if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$NEW_STAMP" ]; then
+            echo "Driver SHA changed -> refreshing cached ShengUfs/Adreno740/GopFramebuffer objects (preserving build/xnu)..."
+            find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "sheng-ufs" -o -name "native-legacy-display" \) -exec rm -rf {} + 2>/dev/null || true
+            mkdir -p UniXNU/out
+            printf '%s\n' "$NEW_STAMP" > "$STAMP_FILE"
+          fi
+
           # 3. UniXNU-sheng reference (pinned commit)
           SHENG_SHA="632d260efe314b07a481d260367b4d4984a2c4b2"
           if [ ! -d UniXNU-sheng/.git ]; then
