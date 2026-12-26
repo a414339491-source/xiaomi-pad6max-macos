@@ -251,6 +251,39 @@ IRIS_SESSION_VPU2_REPLS = [
         '    return command(s, HFI_CMD_RESUME, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED, port_of(s, input), HFI_PAYLOAD_NONE, NULL, 0);\n'
         '}',
     ),
+    # SM8475 VPU 2.0 (msm_vdec.c line 2358 -> venus_hfi_session_command): HFI_CMD_DRAIN uses RESPONSE_REQUIRED | INTR_REQUIRED
+    (
+        'int qcom_iris_decoder_drain(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (s->encoder || !input_streaming(s) || (s->sub_state & QcomIrisSubDrain)) return -EINVAL_;\n'
+        '    const int r = command(s, HFI_CMD_DRAIN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,\n'
+        '                          port_of(s, true), HFI_PAYLOAD_NONE, NULL, 0);\n'
+        '    if (!r) change_sub_state(s, 0, QcomIrisSubDrain);\n'
+        '    return r;\n'
+        '}',
+        'int qcom_iris_decoder_drain(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (s->encoder || !input_streaming(s) || (s->sub_state & QcomIrisSubDrain)) return -EINVAL_;\n'
+        '    const int r = command(s, HFI_CMD_DRAIN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,\n'
+        '                          port_of(s, true), HFI_PAYLOAD_NONE, NULL, 0);\n'
+        '    if (!r) change_sub_state(s, 0, QcomIrisSubDrain);\n'
+        '    return r;\n'
+        '}',
+    ),
+    # SM8475 VPU 2.0 (msm_vdec.c line 2385): DRAIN_LAST pauses ONLY INPUT_PORT (BITSTREAM); resuming OUTPUT_PORT (RAW)
+    # triggers HFI_SYS_ERROR_FATAL (0x05000003) in vpu20_4v.mbn. Clear OutputPause without sending HFI_CMD_RESUME on RAW.
+    (
+        '    } else if ((s->sub_state & QcomIrisSubDrain) && (s->sub_state & QcomIrisSubDrainLast)) {\n'
+        '        clear = QcomIrisSubDrain | QcomIrisSubDrainLast;\n'
+        '        if (s->sub_state & QcomIrisSubInputPause) {r = resume(s, true, HFI_CMD_DRAIN); if (r) return r; clear |= QcomIrisSubInputPause;}\n'
+        '        if (s->sub_state & QcomIrisSubOutputPause) {r = resume(s, false, HFI_CMD_DRAIN); if (r) return r; clear |= QcomIrisSubOutputPause;}\n'
+        '    } else {',
+        '    } else if ((s->sub_state & QcomIrisSubDrain) && (s->sub_state & QcomIrisSubDrainLast)) {\n'
+        '        clear = QcomIrisSubDrain | QcomIrisSubDrainLast;\n'
+        '        if (s->sub_state & QcomIrisSubInputPause) {r = resume(s, true, HFI_CMD_DRAIN); if (r) return r; clear |= QcomIrisSubInputPause;}\n'
+        '        if (s->sub_state & QcomIrisSubOutputPause) {clear |= QcomIrisSubOutputPause;}\n'
+        '    } else {',
+    ),
 ]
 
 VTHOST_VPU2_REPLS = [
