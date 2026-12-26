@@ -83,6 +83,34 @@ def main() -> None:
         "         ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_730) && a740_preamble_consts_enabled()))) {",
         "air_to_nir_cabi.cpp A730 preamble_consts parity",
     )
+    patch_replace(
+        nm / "cpp/air-to-nir/src/air_to_nir_cabi.cpp",
+        "        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)\n"
+        "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));",
+        "        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)\n"
+        "                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));\n"
+        "        base += \"+yudi-varclamp\";",
+        "air_to_nir_cabi.cpp bump compiler revision for varying clamp",
+    )
+    patch_replace(
+        nm / "cpp/air-to-nir/src/air_to_nir.cpp",
+        "                        idx.io_semantics.location = VARYING_SLOT_VAR0 + vloc;\n"
+        "                        if (starts_with(om.stage_io_tag, \"user(\") || starts_with(om.stage_io_tag, \"generated(\")) {\n"
+        "                            meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;\n"
+        "                        }",
+        "                        idx.io_semantics.location = VARYING_SLOT_VAR0 + vloc;\n"
+        "                        if (starts_with(om.stage_io_tag, \"user(\") || starts_with(om.stage_io_tag, \"generated(\")) {\n"
+        "                            meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;\n"
+        "                        }\n"
+        "                        if (is_fp_type(val.type_id)) {\n"
+        "                            // Adreno bary.f returns canonical NaN for all-infinite float varyings,\n"
+        "                            // whereas Metal interpolates +/-inf as +/-FLT_MAX (yzddmr6 b228ddb/b2f188d).\n"
+        "                            nir_def *max_f = nir_imm_floatN_t(&b_, 3.4028234663852886e+38, v->bit_size);\n"
+        "                            nir_def *min_f = nir_imm_floatN_t(&b_, -3.4028234663852886e+38, v->bit_size);\n"
+        "                            v = nir_fmax(&b_, nir_fmin(&b_, v, max_f), min_f);\n"
+        "                        }",
+        "air_to_nir.cpp clamp infinite float vertex varyings to +/-FLT_MAX",
+    )
 
     # 3b. Rust metal-plan layout.rs: exact A730 2 MiB GMEM usable budget (0x1F8000 = 2 MiB - 4*8 KiB CCU)
     patch_replace(
@@ -247,6 +275,23 @@ def main() -> None:
         "        .color_offset = writer.is_a730() ? NM_A730_SYSMEM_COLOR_CCU_OFFSET : 0x180000u,\n"
         "    );",
         "sysmem_3d.cpp A730 sysmem CCU color_offset 0x100000",
+    )
+    # 5a. sysmem_3d.cpp: Adreno 730 (a7xx_gen1) has has_implicit_fragface_fragcoord_ij_linear = False!
+    #     Mesa tu_shader.cc:2721-2729 requires ij_linear_pixel=1 whenever frag_face || fragcoord_compmask != 0.
+    #     Without this, [[front_facing]] is permanently false on A730 for shaders without linear varyings,
+    #     breaking RenderBox path_interior signed winding accumulation (+1/-1 into RG16F) and producing
+    #     giant bowtie wedges between macOS 27 Lock Screen Liquid Glass clock digits!
+    patch_replace(
+        nm / "cpp/pm4-a740/src/sysmem_3d.cpp",
+        "    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,\n"
+        "    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!\n"
+        "    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;",
+        "    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,\n"
+        "    // tu_shader.cc:2426-2485), whereas A730 (a7xx_gen1) has `has_implicit_fragface_fragcoord_ij_linear = False`\n"
+        "    // (tu_shader.cc:2721-2729): A730 MUST set ij_linear_pixel when frag_face || fragcoord_compmask != 0!\n"
+        "    const bool a730_need_size = writer.is_a730() && (frag_face || fragcoord_compmask != 0u);\n"
+        "    const bool need_size = a730_need_size || (valid_regid(ij_regid[3]) && !sample_shading);",
+        "sysmem_3d.cpp A730 a7xx_gen1 frag_face/fragcoord ij_linear_pixel fix",
     )
 
     # 5b. ib_writer.cpp: A730 UCHE_CACHE_WAYS=0 + full A2D sysmem clear-sync blit/UCHE/depth cache coherency
