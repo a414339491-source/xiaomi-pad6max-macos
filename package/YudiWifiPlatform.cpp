@@ -39,6 +39,8 @@
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "YudiWifiInputs.h"
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 extern "C" {
 #include "QcomRpmh.h"
@@ -92,7 +94,7 @@ constexpr uint32_t kParfMsi0  = 1u << 23;
 #endif
 constexpr size_t   kArenaBytes = 64u * 1024u * 1024u;
 constexpr size_t   kTableBytes = 512u * 1024u;
-constexpr unsigned kArenaBlocks = 32768u;
+[[maybe_unused]] constexpr unsigned kArenaBlocks = 32768u;
 constexpr unsigned kDmaCacheMax = 512u;
 constexpr uint16_t kWifiSid   = 0x1c01u;
 constexpr unsigned kFwCacheMax = 8u;
@@ -1243,13 +1245,15 @@ void wifiWorker(void *arg, wait_result_t) {
             const bool panelOff = (&native_legacy_panel_off &&
                                    __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             uint32_t waitUs;
+            const int standbyOpt = yudi_standby_optimized();
             if (irqLive) {
-                waitUs = trafficMoved ? 100u : (panelOff ? 50000u : 25000u);
+                waitUs = trafficMoved ? 100u : (panelOff ? yudi_standby_pick_u32(standbyOpt, YUDI_SB_LEGACY_WIFI_IRQ_US, YUDI_SB_OPT_WIFI_IRQ_US) : 25000u);
             } else if (panelOff) {
-                // Screen-off standby: 40 ms (~25 Hz) idle poll (4 ms during active SSH/network bursts),
-                // resetting lastTrafficMs ONLY on real polled data frames so 100 ms AP beacons never
-                // pin the worker at 500 Hz. Keeps ARP/SSH/GTK rock-solid with minimal wakeups.
-                waitUs = (idleMs < 100ULL) ? 4000u : 40000u;
+                // Screen-off standby: keep a 4 ms burst window after real frames, then coalesce
+                // idle polls (yudi-standby=1: 100 ms, then 200 ms after 2 s). yudi-standby=0
+                // restores the v1.1.0 40 ms idle poll. lastTrafficMs moves ONLY on real polled
+                // data frames so 100 ms AP beacons never pin the worker at 500 Hz.
+                waitUs = yudi_standby_wifi_idle_wait_us(standbyOpt, idleMs);
             } else if (idleMs < 30ULL) {
                 // Active screen-on transfer burst: 250 us (4 kHz x up to 1023 frames/burst) sustains full line rate.
                 waitUs = 250u;

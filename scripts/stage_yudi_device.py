@@ -209,7 +209,9 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));",
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));\n"
         "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n"
-        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));",
+        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));\n"
+        "#define YUDI_STANDBY_WITH_BOOTARG 1\n"
+        "#include \"YudiStandbyPolicy.h\"",
     ),
     (
         "        const unsigned thermalCap = lastThermalCap;",
@@ -247,7 +249,7 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "    for (;;) {\n"
         "        const bool panelOff = (&native_legacy_panel_off &&\n"
         "            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n"
-        "        IOSleep(panelOff ? 200 : 16);",
+        "        IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_GPU_DCVS_MS, YUDI_SB_OPT_GPU_DCVS_MS) : 16u);",
     ),
     (
         "        if (want != cur) {\n"

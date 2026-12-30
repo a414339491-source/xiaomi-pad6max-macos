@@ -351,7 +351,8 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             '        }\n'
             '        const bool panelOff=(&native_legacy_panel_off &&\n'
             '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
-            '        IOSleep(panelOff?100u:1u);'
+            '        unsigned yudiStandby=1u; (void)PE_parse_boot_argn("yudi-standby",&yudiStandby,sizeof yudiStandby);\n'
+            '        IOSleep(panelOff?(yudiStandby?250u:100u):1u);'
         )
         if old_mb in ptxt and "native_legacy_panel_off" not in ptxt:
             pub_cpp.write_text(ptxt.replace(old_mb, new_mb, 1), encoding="utf-8")

@@ -20,6 +20,8 @@
 #include "YudiDsiPacket.h"
 #include "YudiPanelM80Init.h"
 #include "YudiPanelM80Pps.h"
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 extern "C" int yudi_backlight_set(uint32_t level, int kick_en) __attribute__((weak_import));
 extern "C" int yudi_backlight_pwm_read(uint32_t *pwm_a, uint32_t *pwm_b, uint32_t *cfg_a, uint32_t *cfg_b) __attribute__((weak_import));
@@ -990,9 +992,10 @@ void panelEsdWorker(void *, wait_result_t) {
                 pulseMask = 0u;
                 continue;
             }
-            // Asleep: wait up to 250 ms (4 Hz) or wake immediately on sheng_display_standby_notify(false) / wait_awake().
+            // Asleep: wait up to 250/500 ms or wake immediately on sheng_display_standby_notify(false) / wait_awake().
             uint64_t dl = 0;
-            clock_interval_to_deadline(250u, NSEC_PER_MSEC, &dl);
+            clock_interval_to_deadline(yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_ESD_ASLEEP_MS, YUDI_SB_OPT_ESD_ASLEEP_MS), NSEC_PER_MSEC, &dl);
             assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)), THREAD_UNINT, dl);
             if (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u &&
                 __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u) {

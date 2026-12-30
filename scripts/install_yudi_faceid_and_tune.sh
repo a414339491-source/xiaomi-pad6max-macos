@@ -241,7 +241,7 @@ run_as_user defaults write com.apple.WindowManager GloballyEnabled -bool false |
 run_as_user defaults write com.apple.universalaccess reduceTransparency -bool true || true
 
 # Daily-use power policy: 5-min auto screen-off on battery (saves battery), stay awake on AC charger
-pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
+pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 tcpkeepalive 0 2>/dev/null || true
 pmset -c displaysleep 0 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
 
 # Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent is enabled

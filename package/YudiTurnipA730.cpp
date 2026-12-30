@@ -32,7 +32,10 @@ static inline bool yudiPm4Type7(uint32_t opcode, uint32_t count, uint32_t *hdr) 
 
 extern "C" {
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 }
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 static inline bool yudiPm4Type7(uint32_t opcode, uint32_t count, uint32_t *hdr) {
     return AdrenoPM4Type7(opcode, count, hdr) == AdrenoPM4Success;
@@ -478,9 +481,13 @@ void turnipTickThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "yudi-turnip-tick");
     unsigned sec = 0u;
     for (;;) {
-        IOSleep(1000);
+        const bool panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(),
+            YUDI_SB_LEGACY_TURNIP_MS, YUDI_SB_OPT_TURNIP_MS) : 1000u);
         if (!__atomic_load_n(&gTurnip.active, __ATOMIC_ACQUIRE) || !gTurnip.device) continue;
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) continue;
+        if (panelOff && yudi_standby_optimized()) continue;
         if (gTurnip.device->lost()) continue;
         gTurnip.device->tick();
         if (++sec >= 10u) {

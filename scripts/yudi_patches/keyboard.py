@@ -3,7 +3,9 @@
 KBP_REPLS = [
     ('#include <IOKit/IOService.h>',
      '#include <IOKit/IOService.h>\n'
-     '#include <IOKit/IOPlatformExpert.h>'),
+     '#include <IOKit/IOPlatformExpert.h>\n'
+     '#define YUDI_STANDBY_WITH_BOOTARG 1\n'
+     '#include "YudiStandbyPolicy.h"'),
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
      'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; volatile uint8_t native_keyboard_tp_multi[36]; extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import)); }\n'
      'static unsigned gKbdUseHall = 0;\n'
@@ -325,7 +327,7 @@ KBP_REPLS = [
      '        }\n'
      '        if ((rd32(pin(PinIrq), kIntrStatus) & 1u) || ((rd32(pin(PinIrq), kIo) & 1u) && highDrain < 4u)) continue;\n'
      '        const bool active = gKbdLastInputMs && (nowMs() - gKbdLastInputMs < 300u);\n'
-     '        if (panelOff && !active) IOSleep(100);\n'
+     '        if (panelOff && !active) IOSleep(yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_KEYBOARD_MS, YUDI_SB_OPT_KEYBOARD_MS));\n'
      '        else IOSleep(active ? 1 : 5);'),
     ('bool powerOn() {\n'
      '    setOutput(PinSleep, false);\n'

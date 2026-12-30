@@ -1348,7 +1348,7 @@ compile_cpp(kbp_src, KBD_OUT / 'KeyboardProbe.o', (
 print('Keyboard: compiled SM8475 yudi Nanosic 803 magnetic keyboard + trackpad (QUP1 SE5 @ 0xa94000, SPI 358)')
 
 compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o', ('-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
-compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgeneral-regs-only',))
+compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-I', str(KITS), '-mgeneral-regs-only'))
 btn_src = HID_OUT / 'ButtonProbe.cpp'
 btn_txt = apply_replacements((KITS / 'ButtonProbe.cpp').read_text(), BTN_REPLS, 'ButtonProbe.cpp')
 btn_src.write_text(btn_txt)

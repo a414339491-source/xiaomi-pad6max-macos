@@ -21,6 +21,8 @@ CF_REPLS = [
      '    gSleepRailsEnabled = (sleepRails != 0u);'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
      '#include "YudiHeatLimit.h"\n'
+     '#define YUDI_STANDBY_WITH_BOOTARG 1\n'
+     '#include "YudiStandbyPolicy.h"\n'
      'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
      'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
      'extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));\n'
@@ -181,7 +183,7 @@ CF_REPLS = [
      '    for (;;) {\n'
      '        const bool panelOffLoop = (&native_legacy_panel_off &&\n'
      '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
-     '        IOSleep(panelOffLoop ? 100 : (fastPoll ? 8 : (quietPoll ? 32 : 16)));'),
+     '        IOSleep(panelOffLoop ? yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_CPUFREQ_MS, YUDI_SB_OPT_CPUFREQ_MS) : (fastPoll ? 8u : (quietPoll ? 32u : 16u)));'),
     ('            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
      '                // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.\n'
      '                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'

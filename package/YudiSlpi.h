@@ -9,10 +9,12 @@
 
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
 
 extern "C" {
 #include "QcomQrtr.h"
 #include "YudiQshAls.h"
+#include "YudiStandbyPolicy.h"
 volatile int32_t native_slpi_stats[16];
 /* [0] stage (0 idle, 1 part, 2 fw, 3 smp2p, 4 rails, 5 loaded, 6 started, 7 ready, 8 glink, 9 qrtr,
  *            10 svc400, 11 suid_req, 12 streaming, <0 error stage),
@@ -24,6 +26,7 @@ volatile int32_t native_slpi_accel[8];
  * [4] accel samples, [5] als_has_suid, [6] accel_has_suid, [7] last_qmi_err */
 volatile uint32_t native_slpi_svcs[16];
 char native_slpi_text[128];
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 }
 
 namespace {
@@ -783,8 +786,16 @@ static void yudi_slpi_tick() {
         slpiServiceSmp2p();
         slpiServiceGlink();
         slpiFlushQrtrTx();
-        slpiFrpcTick();
-        slpiPublishRegistry();
+        /* Screen-off: keep SLPI transport drained, but stop ALS/accel QMI ticks.
+         * Auto-brightness and rotation are unused while the panel is dark. */
+        const bool panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        unsigned standbyOpt = 1u;
+        (void)PE_parse_boot_argn("yudi-standby", &standbyOpt, sizeof standbyOpt);
+        if (!panelOff || standbyOpt == 0u) {
+            slpiFrpcTick();
+            slpiPublishRegistry();
+        }
     }
 }
 

@@ -273,7 +273,12 @@ SHENG_BATTERY_YUDI_REPLS = [
         '        sender->setTimeoutMS(kRefreshMs);',
         '        self->handle(BmAnswer);\n'
         '        const bool ext = ((self->bm.valid >> BmUsbOnline) & 1ull) && self->bm.value[BmUsbOnline] != 0;\n'
-        '        sender->setTimeoutMS(ext ? kRefreshChgMs : kRefreshMs);',
+        '        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+        '        unsigned standbyOpt = 1u;\n'
+        '        (void)PE_parse_boot_argn("yudi-standby", &standbyOpt, sizeof standbyOpt);\n'
+        '        uint32_t refreshMs = ext ? kRefreshChgMs : kRefreshMs;\n'
+        '        if (panelOff && standbyOpt != 0u && refreshMs < 15000u) refreshMs = 15000u;\n'
+        '        sender->setTimeoutMS(refreshMs);',
     ),
     (
         '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',

@@ -17,6 +17,8 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 extern "C" {
 extern const uint8_t native_touch_firmware[];
@@ -849,7 +851,8 @@ void touchThread(void *, wait_result_t) {
         if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) {
             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
             idleLoops = 300u;
-            IOSleep(200);
+            IOSleep(yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_TOUCH_MS, YUDI_SB_OPT_TOUCH_MS));
             continue;
         }
         if (irqArmed) {

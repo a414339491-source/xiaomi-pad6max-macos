@@ -24,6 +24,8 @@
 #include <sys/errno.h>
 #include <sys/kpi_socket.h>
 #include <sys/socket.h>
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -2104,7 +2106,8 @@ extern "C" void yudi_usb_cdc_run(void) {
         yudi_cdc_stats[3] = dstsLink;
         if (usbOffline) {
             idleSpins = 200u;
-            IOSleep(panelOff ? 250u : 150u);
+            IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_CDC_MS, YUDI_SB_OPT_CDC_MS) : 150u);
         } else if (!panelOff && (burst > 0u || (activeDtr && idleSpins < 500u))) {
             if (burst > 0u) idleSpins = 0;
             else ++idleSpins;
@@ -2115,7 +2118,8 @@ extern "C" void yudi_usb_cdc_run(void) {
         } else {
             if (idleSpins < 200u) ++idleSpins;
             unsigned sleepMs = 5u;
-            if (panelOff) sleepMs = 250u;
+            if (panelOff) sleepMs = yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_CDC_MS, YUDI_SB_OPT_CDC_MS);
             else if (idleSpins >= 200u) sleepMs = gConfigured ? 25u : 100u;
             IOSleep(sleepMs);
         }

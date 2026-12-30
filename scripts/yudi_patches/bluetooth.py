@@ -118,6 +118,8 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      'extern "C" volatile int32_t native_audio_stats[16] __attribute__((weak_import));\n'
      'extern "C" volatile uint32_t yudi_cdc_ready __attribute__((weak_import));\n'
      'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+     '#define YUDI_STANDBY_WITH_BOOTARG 1\n'
+     '#include "YudiStandbyPolicy.h"\n'
      'static uint64_t gBtLastActivityNs = 0;\n'
      'static volatile uint64_t gBtBootAnchorNs = 0;'),
     ('0x52010', '0x62010'),
@@ -229,7 +231,7 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
      '        const bool burst=bt.initializing ||\n'
      '            (gBtLastActivityNs && now>gBtLastActivityNs && (now-gBtLastActivityNs)<500000000ULL);\n'
-     '        const uint64_t capNs=burst ? 1000000ULL : (panelOff ? 50000000ULL : 10000000ULL);\n'
+     '        const uint64_t capNs=burst ? 1000000ULL : (panelOff ? (uint64_t)yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_BT_NS, YUDI_SB_OPT_BT_NS) : 10000000ULL);\n'
      '        uint64_t pollCap=now+capNs;\n'
      '        if(deadline>pollCap)deadline=pollCap;\n'
      '    }\n'
