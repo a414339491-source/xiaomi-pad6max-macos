@@ -20,10 +20,16 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
 import packed_ramdisk
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+for _scripts_dir in (Path("/opt/yudi/scripts"), _SCRIPTS):
+    if _scripts_dir.is_dir() and str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
 
 OWNER_DATA_UUID = "79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
 TEMPLATE = "System/Library/Templates/Data"
@@ -417,6 +423,24 @@ def _install_open_source_extras(data_root: Path, userland_dir: Path | None) -> i
     return installed
 
 
+def install_hidpi_override(data_root: Path) -> int:
+    """Pre-place the 16:10 5-tier HiDPI override so WindowServer sees it on first boot."""
+    from yudi_hidpi import HIDPI_OVERRIDE_REL, build_hidpi_override_xml
+
+    dest = data_root / HIDPI_OVERRIDE_REL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stop = data_root / "Library/Displays"
+    cur = dest.parent
+    while True:
+        os.chown(cur, 0, 0)
+        os.chmod(cur, 0o755)
+        if cur == stop or cur == data_root:
+            break
+        cur = cur.parent
+    _write_root(dest, build_hidpi_override_xml(), 0o644)
+    return 1
+
+
 def build_data_seed_from_os_window(
     userdata_dev: Path,
     os_win_off: int,
@@ -464,6 +488,7 @@ def build_data_seed_from_os_window(
                 kept, linked = _populate_template(os_mp, data_mp)
                 _add_clean_user_and_settings(os_mp, data_mp)
                 extras = _install_open_source_extras(data_mp, userland_dir)
+                extras += install_hidpi_override(data_mp)
                 subprocess.run(["sync"], check=False)
                 print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks, {extras} open-source extras", flush=True)
             except BaseException:

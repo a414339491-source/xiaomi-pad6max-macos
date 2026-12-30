@@ -634,9 +634,9 @@ if new_htotal not in nld_txt:
 # Stage 146 Native Retina HiDPI + Display P3 Wide Color Gamut (CSOT NT36532E 14.0" 2880x1800@120Hz):
 # - display-p3 (default 1; pass display-p3=0 to revert to legacy sRGB chromaticity)
 # - display-hidpi (default 1; pass display-hidpi=0 to revert to UNX/0x0001): advertises Apple built-in
-#   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e so stock macOS 27.3 SSV automatically
-#   loads DisplayProductID-a00e (5-tier 2.0x HiDPI @ 120Hz: 1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200)
-#   with zero sudo or userspace files; Touch ContainerID uses unique-chip-id and is unaffected.
+#   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e. WindowServer then loads the
+#   yudi /Library override DisplayProductID-a00e (16:10-only 5-tier 2.0x HiDPI @ 120Hz:
+#   1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200). Touch ContainerID uses unique-chip-id.
 # - display-rgb-scale (default 4; pass display-rgb-scale=1 to force GPU scaling into 1:1 2880x1800 UBWC)
 old_p3_attr = (
     '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
@@ -685,6 +685,33 @@ for old_s, new_s, lbl in (
     (old_rgb_scale, new_rgb_scale, 'IOMFBScalingLimits display-rgb-scale'),
     (old_hidpi_edid, new_hidpi_edid, 'EDID Vendor/ProductID a00e'),
     (old_p3_edid, new_p3_edid, 'EDID Display P3 chromaticity'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
+
+# 14.0" 16:10 panel: publish 301 x 188 mm so macOS treats the built-in as a native Retina display.
+old_image_cm = (
+    '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
+    '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;'
+)
+new_image_cm = (
+    '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width==2880&&height==1800)?30:(width*254ULL/pitch+50)/100) ||\n'
+    '                   !putNumber(attributes,"MaxVerticalImageSize",(width==2880&&height==1800)?19:(height*254ULL/pitch+50)/100))break;'
+)
+old_edid_mm = (
+    '        if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}'
+)
+new_edid_mm = (
+    '        if(width==2880 && height==1800){widthMm=301;heightMm=188;}\n'
+    '        else if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}'
+)
+old_edid_name = "        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\\n',' ',' ',' ',' ',' ',' '};"
+new_edid_name = "        static const uint8_t name[18]={0,0,0,0xfc,0,'Y','u','d','i',' ','R','e','t','i','n','a','\\n',' '};"
+for old_s, new_s, lbl in (
+    (old_image_cm, new_image_cm, 'DisplayAttributes 14.0-inch 16:10 image size'),
+    (old_edid_mm, new_edid_mm, 'EDID 301x188 mm panel size'),
+    (old_edid_name, new_edid_name, 'EDID monitor name Yudi Retina'),
 ):
     if new_s not in nld_txt:
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')

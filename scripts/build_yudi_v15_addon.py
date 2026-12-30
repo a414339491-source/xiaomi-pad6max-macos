@@ -4,8 +4,8 @@
 Layers on top of CI-built `desktop-addon.bin` (NativeMetal + A730 2 MiB GMEM UI blend):
   - Preserves all non-overlapping yudi runtime extras from the base bt-lean addon
     (WCN6855 Bluetooth stack/firmware, Hexagon v69 CDSP NPU CLI/dylib)
-  - Installs Apple DisplayProductID-a00e-derived 5-tier 2.0x Retina HiDPI @ 120 Hz override at
-    Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e
+  - Installs the yudi 16:10 5-tier 2.0x Retina HiDPI @ 120 Hz override at
+    Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a00e
     (1024x640, 1280x800, 1440x900 [Default], 1680x1050, 1920x1200 — all 2x HiDPI @ 120 Hz)
   - Strips legacy clutter LaunchDaemons/LaunchAgents (org.unixnu.ShaderCache.register,
     org.unixnu.spotlight-off, org.unixnu.yudi-display-p3) so macOS Login Items stays spotless
@@ -14,41 +14,20 @@ Layers on top of CI-built `desktop-addon.bin` (NativeMetal + A730 2 MiB GMEM UI 
 from __future__ import annotations
 
 import argparse
-import plistlib
 import struct
+import sys
 import zlib
 from pathlib import Path
 
-# Exact stock macOS 27.3 DisplayProductID-a00e scale-resolutions for 2880x1800 Retina panels:
-#   3840x2400 -> 1920x1200 @ 2x HiDPI (Most Space)
-#   3360x2100 -> 1680x1050 @ 2x HiDPI (More Space)
-#   2880x1800 -> 1440x900  @ 2x HiDPI (Default, pixel-exact 1:1 2x Retina)
-#   2560x1600 -> 1280x800  @ 2x HiDPI (Large)
-#   2048x1280 -> 1024x640  @ 2x HiDPI (Larger Text)
-SCALE_RESOLUTIONS_HEX = [
-    "00000f000000096000000001",
-    "00000d200000083400000001",
-    "00000a000000064000000001",
-    "000008000000050000000001",
-    "000004000000030000000001",
-    "000003200000025800000001",
-    "00000280000001e000000001",
-    "00000a00000005a00000000100200000",
-    "00000780000004b00000000100200000",
-    "00000780000004380000000100200000",
-    "00000500000002d00000000100200000",
-    "000006900000041a00000001",
-    "000005a00000038400000001",
-    "000005000000032000000001",
-    "00000f00000009600000000900a00000",
-    "00000d20000008340000000900a00000",
-    "00000b40000007080000000900a00000",
-    "00000a00000006400000000900a00000",
-    "00000800000005000000000900a00000",
-    "00000780000004b00000000900a00000",
-    "00000780000004380000000900200000",
-    "00000500000002d00000000900200000",
-]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from yudi_hidpi import (  # noqa: E402
+    HIDPI_OVERRIDE_REL,
+    build_hidpi_override_xml,
+    scale_resolutions,
+)
+
+# Re-export for installer/backend/yudi_assemble.py and host tests.
+SCALE_RESOLUTIONS_HEX = [mode.hex() for mode in scale_resolutions()]
 
 
 def _pad8(b: bytes) -> bytes:
@@ -89,19 +68,6 @@ def write_addon(path: Path, files: list[tuple[str, int, bytes]]) -> None:
     path.write_bytes(blob)
 
 
-def build_hidpi_override_xml() -> bytes:
-    return plistlib.dumps(
-        {
-            "DisplayProductName": "Built-in Retina Display",
-            "DisplayVendorID": 1552,        # 0x0610 (Apple)
-            "DisplayProductID": 1970170734, # 0x756e6b6e ('unkn')
-            "IOGFlags": 4,
-            "scale-resolutions": [bytes.fromhex(h) for h in SCALE_RESOLUTIONS_HEX],
-        },
-        fmt=plistlib.FMT_XML,
-    )
-
-
 STRIPPED_LEGACY_PLISTS = {
     "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist",
     "Library/LaunchDaemons/org.unixnu.spotlight-off.plist",
@@ -120,7 +86,7 @@ def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str,
 
     new_entries = [
         (
-            "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e",
+            HIDPI_OVERRIDE_REL,
             0o644,
             build_hidpi_override_xml(),
         ),

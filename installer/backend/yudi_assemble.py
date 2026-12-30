@@ -1487,7 +1487,7 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
                 seen_names.add(rstr)
-    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
+    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a00e"
     if hidpi_rel not in seen_names:
         addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
     if "GPUBundles/NativeAdrenoMetal.publish" not in seen_names and "gpu-turnip=1" not in V110_KERNEL_ARGS.split():
