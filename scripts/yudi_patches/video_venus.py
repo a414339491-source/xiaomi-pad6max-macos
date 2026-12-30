@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import apply_replacements
+from .video_delivery import VTHOST_DELIVERY_REPLS
 
 VIDEO_CC_REPLS = [
     (
@@ -260,6 +261,45 @@ IRIS_CORE_VPU2_REPLS = [
 ]
 
 IRIS_SESSION_VPU2_REPLS = [
+    # Iris2 receives the COMV buffer itself via CMD_BUFFER. The separate
+    # VPU3 count property (0x03000193) is absent from the SM8475 HFI ABI.
+    (
+        '    if (type == QcomIrisBufComv && !release) {',
+        '    if (s->encoder && type == QcomIrisBufComv && !release) {',
+    ),
+    # SM8475 vidc/src/msm_vdec.c (oppo-source @ 80bbee035abb): AVC uses the
+    # default 8-bit depth. HEVC/VP9 still need the bit-depth PSC property.
+    (
+        'static const uint32_t dec_in_default[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LUMA_CHROMA_BIT_DEPTH,',
+        'static const uint32_t dec_in_default[] = {HFI_PROP_BITSTREAM_RESOLUTION, HFI_PROP_CROP_OFFSETS,',
+    ),
+    # Linear decoder output on Iris2: no VPU3 OPB_ENABLE. Keep the two
+    # packed stride words in their original order, but use the VPU2 wire
+    # types (U32 for the pixel format, U64 for the pair). Leave encode alone.
+    (
+        'static const uint32_t dec_out[] = {HFI_PROP_OPB_ENABLE, HFI_PROP_COLOR_FORMAT, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PROP_UBWC_STRIDE_SCANLINE};',
+        'static const uint32_t dec_out[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PROP_BUFFER_HOST_MAX_COUNT};',
+    ),
+    # The input cap is sent before the settings change. Announce the video
+    # output limit separately on RAW at start_output, after the stride.
+    (
+        '    case HFI_PROP_OPB_ENABLE: return property_u32(s, type, port, HFI_PAYLOAD_U32, 1);   /* NV12 output: split mode */',
+        '    case HFI_PROP_BUFFER_HOST_MAX_COUNT: return property_u32(s, type, port, HFI_PAYLOAD_U32, 64u);',
+    ),
+    (
+        'return property_u32(s, type, port, HFI_PAYLOAD_U32_ENUM,\n'
+        '                            !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10',
+        'return property_u32(s, type, port, s->encoder ? HFI_PAYLOAD_U32_ENUM : HFI_PAYLOAD_U32,\n'
+        '                            !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10',
+    ),
+    (
+        '        return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);\n'
+        '    }\n'
+        '    case HFI_PROP_UBWC_STRIDE_SCANLINE:',
+        '        return property(s, type, port, s->encoder ? HFI_PAYLOAD_64_PACKED : HFI_PAYLOAD_U64, payload, 8);\n'
+        '    }\n'
+        '    case HFI_PROP_UBWC_STRIDE_SCANLINE:',
+    ),
     # SM8475 VPU 2.0 (vpu20_4v.mbn / msm_vdec.c line 1315): HFI_CMD_RESUME takes HFI_PAYLOAD_NONE, NULL, 0
     # (SM8550 VPU 3.0's HFI_PAYLOAD_U32 triggers vCmd_ParseC2Command(1439): Error in HFI_CMD_RESUME on VPU 2.0).
     (
@@ -359,6 +399,44 @@ IRIS_SESSION_VPU2_REPLS = [
         '    if (!r) change_sub_state(s, 0, QcomIrisSubDrain);\n'
         '    return r;\n'
         '}',
+    ),
+]
+
+# Count hardware callbacks, independently of VT's advertised acceleration
+# flag and the shared iris_media_stats (which also counts encoder buffers).
+IRIS_MEDIA_VPU2_REPLS = [
+    (
+        'extern "C" { extern volatile uint32_t iris_media_stats[14]; }',
+        'extern "C" {\n'
+        'extern volatile uint32_t iris_media_stats[14];\n'
+        'uint32_t yudi_h264_ok, yudi_h264_err, yudi_h264_sessions, yudi_h264_active;\n'
+        '}',
+    ),
+    (
+        '    if (qcom_iris_session_open(&m->iris)) return Eio;\n'
+        '    m->opened = true;',
+        '    if (qcom_iris_session_open(&m->iris)) return Eio;\n'
+        '    m->opened = true;\n'
+        '    if (!m->iris.encoder && m->iris.codec == QcomIrisCodecH264) {\n'
+        '        __atomic_fetch_add(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
+        '        __atomic_fetch_add(&yudi_h264_sessions, 1u, __ATOMIC_RELAXED);\n'
+        '    }',
+    ),
+    (
+        '        qcom_iris_session_close(&m->iris);\n'
+        '        m->opened = false;',
+        '        const bool avc = !m->iris.encoder && m->iris.codec == QcomIrisCodecH264;\n'
+        '        qcom_iris_session_close(&m->iris);\n'
+        '        if (avc) __atomic_fetch_sub(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
+        '        m->opened = false;',
+    ),
+    (
+        '    const uint32_t dataSize = noshowOnly ? 0 : f->data_size;',
+        '    const uint32_t dataSize = noshowOnly ? 0 : f->data_size;\n'
+        '    if (!is->encoder && is->codec == QcomIrisCodecH264) {\n'
+        '        if (f->error) __atomic_fetch_add(&yudi_h264_err, 1u, __ATOMIC_RELAXED);\n'
+        '        else if (dataSize) __atomic_fetch_add(&yudi_h264_ok, 1u, __ATOMIC_RELAXED);\n'
+        '    }',
     ),
 ]
 
@@ -475,8 +553,13 @@ def build_video_venus(
     probe_txt = apply_replacements((kits_dir / 'VideoProbe.cpp').read_text(), VIDEO_PROBE_REPLS, 'VideoProbe.cpp')
     patched_probe.write_text(probe_txt)
 
+    patched_media = video_out / 'IrisMedia.cpp'
+    patched_media.write_text(apply_replacements(
+        (iris_dir / 'kernel/IrisMedia.cpp').read_text(), IRIS_MEDIA_VPU2_REPLS, 'IrisMedia.cpp'))
+
     patched_vthost = video_out / 'VtHost.cpp'
-    vthost_txt = apply_replacements((iris_dir / 'kernel/VtHost.cpp').read_text(), VTHOST_VPU2_REPLS, 'VtHost.cpp')
+    vthost_txt = apply_replacements((iris_dir / 'kernel/VtHost.cpp').read_text(),
+                                    VTHOST_VPU2_REPLS + VTHOST_DELIVERY_REPLS, 'VtHost.cpp')
     patched_vthost.write_text(vthost_txt)
 
     iris_cxx_flags = (
@@ -496,7 +579,7 @@ def build_video_venus(
     for src, stem in (
         (patched_probe, 'VideoProbe'),
         (kits_dir / 'VideoToolboxProbe.cpp', 'VideoToolboxProbe'),
-        (iris_dir / 'kernel/IrisMedia.cpp', 'IrisMedia'),
+        (patched_media, 'IrisMedia'),
         (patched_vthost, 'VtHost'),
         (iris_dir / 'kernel/VtParavirt.cpp', 'VtParavirt'),
     ):
