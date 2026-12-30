@@ -99,6 +99,22 @@ jobs:
           cd "$WS_ROOT/UniXNU"
           out=out/yudi/macos-27.3-26C5035r/yudi_macos27_16k
           test ! -e "$out/tree/build/native-legacy-display/yudi-gpu/turnip/GpuResidency.o"
+          # build-yudi-legacy-display-27.py:1060-1063 uses the Apple 188 headers.
+          ion="bb910e2b458939f6b1f53c0fa6907f258b431ea4"
+          rel="$out/tree/.cache/IONetworkingFamily-188"
+          cache="$HOME/yudi-ci-ws/UniXNU/$rel"
+          mkdir -p "$rel"
+          if test -d "$cache/.git" && git -C "$cache" cat-file -e "$ion^{commit}"; then
+            git -C "$cache" archive "$ion" | tar -xf - -C "$rel"
+            git config --global "url.file://$cache.insteadOf" https://github.com/apple-oss-distributions/IONetworkingFamily.git
+          else
+            curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 -fsSL \
+              "https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/$ion" -o "$WS_ROOT/ion.tar.gz"
+            echo "fc2368de172b6304d72712e868b397b57461101db9d19c818de34fa4150cb3a2  $WS_ROOT/ion.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$WS_ROOT/ion.tar.gz" -C "$rel" --strip-components 1
+          fi
+          test -s "$rel/IONetworkController.h"
+          echo "Prepared IONetworkingFamily-188 at $ion"
           touch "$WS_ROOT/start"
           ./unixnu build kernel --os macos-27 --skip-prelink
           cd "$out"
