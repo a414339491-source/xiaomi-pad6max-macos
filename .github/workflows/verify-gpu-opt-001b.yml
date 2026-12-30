@@ -1,0 +1,117 @@
+name: GPU-OPT-001B isolated 16K XNU verification
+on:
+  push:
+    branches: ['verify/gpu-opt-001b-33e68c21']
+    paths: ['.github/workflows/verify-gpu-opt-001b.yml']
+permissions:
+  contents: read
+concurrency:
+  group: yudi-selfhosted-xnu
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'a414339491-source/xiaomi-pad6max-macos' && github.run_attempt == 1
+    runs-on: self-hosted
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '16'
+      UNIXNU_XNU_TARGET: macosx
+      YUDI_PLACEHOLDER_FW: '1'
+      LC_ALL: C
+      LANG: C
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check candidate and isolate the existing runner source cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 4bacdeb8b71683bde14f3a02516490d0feca4881
+          echo "2e5ab2727dbd62eb309eb7d0ebeef052af1b6a4786230556212f361299424ec6  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
+          echo "Candidate: $(git rev-parse HEAD^) workflow: $(git rev-parse HEAD)"
+          WS=$(mktemp -d "$RUNNER_TEMP/gpu001b.XXXXXX")
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_GLOBAL=$WS/gitconfig" >> "$GITHUB_ENV"
+          export GIT_CONFIG_GLOBAL="$WS/gitconfig"
+          CACHE="$HOME/yudi-ci-ws"
+          test -d "$CACHE/UniXNU/out/feeds"
+          mkdir "$WS/yudi-port-lab"
+          git archive HEAD^ | tar -x -C "$WS/yudi-port-lab"
+          cd "$WS"
+          for repo in UniXNU-sheng TurnipMetal .cache-qcom-camera .cache-qcom-iris linux-ath11k; do
+            cp -cR "$CACHE/$repo" "$repo"
+          done
+          mkdir -p UniXNU/out
+          for src in "$CACHE"/UniXNU/* "$CACHE"/UniXNU/.[!.]*; do
+            case "${src##*/}" in out|build|.cache) continue;; esac
+            cp -cR "$src" UniXNU/
+          done
+          cp -cR "$CACHE/UniXNU/out/feeds" UniXNU/out/
+          pin() {
+            git -C "$1" checkout -f --detach "$2"
+            git -C "$1" rev-parse HEAD
+          }
+          pin UniXNU 6a8a363
+          pin UniXNU/drivers/GopFramebuffer 526b52c
+          printf '\n// yudi: pinned GopFramebuffer 526b52c\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          pin UniXNU/drivers/Adreno740 9bf9160
+          pin UniXNU-sheng 632d260efe314b07a481d260367b4d4984a2c4b2
+          pin .cache-qcom-camera e84684dd850a3c9e4bd5dd3c1ed680af861c92af
+          pin .cache-qcom-iris 3944d59
+          pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
+          echo "f7c5640aaee77b7c723e0f1de98d61ab812c4e926162fb1d4e72ff27bb5c1a96  TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+          echo "$HOME/yudi-tools/bin" >> "$GITHUB_PATH"
+          echo /opt/homebrew/opt/bison/bin >> "$GITHUB_PATH"
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
+          if test -d /Applications/Xcode_26.6.app/Contents/Developer; then
+            echo DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer >> "$GITHUB_ENV"
+          fi
+      - name: Verify patched createBo under both CPU page sizes
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/yudi-port-lab"
+          echo "9f643fb6c520322eeb7a0105277e421b2d1a9073bd0a1e26baf39d46050b5ed9  tests/test_yudi_bo_pages.py" | shasum -a 256 -c -
+          export TURNIPMETAL_DIR="$WS_ROOT/TurnipMetal"
+          echo "40c4984ee1e39c11037a52fec6cfd980d2567cba3dcddeb100d367d001e94093  $TURNIPMETAL_DIR/kernel/GpuResidency.cpp" | shasum -a 256 -c -
+          python3 -m unittest -v tests.test_yudi_bo_pages 2>&1 | tee "$WS_ROOT/bo-pages.log"
+          for n in 4096 16384; do grep -F "createBo: CPU page $n, GPU page 4096 OK" "$WS_ROOT/bo-pages.log"; done
+      - name: Stage exact 16K kernel sources and check input
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$WS_ROOT" --page-size 16k --turnip-dir "$WS_ROOT/TurnipMetal"
+          echo "3a6a3c68a739c3b237ab92ed1fecd4eea58dd38fa11d1f797bf278a97367572f  yudi-device/drivers/TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+          echo "b6434f4bed14a344fc4e0f9cc0874eb929dd9b9dc5f97fc5b36e141516926964  yudi-device/drivers/TurnipMetal/kernel/GpuResidency.cpp" | shasum -a 256 -c -
+          cd UniXNU
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
+          ./unixnu defconfig yudi_macos27_16k_defconfig -D ../yudi-device --os macos-27
+          ./unixnu fetch --os macos-27 xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
+      - name: Full unprelinked XNU build and object verification
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/UniXNU"
+          out=out/yudi/macos-27.3-26C5035r/yudi_macos27_16k
+          test ! -e "$out/tree/build/native-legacy-display/yudi-gpu/turnip/GpuResidency.o"
+          touch "$WS_ROOT/start"
+          ./unixnu build kernel --os macos-27 --skip-prelink
+          cd "$out"
+          find . -type f \( -name GpuResidency.o -o -name libNativeLegacyDisplay.late.a -o -name mach.development.bcm2837.unstripped.noctf \) -newer "$WS_ROOT/start" -exec shasum -a 256 {} +
+          obj=tree/build/native-legacy-display/yudi-gpu/turnip/GpuResidency.o
+          lib=tree/build/native-legacy-display/libNativeLegacyDisplay.late.a
+          kernel=tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+          for f in "$obj" "$lib" "$kernel"; do test -s "$f" && test "$f" -nt "$WS_ROOT/start" || exit 1; done
+          xcrun ar -p "$lib" GpuResidency.o | cmp - "$obj"
+          shasum -a 256 "$obj" "$lib" "$kernel" kernel/kernel.macho | tee "$WS_ROOT/sha256.txt"
+          shasum -a 256 -c "$WS_ROOT/sha256.txt"
+          cmp "$kernel" kernel/kernel.macho
+          file "$obj" "$kernel"
+          xcrun nm -m "$obj" | grep 'GpuDevice.*createBo'
+          xcrun nm -m "$kernel" | grep 'GpuDevice.*createBo'
