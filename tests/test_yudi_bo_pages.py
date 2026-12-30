@@ -22,8 +22,7 @@ CASES = r"""
 #include "GpuRig.h"
 #include <cstdio>
 
-static void checkSizes() {
-    Rig rig;
+static void checkSizes(Rig &rig) {
     Client client(rig);
     constexpr uint64_t cpu = TEST_CPU_PAGE;
     constexpr uint64_t gpu = GpuPageSize;
@@ -45,8 +44,14 @@ static void checkSizes() {
 }
 
 int main() {
-    checkSizes();
+    {
+        Rig rig;
+        checkSizes(rig);
+    }
+    // Keep current() valid through Client cleanup and Rig's final call drain.
+    // Join the host workers before clearing the rig's non-owning static pointer.
     HostShutdown();
+    Rig::current() = nullptr;
     if (failures) return 1;
     std::printf("createBo: CPU page %llu, GPU page %llu OK\n",
                 (unsigned long long)TEST_CPU_PAGE, (unsigned long long)GpuPageSize);
