@@ -987,6 +987,32 @@ extern size_t yudi_turnip_describe(char *out, size_t cap) __attribute__((weak_im
 extern _Bool yudi_turnip_active(void) __attribute__((weak_import));
 extern uint32_t yudi_turnip_submit_count(void) __attribute__((weak_import));
 
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
+extern uint32_t yudi_h264_ok __attribute__((weak_import));
+extern uint32_t yudi_h264_err __attribute__((weak_import));
+extern uint32_t yudi_h264_sessions __attribute__((weak_import));
+extern uint32_t yudi_h264_active __attribute__((weak_import));
+
+/* Probe readiness precedes firmware boot. Only count visible H.264 pictures
+ * returned by Iris, and expose failures even if VT could not register. */
+static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[256];
+  const volatile int32_t *v = native_video_stats;
+  int n = snprintf(buf, sizeof(buf),
+      "vpu=%d rc=%d vt=%u h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u "
+      "core=%d last_error=%d recoveries=%d",
+      v ? v[0] : 0, v ? v[1] : 0, YUDI_LOAD32(vt_paravirt_stage),
+      YUDI_LOAD32(yudi_h264_ok), YUDI_LOAD32(yudi_h264_err),
+      YUDI_LOAD32(yudi_h264_sessions), YUDI_LOAD32(yudi_h264_active),
+      v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0);
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264 decoder output counts");
+
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
