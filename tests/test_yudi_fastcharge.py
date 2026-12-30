@@ -30,6 +30,9 @@ class YudiFastchargeTests(unittest.TestCase):
         yudi = (REPO / "package/YudiBattmgr.c").read_text(encoding="utf-8")
         self.assertNotIn("s->adapter_watts = 5", yudi)
         self.assertNotIn("YBmUsbMax) && b->value[YBmUsbMax]", yudi)
+        builder = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
+        self.assertIn("UNIXNU_DEVICE", builder)
+        self.assertIn("ShengBattery.cpp", builder)
 
     def test_fastcharge_host_binary(self) -> None:
         cc = shutil.which("clang") or shutil.which("cc")

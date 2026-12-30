@@ -16,6 +16,7 @@ PID FCC up to 10000 mA + pack JEITA safety backstop) + ShengBattery, with SM8475
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import apply_replacements
@@ -383,13 +384,24 @@ def build_battery_fastcharge(
     ):
         require_fn((kits_dir / req).is_file(), f'Missing battery source {kits_dir / req}')
 
-    repo_batt = Path(__file__).resolve().parents[2] / 'package' / 'ShengBattery.cpp'
     patched_batt = batt_out / 'ShengBattery.cpp'
-    if repo_batt.is_file():
+    candidates = []
+    device = os.environ.get('UNIXNU_DEVICE', '').strip()
+    if device:
+        candidates.append(Path(device) / 'package' / 'ShengBattery.cpp')
+    candidates.append(Path(__file__).resolve().parents[2] / 'package' / 'ShengBattery.cpp')
+    repo_batt = next((path for path in candidates if path.is_file()), None)
+    if repo_batt is not None:
         patched_batt.write_text(repo_batt.read_text())
     else:
-        batt_txt = apply_replacements((kits_dir / 'ShengBattery.cpp').read_text(), SHENG_BATTERY_YUDI_REPLS, 'ShengBattery.cpp')
-        patched_batt.write_text(batt_txt)
+        kits_batt = kits_dir / 'ShengBattery.cpp'
+        require_fn(kits_batt.is_file(), f'Missing battery source {kits_batt}')
+        kits_txt = kits_batt.read_text()
+        if 'YudiBatteryReserve.h' in kits_txt and 'kRefreshChgMs' in kits_txt:
+            patched_batt.write_text(kits_txt)
+        else:
+            batt_txt = apply_replacements(kits_txt, SHENG_BATTERY_YUDI_REPLS, 'ShengBattery.cpp')
+            patched_batt.write_text(batt_txt)
 
     compile_c_fn(kits_dir / 'ShengBattmgr.c', batt_out / 'ShengBattmgr.o', extra=('-I', str(kits_dir)))
     compile_c_fn(kits_dir / 'ShengChargeAuth.c', batt_out / 'ShengChargeAuth.o', extra=('-I', str(kits_dir)))
