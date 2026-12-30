@@ -179,6 +179,10 @@ def main() -> None:
         ('#define RXQ_MAX 512', '#define RXQ_MAX 2048'),
         ('for (unsigned budget = 64; budget && (skb = skb_dequeue(&g_rxq)); budget--) {',
          'for (unsigned budget = 256; budget && (skb = skb_dequeue(&g_rxq)); budget--) {'),
+        ('void ieee80211_ready_on_channel(struct ieee80211_hw *hw) { (void)hw; }',
+         'void yudi_awdl_roc_ready(void);\nvoid ieee80211_ready_on_channel(struct ieee80211_hw *hw) { (void)hw; yudi_awdl_roc_ready(); }'),
+        ('void ieee80211_remain_on_channel_expired(struct ieee80211_hw *hw) { (void)hw; }',
+         'void yudi_awdl_roc_expired(void);\nvoid ieee80211_remain_on_channel_expired(struct ieee80211_hw *hw) { (void)hw; yudi_awdl_roc_expired(); }'),
     ):
         assert old_m in mac, f'nw_mac80211.c missing RX anchor: {old_m}'
         mac = mac.replace(old_m, new_m, 1)
@@ -393,7 +397,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '  struct yudi_tx_slot *ring = __atomic_load_n(&g_tx_ring, __ATOMIC_ACQUIRE);\n'
         '  if (!ring) return;\n'
         '  unsigned sent = 0;\n'
-        '  while (sent < 128u) {\n'
+        '  while (sent < 256u) {\n'
         '    u16 len = 0;\n'
         '    lock();\n'
         '    if (g_txq_n) {\n'
@@ -780,6 +784,9 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert gtk_rekey_old in sta, 'nw_sta.c missing install_key gtk anchor'
     sta = sta.replace(gtk_rekey_old, gtk_rekey_new, 1)
 
+    sta += (
+        '\nstruct ieee80211_vif *nw_wifi_sta_vif(void) { return g_vif; }\n'
+    )
     (out / 'nw_sta_yudi.c').write_text(sta)
 
     # Boost lx_rt.c per-pump timer/hrtimer/work budgets (64 -> 256) so heavy RX/TX NAPI + CE
@@ -923,8 +930,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     ]
     jobs += [(linux / f'drivers/soc/qcom/{n}.c', out / f'{n}.o', []) for n in ('qmi_interface', 'qmi_encdec')]
     jobs += [(linux / 'lib/rbtree.c', out / 'rbtree.o', [])]
-    jobs += [(ROOT / 'drivers/YudiAth11k/PongAth11k.c', out / 'PongAth11k.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/PongAth11k.c', out / 'PongAth11k.o', ['-I', str(ROOT / 'package'), '-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/YudiWifiAbi.c', out / 'YudiWifiAbi.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/YudiAwdlRadio.c', out / 'YudiAwdlRadio.o',
+              ['-I', str(ROOT / 'package'), '-I', str(ROOT / 'drivers/YudiAth11k')])]
 
     def compile_one(job):
         src, obj, extra = job

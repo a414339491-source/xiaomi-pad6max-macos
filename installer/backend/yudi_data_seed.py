@@ -464,6 +464,13 @@ def build_data_seed_from_os_window(
                 kept, linked = _populate_template(os_mp, data_mp)
                 _add_clean_user_and_settings(os_mp, data_mp)
                 extras = _install_open_source_extras(data_mp, userland_dir)
+                sharing = data_mp / "Library/Preferences/com.apple.Sharing.plist"
+                prefs = {}
+                if sharing.is_file():
+                    prefs = plistlib.loads(sharing.read_bytes())
+                if "PINPairingAirDrop" not in prefs:
+                    prefs["PINPairingAirDrop"] = False
+                    _write_root(sharing, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
                 subprocess.run(["sync"], check=False)
                 print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks, {extras} open-source extras", flush=True)
             except BaseException:

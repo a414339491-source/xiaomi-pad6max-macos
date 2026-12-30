@@ -1748,6 +1748,13 @@ def stage_device(
         "ShengChargeAuth.h",
         "ShengChargeAuth.c",
         "ShengChargeThermal.h",
+        "ShengEthernet.cpp",
+        "WifiAwdl.cpp",
+        "WifiAwdl.h",
+        "WifiAwdlCore.h",
+        "WifiAwdlIoucRing.h",
+        "WifiLink.h",
+        "YudiAwdlAbi.h",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
 
@@ -1799,7 +1806,7 @@ def stage_device(
         ),
         ("package/WifiNet.cpp", 'check_input(); if (second % 10 == 0) log_traffic();', 'check_input(); if (diagnostics && second % 10 == 0) log_traffic();'),
         ("package/WifiNet.cpp", 'if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;', 'if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;'),
-        ("package/WifiNet.cpp", 'constexpr unsigned kTxLimit = 256, kTxBatch = 32;\nstatic_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");', 'constexpr unsigned kTxLimit = 512, kTxBatch = 64;\nstatic_assert(kTxLimit * 2000 <= 1024 * 1024, "frame credits fit the byte limit");'),
+        ("package/WifiNet.cpp", 'constexpr unsigned kTxLimit = 256, kTxBatch = 32;\nstatic_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");', 'constexpr unsigned kTxLimit = 1024, kTxBatch = 64;\nstatic_assert(kTxLimit * 2000 <= 2 * 1024 * 1024, "frame credits fit the byte limit");'),
         (
             "package/WifiNet.cpp",
             'extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets);',
@@ -1862,6 +1869,9 @@ def stage_device(
         )
         obj = ath_out / "YudiAth11k-linked.o"
         inc = sheng_dir / "drivers" / "Ath12kWifi" / "include"
+        dest_inc = yudi_dev / "drivers" / "Ath12kWifi" / "include"
+        dest_inc.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(inc / "nw_abi.h", dest_inc / "nw_abi.h")
         if github_env is not None:
             with github_env.open("a", encoding="utf-8") as fh:
                 fh.write(f"YUDI_ATH11K_OBJ={obj}\n")

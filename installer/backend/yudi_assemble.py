@@ -79,7 +79,7 @@ V110_KERNEL_ARGS = (
     "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 smp=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
     "gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 ci-mps=0 ca-triple-buffer=1 buttons=1 "
-    "platform-sleep=0 bluetooth=1 slpi=1"
+    "platform-sleep=0 bluetooth=1 slpi=1 awdl=1"
 )
 # Backwards-compatible alias for unit tests and callers
 STAGE153_KERNEL_ARGS = V110_KERNEL_ARGS
@@ -1228,7 +1228,7 @@ def run_update(report, cancel_evt) -> bool:
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(existing["kernel.macho.adt"]), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--identity-nvram", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
     # Merge new open-source 16K GPU/userland entries (incl. TurnipMetal.bundle) onto existing addon,
@@ -1557,18 +1557,20 @@ def run_install(report, cancel_evt) -> bool:
     if pre.get("base_adt") and Path(pre["base_adt"]).is_file():
         import patch_yudi_adt as pa
         root_adt = pa.parse_adt(Path(pre["base_adt"]).read_bytes())
+        import yudi_identity
         rnd = os.urandom(8)
-        alphabet = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-        ser = ("C02Y" + "".join(alphabet[b % len(alphabet)] for b in rnd[:8])).encode("ascii") + b"\x00"
-        mlb = ("C024" + "".join(alphabet[b % len(alphabet)] for b in os.urandom(13))).encode("ascii")
+        ser = yudi_identity.pad_serial(yudi_identity.serial_from_entropy(os.urandom(10)))
+        mlb = yudi_identity.mlb_from_entropy(os.urandom(17))
+        mac = yudi_identity.wifi_mac_from_chip_id(rnd)
         root_adt.set_property("serial-number", ser)
-        root_adt.set_property("mlb-serial-number", mlb + b"\x00")
+        root_adt.set_property("mlb-serial-number", yudi_identity.pad_mlb(mlb))
         ch = root_adt.find("/chosen")
         if ch is not None:
             ch.set_property("unique-chip-id", rnd)
+            ch.set_property("mac-address-wifi0", mac)
         opts = root_adt.find("/options")
         if opts is not None:
-            opts.set_property("MLB", mlb)
+            opts.set_property("MLB", mlb.encode("ascii"))
         tmp_adt = WORK / "yudi-base-unique.adt"
         tmp_adt.write_bytes(pa.serialize_adt(root_adt))
         adt_src = tmp_adt
@@ -1578,7 +1580,7 @@ def run_install(report, cancel_evt) -> bool:
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(adt_src), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--identity-nvram", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
     # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)

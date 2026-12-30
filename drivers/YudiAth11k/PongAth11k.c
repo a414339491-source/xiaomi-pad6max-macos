@@ -68,7 +68,19 @@ void pong_ath11k_mhi_failed(struct mhi_controller *controller, int reason)
         lx_log(3, "WMI before firmware stop: #%u command=0x%x", i + 1, last_wmi[i % ARRAY_SIZE(last_wmi)]);
 }
 void nw_wifi_rx_flush(void);
-static void receive(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; nw_sta_rx(skb); }
+int yudi_awdl_rx_frame(const uint8_t *dot11, size_t len, int8_t rssi, uint32_t freq_mhz);
+static void receive(struct ieee80211_hw *hw, struct sk_buff *skb) {
+    (void)hw;
+    if (skb && skb->data && skb->len >= 24) {
+        struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);
+        uint32_t freq = (rs && rs->freq) ? (uint32_t)rs->freq : 0u;
+        int8_t rssi = rs ? (int8_t)rs->signal : 0;
+        if (!(rs && (rs->flag & RX_FLAG_8023)) &&
+            yudi_awdl_rx_frame(skb->data, skb->len, rssi, freq))
+            return;
+    }
+    nw_sta_rx(skb);
+}
 static void scanned(struct ieee80211_hw *hw, bool aborted) { (void)hw; nw_sta_scan_done(aborted); }
 static const struct nw_wifi_hooks hooks = {
     .registered = registered, .rx = receive, .scan_done = scanned,

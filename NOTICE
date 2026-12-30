@@ -22,6 +22,10 @@ Upstream Projects & Credits
 ---------------------------
 - UniXNU (`https://github.com/UniXNU/UniXNU`, `UniXNU-sm8550-common`):
   DarwinBoot, XNU integration, Adreno/Turnip/Metal and keyboard/touch plumbing.
+- UniXNU-sheng software AWDL (`WifiAwdl*.{h,cpp}`, ShengEthernet awdl0) and
+  Snapdragon8Elite-Hackintosh / mccding identity notes (10-char serial, MLB,
+  Wi-Fi ROM, NVV3 NVRAM): format and daemon-enablement references only.
+  SM8750 / WCN7860 registers and firmware are not used on yudi / SM8475.
 - Project-Silicium / mu_qcom / EDK2 (TianoCore):
   Qualcomm SM8475 UEFI base and PrePi/MemoryInitPeiLib architecture.
 - sm8450-mainline Linux contributors:

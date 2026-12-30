@@ -1066,9 +1066,29 @@ ionet_include.mkdir(parents=True, exist_ok=True)
 if not (ionet_include / 'network').exists():
     (ionet_include / 'network').symlink_to(ionet)
 compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
-            ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+            ('-I', str(ETH_OUT / 'include'), '-I', str(KITS),
+             '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
              f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
              f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
+awdl_late = None
+if (KITS / 'WifiAwdl.cpp').is_file():
+    awdl_inc = os.environ.get('YUDI_ATH12K_INC', '').strip()
+    awdl_candidates = [Path(awdl_inc)] if awdl_inc else []
+    awdl_candidates += [
+        ROOT / 'drivers/Ath12kWifi/include',
+        DEVICE / 'drivers/Ath12kWifi/include',
+        ROOT.parent / 'UniXNU-sheng/drivers/Ath12kWifi/include',
+    ]
+    awdl_abi = next((p for p in awdl_candidates if (p / 'nw_abi.h').is_file()), None)
+    require(awdl_abi is not None, 'WifiAwdl.cpp needs Ath12kWifi include/nw_abi.h')
+    compile_cpp(KITS / 'WifiAwdl.cpp', ETH_OUT / 'WifiAwdl.o',
+                ('-I', str(KITS), '-I', str(awdl_abi), '-I', str(ETH_OUT / 'include'),
+                 '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                 '-DXNU_TARGET_OS_OSX=1'))
+    awdl_late = ETH_OUT / 'WifiAwdl.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         ETH_OUT / 'WifiAwdl.o', awdl_late])
+    print('AWDL: compiled WifiAwdl.cpp for awdl0')
 eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
 eth_found = object_symbols(eth_raw)
 eth_pure = int(eth_abi['pure_target'], 16)
@@ -1860,6 +1880,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o', AES_OUT / 'FairPlayIdentity.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
+     *([awdl_late] if awdl_late is not None else []),
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o', *turnip_objs,
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',

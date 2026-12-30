@@ -180,6 +180,11 @@ def main() -> int:
         help="Ensure /defaults has insecure_hpr=1, fp-identity-scrambler-version=2, and no-effaceable-storage=1",
     )
     ap.add_argument(
+        "--identity-nvram",
+        action="store_true",
+        help="Publish MLB/ROM in a CRC-checked NVV3 /chosen/nvram-proxy-data bank for akd/identityservicesd",
+    )
+    ap.add_argument(
         "--no-effaceable-storage",
         action="store_true",
         help="Set /defaults/no-effaceable-storage=1 so apfs.kext wraps container keybags without SEP (fixes Error 92 / SecureToken)",
@@ -256,6 +261,32 @@ def main() -> int:
         defaults.set_property("fp-identity-scrambler-version", struct.pack("<I", 2))
         defaults.set_property("no-effaceable-storage", struct.pack("<I", 1))
         print("Set /defaults/insecure_hpr=1, fp-identity-scrambler-version=2, no-effaceable-storage=1")
+
+    if args.identity_nvram:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import yudi_identity
+        mlb_prop = None
+        for name, _flags, val in root.properties:
+            if name == "mlb-serial-number":
+                mlb_prop = val.split(b"\x00", 1)[0].decode("ascii")
+        chosen = root.find("/chosen")
+        mac = None
+        if chosen is not None:
+            for name, _flags, val in chosen.properties:
+                if name == "mac-address-wifi0" and len(val) >= 6:
+                    mac = val[:6]
+        if mlb_prop and len(mlb_prop) == 17 and mac is not None:
+            if chosen is None:
+                chosen = AdtNode(properties=[("name", 0, b"chosen\x00")])
+                root.children.append(chosen)
+            bank = yudi_identity.nvv3_build(mlb_prop, mac)
+            chosen.set_property("nvram-proxy-data", bank)
+            chosen.set_property("nvram-bank-size", struct.pack("<I", len(bank)))
+            chosen.set_property("nvram-raw", struct.pack("<I", 0))
+            print("Set /chosen NVV3 nvram-proxy-data with MLB/ROM")
+        else:
+            print("Skip --identity-nvram: ADT has no 17-char MLB or Wi-Fi ROM yet")
 
     if args.no_effaceable_storage:
         defaults = root.find("/defaults")

@@ -91,7 +91,7 @@ class TestWave4Turbo(unittest.TestCase):
 
         stage = (ROOT / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("mbuf_allocpacket_list(64,", stage)
-        self.assertIn("kTxLimit = 512, kTxBatch = 64;", stage)
+        self.assertIn("kTxLimit = 1024, kTxBatch = 64;", stage)
         self.assertIn("MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD", stage)
 
     def test_watchdog_policy_wave4_buffers_and_safety(self) -> None:

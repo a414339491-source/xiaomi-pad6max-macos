@@ -362,7 +362,7 @@ jobs:
           cp -a installer/backend/qca_bt_tools "$ROOT/opt/yudi/"
           chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
-          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
+          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/yudi_identity.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
 
           # Pure-Python UniXNU XnuPrelink (pinned commit 6a8a3639 -> XnuPrelink 0ac4483f) + macOS 27.3 26C5035r profile
           git clone https://github.com/UniXNU/UniXNU.git /tmp/UniXNU
