@@ -898,6 +898,36 @@ probe_txt = probe_txt.replace(
     'sheng_sleep_probe();',
     1,
 )
+# Pull SM8475 YudiFingerprintProbe.o strongly; keep fingerprint=1 opt-in inside the probe.
+# UniXNU-sheng 632d260 (yudi CI pin) has no fingerprint hook; newer sheng does.
+if 'sheng_fingerprint_probe' not in probe_txt:
+    require('extern "C" void sheng_sleep_probe(void);' in probe_txt,
+            'LegacyDisplayProbe.cpp missing strong sheng_sleep_probe declaration for fingerprint insert')
+    probe_txt = probe_txt.replace(
+        'extern "C" void sheng_sleep_probe(void);',
+        'extern "C" void sheng_sleep_probe(void);\nextern "C" void sheng_fingerprint_probe(void);',
+        1,
+    )
+    require('sheng_sleep_probe();' in probe_txt,
+            'LegacyDisplayProbe.cpp missing sheng_sleep_probe call for fingerprint insert')
+    probe_txt = probe_txt.replace(
+        'sheng_sleep_probe();',
+        'sheng_sleep_probe();\n    sheng_fingerprint_probe();',
+        1,
+    )
+else:
+    probe_txt = probe_txt.replace(
+        'extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));',
+        'extern "C" void sheng_fingerprint_probe(void);',
+        1,
+    )
+    probe_txt = probe_txt.replace(
+        'if (sheng_fingerprint_probe) sheng_fingerprint_probe();',
+        'sheng_fingerprint_probe();',
+        1,
+    )
+require('sheng_fingerprint_probe();' in probe_txt,
+        'LegacyDisplayProbe.cpp missing sheng_fingerprint_probe call')
 # Pull SM8475 YudiDpu81Backend.o strongly out of libNativeLegacyDisplay.late.a (registers NativeDpuBackend + UBWC 4.0).
 if 'sheng_dpu9_backend_probe' in probe_txt:
     require('extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));' in probe_txt,
@@ -1349,6 +1379,13 @@ print('Keyboard: compiled SM8475 yudi Nanosic 803 magnetic keyboard + trackpad (
 
 compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o', ('-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
 compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-mgeneral-regs-only',))
+# yudi Goodix REE probe. Do not compile UniXNU-sheng FingerprintProbe.cpp (FPC1020 / fpcsheng.mbn).
+require((KITS / 'YudiFingerprintProbe.cpp').is_file(), 'missing package/YudiFingerprintProbe.cpp')
+require((KITS / 'YudiFingerprint.h').is_file(), 'missing package/YudiFingerprint.h')
+require(not (KITS / 'FingerprintProbe.cpp').is_file(), 'sheng FingerprintProbe.cpp must not be staged on yudi')
+compile_cpp(KITS / 'YudiFingerprintProbe.cpp', HID_OUT / 'YudiFingerprintProbe.o',
+            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Oz'))
+print('Fingerprint: compiled yudi Goodix REE probe (fingerprint=1, SPI/TA fail-closed)')
 btn_src = HID_OUT / 'ButtonProbe.cpp'
 btn_txt = apply_replacements((KITS / 'ButtonProbe.cpp').read_text(), BTN_REPLS, 'ButtonProbe.cpp')
 btn_src.write_text(btn_txt)
@@ -1862,7 +1899,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o', *turnip_objs,
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
-     HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
+     HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'YudiFingerprintProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'YudiTrackpadMtFrame.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', BL_OUT / 'YudiPanelEsd.o', bl_late,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',

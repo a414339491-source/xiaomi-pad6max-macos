@@ -1748,8 +1748,18 @@ def stage_device(
         "ShengChargeAuth.h",
         "ShengChargeAuth.c",
         "ShengChargeThermal.h",
+        "YudiFingerprint.h",
+        "YudiFingerprintProbe.cpp",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
+    # Drop sheng FPC1020 probe sources so the yudi Goodix path cannot pick them up.
+    for stale in ("FingerprintProbe.cpp", "ShengFingerprint.h"):
+        stale_path = yudi_dev / "package" / stale
+        if stale_path.is_file():
+            stale_path.unlink()
+    ntid_src = yudi_lab / "drivers" / "NativeTouchID"
+    if ntid_src.is_dir():
+        shutil.copytree(ntid_src, yudi_dev / "drivers" / "NativeTouchID", dirs_exist_ok=True)
 
     shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
 
