@@ -276,7 +276,11 @@ SHENG_BATTERY_YUDI_REPLS = [
         '        sender->setTimeoutMS(ext ? kRefreshChgMs : kRefreshMs);',
     ),
     (
-        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);\n'
+        '        if (self->wasUp && attached >= 0) {\n'
+        '            sheng_battmgr_keyboard(&self->bm, attached);\n'
+        '            self->pump();\n'
+        '        }',
         '        if (self->wasUp && __atomic_exchange_n(&gYudiChargeCtrlDirty, 0, __ATOMIC_ACQ_REL)) {\n'
         '            self->chargeLimitPct = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);\n'
         '            self->chargeBypass = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE) != 0;\n'
@@ -289,7 +293,11 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            if (self->wasUp) { sheng_battmgr_refresh(&self->bm, 1); self->pump(); }\n'
         '        }\n'
         '#endif\n'
-        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);\n'
+        '        if (self->wasUp && attached >= 0) {\n'
+        '            sheng_battmgr_keyboard(&self->bm, attached);\n'
+        '            self->pump();\n'
+        '        }',
     ),
     (
         '        __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);',

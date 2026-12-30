@@ -374,7 +374,7 @@ class ShengBattery : public IOPMPowerSource {
             putI32("ThermalLevel", native_charger_stats[10]);
             putI32("ThermalLevelMax", ((bm.valid >> BmThermalLevelMax) & 1ull) ? bm.value[BmThermalLevelMax] : -1);
             putI32("ChargeCurrentMa", native_charger_stats[11]);
-            putI32("AdapterWatts", native_charger_stats[12]);
+            putI32("AdapterWatts", s.external ? s.adapter_watts : 0);
             putI32("AuthFlags", native_charger_stats[13]);
             putI32("AuthState", (int64_t)auth.state);
             putI32("AuthResult", (int64_t)auth.result);
@@ -501,19 +501,7 @@ class ShengBattery : public IOPMPowerSource {
             const bool before = self->wasUp;
             self->wasUp = up;
             if (up && !before) {
-                if (self->wasUp && __atomic_exchange_n(&gYudiChargeCtrlDirty, 0, __ATOMIC_ACQ_REL)) {
-            self->chargeLimitPct = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);
-            self->chargeBypass = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE) != 0;
-            self->syncChargeLimitControl();
-            self->pump();
-        }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
-            yudi_battery_reserve_reset(&self->reserve);
-            if (self->wasUp) { sheng_battmgr_refresh(&self->bm, 1); self->pump(); }
-        }
-#endif
-        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
+                const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
                 if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
@@ -540,6 +528,18 @@ class ShengBattery : public IOPMPowerSource {
                 yudi_battery_reserve_reset(&self->reserve);
             }
         }
+        if (self->wasUp && __atomic_exchange_n(&gYudiChargeCtrlDirty, 0, __ATOMIC_ACQ_REL)) {
+            self->chargeLimitPct = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);
+            self->chargeBypass = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE) != 0;
+            self->syncChargeLimitControl();
+            self->pump();
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
+            yudi_battery_reserve_reset(&self->reserve);
+            if (self->wasUp) { sheng_battmgr_refresh(&self->bm, 1); self->pump(); }
+        }
+#endif
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
         if (self->wasUp && attached >= 0) {
             sheng_battmgr_keyboard(&self->bm, attached);
@@ -558,7 +558,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             IOSimpleLockUnlock(self->ringLock);
             if (!length) break;
-            if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
+            if (qcom_ucsi_receive && length >= 4 && ((uint32_t)data[0] | (uint32_t)data[1] << 8 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
                 self->observeCable();
                 self->pump();

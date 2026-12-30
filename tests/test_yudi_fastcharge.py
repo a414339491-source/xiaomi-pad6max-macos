@@ -21,9 +21,15 @@ class YudiFastchargeTests(unittest.TestCase):
         self.assertIn("SlaveAuthentic = 0x89", auth)
         self.assertIn("PdVerified = 0x13", auth)
         self.assertIn("Pdo2 = 0x14", auth)
-        self.assertNotIn("MiPPS 67W", (REPO / "package/ShengBattery.cpp").read_text(encoding="utf-8"))
+        battery = (REPO / "package/ShengBattery.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("MiPPS 67W", battery)
+        self.assertIn('putI32("AdapterWatts", s.external ? s.adapter_watts : 0);', battery)
+        wake = battery.split("static void inboxAction", 1)[1]
+        self.assertLess(wake.find("if (!up && before)"), wake.find("gYudiChargeCtrlDirty"))
+        self.assertLess(wake.find("gYudiChargeCtrlDirty"), wake.find("wakePending"))
         yudi = (REPO / "package/YudiBattmgr.c").read_text(encoding="utf-8")
         self.assertNotIn("s->adapter_watts = 5", yudi)
+        self.assertNotIn("YBmUsbMax) && b->value[YBmUsbMax]", yudi)
 
     def test_fastcharge_host_binary(self) -> None:
         cc = shutil.which("clang") or shutil.which("cc")

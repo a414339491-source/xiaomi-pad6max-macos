@@ -332,9 +332,7 @@ void yudi_battmgr_snapshot(const YudiBattmgr *b, YudiBatterySnapshot *s)
             s->adapter_mv = b->value[YBmUsbVoltage] / 1000;
         if (has(b, YBmUsbCurrent) && b->value[YBmUsbCurrent] > 0)
             s->adapter_ma = b->value[YBmUsbCurrent] / 1000;
-        else if (has(b, YBmUsbMax) && b->value[YBmUsbMax] > 0)
-            s->adapter_ma = b->value[YBmUsbMax] / 1000;
         if (s->adapter_mv > 0 && s->adapter_ma > 0)
-            s->adapter_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma) / 1000000);
+            s->adapter_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
     }
 }
