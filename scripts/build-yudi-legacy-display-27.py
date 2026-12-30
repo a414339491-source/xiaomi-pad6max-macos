@@ -1761,6 +1761,7 @@ batt_objs = build_battery_fastcharge(
 # Track 3: SM8475 8x CS35L43 + 4x DMIC audio stack (YudiAudioProbe + ShengAudioService.late.o)
 AUDIO_OUT = OUT / 'yudi-audio'
 AUDIO_OUT.mkdir(parents=True, exist_ok=True)
+compile_c(KITS / 'YudiSpeakerRoute.c', AUDIO_OUT / 'YudiSpeakerRoute.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'YudiCs35l43.c', AUDIO_OUT / 'YudiCs35l43.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'YudiAudioReach.c', AUDIO_OUT / 'YudiAudioReach.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'ShengGpr.c', AUDIO_OUT / 'ShengGpr.o', extra=('-I', str(KITS)))
@@ -1869,7 +1870,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o', CF_OUT / 'YudiDpuVblank.o', CF_OUT / 'YudiDpu81Backend.o',
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', cdsp_svc_late, *adsp_c_objs,
      *batt_objs,
-     AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
+     AUDIO_OUT / 'YudiSpeakerRoute.o', AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
      *wifi_objs, *bt_objs, *cam_objs, *video_objs])
 
 sources = [

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* 8x CS35L43 I2C register program runner for Xiaomi Pad 6 Max 14 (yudi). */
 #include "YudiCs35l43.h"
+#include "YudiSpeakerRoute.h"
 
 typedef struct { YCs35Step *p; unsigned n; } YP;
 static void w(YP *p, uint32_t reg, uint32_t value) {
@@ -16,9 +17,12 @@ static void d(YP *p, uint32_t ms) {
     if (p->n < YUDI_CS35_MAX_STEPS) p->p[p->n++] = (YCs35Step){YCs35DelayMs, 0, 0, ms};
 }
 
-unsigned ycs35_init_program(YCs35Step *out, unsigned slot, unsigned gain_db)
+unsigned ycs35_init_program(YCs35Step *out, unsigned amp, unsigned gain_db)
 {
-    if (gain_db > 18u) gain_db = 18u;
+    const YudiSpkAmp *info = yudi_spk_amp(amp);
+    const uint32_t vpbr = yudi_spk_vpbr_config(amp);
+    if (!info || !vpbr) return 0;
+    gain_db = yudi_spk_clamp_gain(gain_db);
     YP p = {out, 0};
     r(&p, YCS35_DEVID);
     r(&p, YCS35_REVID);
@@ -35,7 +39,7 @@ unsigned ycs35_init_program(YCs35Step *out, unsigned slot, unsigned gain_db)
     u(&p, YCS35_BST_IPK_CTL, 0x7fu, (4000u - 1600u) / 50u + 0x10u);
     u(&p, YCS35_ASP_CONTROL3, 0x3u, 0x3u);
     u(&p, YCS35_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24);
-    u(&p, YCS35_VPBR_CONFIG, 0x00ffff1fu, (5u << 12) | (3u << 8) | 8u);
+    u(&p, YCS35_VPBR_CONFIG, 0x00ffff1fu, vpbr);
     u(&p, YCS35_BLOCK_ENABLES2, 0x1000u, 0x1000u);
     /* I2S slave, 16-bit slots & words, 48 kHz. */
     u(&p, YCS35_ASP_CONTROL2, 0xff000000u | 0x700u | 0x40u | 0x10u | 0x4u | 0x1u, (16u << 24) | (2u << 8));
@@ -51,7 +55,7 @@ unsigned ycs35_init_program(YCs35Step *out, unsigned slot, unsigned gain_db)
     w(&p, YCS35_FS_MON_0, 71u | (115u << 12));
     /* Route ASP RX1 -> DACPCM1 directly; select Left/Right slot; gain; 4 ms soft ramp. */
     u(&p, YCS35_DACPCM1_INPUT, 0x3fu, 0x08u);
-    u(&p, YCS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
+    u(&p, YCS35_ASP_FRAME_CONTROL5, 0x3fu, info->slot);
     u(&p, YCS35_AMP_GAIN, 0x3e0u, gain_db << 5);
     u(&p, YCS35_AMP_CTRL, 0x7u, 4u);
     return p.n;
