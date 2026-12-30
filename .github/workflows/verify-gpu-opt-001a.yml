@@ -25,14 +25,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Check candidate and isolate the existing runner source cache
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 78f682b006232414b020c53885dcb7daa639210c
+          test "$(git rev-parse HEAD^^)" = 78f682b006232414b020c53885dcb7daa639210c
           echo "2e5ab2727dbd62eb309eb7d0ebeef052af1b6a4786230556212f361299424ec6  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
-          echo "Candidate: $(git rev-parse HEAD^) workflow: $(git rev-parse HEAD)"
+          echo "Candidate: $(git rev-parse HEAD^^) workflow: $(git rev-parse HEAD)"
           WS=$(mktemp -d "$RUNNER_TEMP/gpu001a.XXXXXX")
           echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
           echo "GIT_CONFIG_GLOBAL=$WS/gitconfig" >> "$GITHUB_ENV"
@@ -40,7 +40,7 @@ jobs:
           CACHE="$HOME/yudi-ci-ws"
           test -d "$CACHE/UniXNU/out/feeds"
           mkdir "$WS/yudi-port-lab"
-          git archive HEAD^ | tar -x -C "$WS/yudi-port-lab"
+          git archive HEAD^^ | tar -x -C "$WS/yudi-port-lab"
           cd "$WS"
           for repo in UniXNU-sheng TurnipMetal .cache-qcom-camera .cache-qcom-iris linux-ath11k; do
             cp -cR "$CACHE/$repo" "$repo"
@@ -99,9 +99,61 @@ jobs:
           kernel=tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
           for f in "$obj" "$lib" "$kernel"; do test -s "$f" && test "$f" -nt "$WS_ROOT/start" || exit 1; done
           xcrun ar -p "$lib" GpuCache.o | cmp - "$obj"
-          for f in "$obj" "$kernel"; do
-            file "$f"
-            xcrun nm "$f" | grep -E ' [Tt] .*GpuCacheMaintain'
-          done
-          shasum -a 256 "$obj" "$lib" "$kernel" | tee "$WS_ROOT/sha256.txt"
+          shasum -a 256 "$obj" "$lib" "$kernel" kernel/kernel.macho | tee "$WS_ROOT/sha256.txt"
           shasum -a 256 -c "$WS_ROOT/sha256.txt"
+          cmp "$kernel" kernel/kernel.macho
+          file "$obj" "$kernel"
+          xcrun nm -n "$obj" > "$WS_ROOT/obj.nm"
+          grep GpuCacheMaintain "$WS_ROOT/obj.nm"
+          xcrun nm -m "$kernel" | grep GpuCacheMaintain || echo 'No retained name; checking linked machine code'
+          find tree/build -name '*.map' -type f -exec grep -H -m 3 -E 'GpuCacheMaintain|GpuCache\.o' {} \; | head -c 1500 || true
+          xcrun otool -tv "$obj" | awk '/GpuCacheMaintain.*:$/ {n=100} n>0 {print;n--}'
+          python3 - "$obj" "$kernel" "$WS_ROOT/obj.nm" <<'PY'
+          import hashlib, struct, sys, re
+          from pathlib import Path
+          def sections(data):
+              assert data[:4] == bytes.fromhex('cffaedfe')
+              pos = 32
+              for _ in range(struct.unpack_from('<I', data, 16)[0]):
+                  cmd, size = struct.unpack_from('<II', data, pos)
+                  if cmd == 25:
+                      for i in range(struct.unpack_from('<I', data, pos+64)[0]):
+                          off = pos+72+i*80
+                          if data[off:off+16].rstrip(b'\0') == b'__text':
+                              yield struct.unpack_from('<QQIIIII', data, off+32)
+                  pos += size
+          obj, kernel = (Path(x).read_bytes() for x in sys.argv[1:3])
+          syms = []
+          for line in Path(sys.argv[3]).read_text().splitlines():
+              parts = line.split()
+              if len(parts)==3 and parts[1]=='T':
+                  syms.append((int(parts[0],16),parts[2]))
+          start, = [v for v,n in syms if 'GpuCacheMaintain' in n]
+          base, size, off, _, ro, nr, _ = next(sections(obj))
+          end = min([v for v,n in syms if v>start]+[base+size])
+          assert base<=start<end<=base+size
+          code = obj[off+start-base:off+end-base]
+          rel = {struct.unpack_from('<i',obj,ro+i*8)[0]+base-start for i in range(nr)}
+          rel = sorted(i for i in rel if 0<=i<len(code))
+          assert all(i%4==0 for i in rel)
+          # Only ignore relocation words and possible inter-function alignment padding.
+          while code.endswith(bytes.fromhex('1f2003d5')) or code.endswith(bytes(4)):
+              code=code[:-4]
+          fixed = [(i,code[i:i+4]) for i in range(0,len(code),4) if i not in rel]
+          assert len(fixed)>=16 and len(fixed)*4>=len(code)*0.75
+          chunks = [(a+4,b) for a,b in zip([-4]+rel,rel+[len(code)]) if b>a+4]
+          a,b=max(chunks,key=lambda x:x[1]-x[0])
+          matches=[]
+          for addr, length, offset, *_ in sections(kernel):
+              text=kernel[offset:offset+length]
+              for hit in re.finditer(re.escape(code[a:b]),text):
+                  i=hit.start()-a
+                  if 0<=i<=len(text)-len(code) and i%4==0 and all(text[i+j:i+j+4]==w for j,w in fixed):
+                      matches.append((i+offset,addr+i))
+          print("GpuCacheMaintain function bytes",len(code),"relocation offsets",rel,"fixed words",len(fixed),"kernel text matches",len(matches))
+          print("non-relocated words SHA256", hashlib.sha256(b''.join(w for _,w in fixed)).hexdigest())
+          assert len(matches)==1
+          pos,va=matches[0]
+          print("Linked GpuCacheMaintain VA",hex(va),"file offset",hex(pos))
+          print("Linked entry words",kernel[pos:pos+64].hex())
+          PY
