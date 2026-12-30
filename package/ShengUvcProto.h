@@ -8,8 +8,8 @@
 
 namespace sheng_uvc {
 
-constexpr uint32_t kCamRear  = 0u; // Samsung S5KJN1 (CSI3 / CSID_LITE0 / VFE_LITE0)
-constexpr uint32_t kCamFront = 1u; // OmniVision OV32D40 (CSI4 / CSID_LITE1 / VFE_LITE1)
+constexpr uint32_t kCamRear  = 0u; // Samsung S5KJN1 (CSIPHY3 / CSID_LITE1 / VFE_LITE1)
+constexpr uint32_t kCamFront = 1u; // Sony IMX596 (CSIPHY2 / CSID_LITE1 / VFE_LITE1)
 constexpr uint32_t kCamCount = 2u;
 
 constexpr uint16_t kUsbVendorId      = 0x2717u; // Xiaomi

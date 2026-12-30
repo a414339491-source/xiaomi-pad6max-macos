@@ -125,5 +125,78 @@
             reg = <0x0 0x1d84000 0x0 0x3000>;
             status = "okay";
         };
+
+        /* Stock yudi camera topology (sm8450-mainline yudi.dts + camcc-sm8450). */
+        camcc@ade0000 {
+            compatible = "qcom,sm8450-camcc";
+            reg = <0x0 0xade0000 0x0 0x20000>;
+            status = "okay";
+        };
+
+        cci@ac15000 {
+            compatible = "qcom,cci";
+            reg = <0x0 0xac15000 0x0 0x1000>;
+            interrupts = <0 460 1>;
+            status = "okay";
+        };
+
+        cci@ac16000 {
+            compatible = "qcom,cci";
+            reg = <0x0 0xac16000 0x0 0x1000>;
+            interrupts = <0 271 1>;
+            status = "okay";
+        };
+
+        csiphy@ace6000 {
+            compatible = "qcom,csiphy-v2.1.3";
+            reg = <0x0 0xace6000 0x0 0x2000>;
+            interrupts = <0 478 1>;
+            cell-index = <1>;
+            status = "okay";
+        };
+
+        csiphy@ace8000 {
+            compatible = "qcom,csiphy-v2.1.3";
+            reg = <0x0 0xace8000 0x0 0x2000>;
+            interrupts = <0 479 1>;
+            cell-index = <2>;
+            status = "okay";
+        };
+
+        csiphy@acea000 {
+            compatible = "qcom,csiphy-v2.1.3";
+            reg = <0x0 0xacea000 0x0 0x2000>;
+            interrupts = <0 448 1>;
+            cell-index = <3>;
+            status = "okay";
+        };
+
+        csid-lite@acc6000 {
+            compatible = "qcom,csid-lite680";
+            reg = <0x0 0xacc6000 0x0 0xa00>;
+            interrupts = <0 468 1>;
+            status = "okay";
+        };
+
+        ife-lite@acc7000 {
+            compatible = "qcom,vfe-lite680";
+            reg = <0x0 0xacc7000 0x0 0x1800>;
+            interrupts = <0 469 1>;
+            status = "okay";
+        };
+
+        csid-lite@acca000 {
+            compatible = "qcom,csid-lite680";
+            reg = <0x0 0xacca000 0x0 0xa00>;
+            interrupts = <0 359 1>;
+            status = "okay";
+        };
+
+        ife-lite@accb000 {
+            compatible = "qcom,vfe-lite680";
+            reg = <0x0 0xaccb000 0x0 0x1800>;
+            interrupts = <0 360 1>;
+            status = "okay";
+        };
     };
 };

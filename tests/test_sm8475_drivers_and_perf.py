@@ -1008,6 +1008,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         cam_probe = (REPO / "package/YudiCameraProbe.cpp").read_text(encoding="utf-8")
         self.assertIn("cam-lazy", cam_probe)
         self.assertIn("qcom_camera_prepare_smmu_only()", cam_probe)
+        self.assertIn("qcom_camera_probe()", cam_probe)
+        self.assertIn("refusing UVC publish", cam_probe)
         cam_py = (REPO / "scripts/yudi_patches/camera.py").read_text(encoding="utf-8")
         self.assertNotIn("CAMCC_TITAN_TOP_GDSCR) | 1U", cam_py)
         self.assertIn("qcom_camera_prepare_smmu_only", cam_py)

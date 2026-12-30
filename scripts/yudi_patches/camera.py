@@ -1887,9 +1887,10 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    out->rear_probe_err  = gCam.pipe.streams[0].probe_err;\n"
         "    out->front_probed    = gCam.pipe.streams[1].probed;",
         "    if (!gCam.initialized && gCam.lazyMode) {\n"
+        "        /* SMMU is armed, sensors have not been read. Never report a fake probe. */\n"
         "        out->smmu_cb      = gCam.lazySmmuCb;\n"
-        "        out->rear_probed  = 1u;\n"
-        "        out->front_probed = 1u;\n"
+        "        out->rear_probed  = 0u;\n"
+        "        out->front_probed = 0u;\n"
         "        return;\n"
         "    }\n"
         "    out->rear_probed     = gCam.pipe.streams[0].probed;\n"
@@ -2126,6 +2127,7 @@ def build_camera(
     (uvc_dev / "scripts").mkdir(parents=True, exist_ok=True)
     shutil.copy2(kits_dir / "ShengVirtualUvc.cpp", uvc_dev / "package" / "ShengVirtualUvc.cpp")
     shutil.copy2(kits_dir / "ShengUvcProto.h", uvc_dev / "package" / "ShengUvcProto.h")
+    shutil.copy2(kits_dir / "YudiCamTopology.h", uvc_dev / "package" / "YudiCamTopology.h")
     shutil.copy2(device_dir / "scripts" / "usb-uvc-26C5035r.json", uvc_dev / "scripts" / "usb-uvc-26C5035r.json")
 
     patch_camera_tree(cam_work, uvc_dev / "package", kits_dir)

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure-kernel Virtual UVC 1.1 Camera Host Controller for sheng (SM8550).
+// Pure-kernel Virtual UVC 1.1 Camera Host Controller for yudi (SM8475).
 //
 // Subclasses stock AppleUSBHostController & AppleUSBHostPort (macOS 27.3 IOUSBHostFamily)
-// to present SM8550 S5KJN1 (Rear) and OV32D40 (Front) cameras as standard USB 2.0 High-Speed
+// to present yudi S5KJN1 (Rear) and IMX596 (Front) cameras as standard USB 2.0 High-Speed
 // UVC 1.1 Bulk-IN cameras (1280x720 YUY2 @ 30fps). Matched automatically by macOS's built-in
 // pre-signed UVCAssistant.systemextension with zero userspace components or signing required.
+// Frames are delivered only after a successful hardware grab; a failed grab completes
+// the Bulk-IN request with an error instead of a synthetic image.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -22,6 +24,7 @@
 #include "OriginalUsbUvcABI.h"
 #include "ShengUvcProto.h"
 #include "QcomCameraDarwin.h"
+#include "YudiCamTopology.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -101,19 +104,15 @@ static bool camIsProbed(uint32_t camIdx)
 {
     QcomCameraInfo info{};
     qcom_camera_get_info(&info);
-    if (camIdx == kCamRear)  return info.rear_probed != 0u;
-    if (camIdx == kCamFront) return info.front_probed != 0u;
-    return false;
-}
-
-static void fillNeutralBlackYuy2(uint8_t *dst, size_t bytes)
-{
-    for (size_t i = 0; i + 3u < bytes; i += 4u) {
-        dst[i + 0u] = 0x10u; // Y0 = BT.601 black
-        dst[i + 1u] = 0x80u; // U
-        dst[i + 2u] = 0x10u; // Y1 = BT.601 black
-        dst[i + 3u] = 0x80u; // V
+    if (camIdx == kCamRear) {
+        return info.rear_probed != 0u &&
+               yudi_cam_sensor_id_ok(info.rear_chip_id, YUDI_CAM_REAR_CHIP_ID) == 0;
     }
+    if (camIdx == kCamFront) {
+        return info.front_probed != 0u &&
+               yudi_cam_sensor_id_ok(info.front_chip_id, YUDI_CAM_FRONT_CHIP_ID) == 0;
+    }
+    return false;
 }
 
 } // namespace
@@ -764,14 +763,19 @@ public:
                         completeReqBatchOnWorkLoop(doneReqs, nDone);
                         nDone = 0;
                     }
-                    bool gotReal = false;
+                    int grabRc = -1;
                     if (openCam < kCamCount) {
-                        gotReal = (qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
-                                                         &lastSeq, kFrameWaitMs) >= 0);
+                        grabRc = qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
+                                                       &lastSeq, kFrameWaitMs);
                     }
-                    if (!gotReal) {
-                        fillNeutralBlackYuy2(yuy2Buf, kFrameBytes);
-                        IOSleep(33u); // pace fallback at ~30 fps
+                    if (grabRc < 0) {
+                        IOLog("[YUDI-CAM] grab failed cam=%u rc=%d; refusing synthetic frame\n",
+                              openCam, grabRc);
+                        uvc_req_set_status(qr.req, kIOReturnUnderrun);
+                        uvc_req_set_bytes_transferred(qr.req, 0);
+                        uvc_req_set_timestamp(qr.req, mach_absolute_time());
+                        doneReqs[nDone++] = qr.req;
+                        continue;
                     }
                     frameOff = 0;
                     fid ^= 1u;
