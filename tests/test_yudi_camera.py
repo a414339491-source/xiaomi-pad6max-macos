@@ -162,9 +162,6 @@ class TestYudiCameraTopology(unittest.TestCase):
                     assert(YUDI_CAM_DEPTH_CSIPHY == 1U);
                     assert(YUDI_CAM_FRONT_CHIP_ID == 0x0596U);
                     assert(YUDI_CAM_REAR_CHIP_ID == 0x38E1U);
-                    assert(yudi_cam_frame_status(0) == 0);
-                    assert(yudi_cam_frame_status(1) == 0);
-                    assert(yudi_cam_frame_status(-2) == -1);
                     assert(yudi_cam_sensor_id_ok(0x0596U, YUDI_CAM_FRONT_CHIP_ID) == 0);
                     assert(yudi_cam_sensor_id_ok(0x563244U, YUDI_CAM_FRONT_CHIP_ID) == -1);
                     return 0;

@@ -90,12 +90,6 @@
 #define YUDI_CAM_CSIPHY_0P9_MV       880U
 #define YUDI_CAM_CSIPHY_1P2_MV       1200U
 
-/* UVC / grab path: 0 = deliver the captured frame, negative = fail closed. */
-static inline int yudi_cam_frame_status(int grab_rc)
-{
-    return (grab_rc >= 0) ? 0 : -1;
-}
-
 static inline int yudi_cam_sensor_id_ok(uint32_t got, uint32_t expected)
 {
     return (got == expected) ? 0 : -1;
