@@ -633,6 +633,30 @@
 	status = "okay";
 };
 
+/* WCN6855 Bluetooth: QUP2 SE5 / uart20 @ 0x894000, SPI 587.
+ * Stock yudi pinmux: CTS GPIO76, RTS GPIO77, TX GPIO78, RX/wake GPIO79.
+ * Shared wcn6855-pmu rails with PCIe Wi-Fi; BT_EN GPIO81, SW_CTRL GPIO82, WLAN_EN GPIO80. */
+&uart20 {
+	pinctrl-0 = <&qup_uart20_default>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn6855-bt";
+		max-speed = <3200000>;
+		enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
+		swctrl-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+		vddaon-supply = <&vreg_pmu_aon_0p8>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p8>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
+	};
+};
+
 &spi4 {
 	status = "okay";
 

@@ -288,10 +288,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 name += 4;
                 size_t nlen = strlen(name);
                 if (nlen == 12 && !strncmp(name, "hpbtfw", 6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name + 8, ".tlv")) return true;
-                if (nlen == 13 && !strncmp(name, "hmtbtfw", 7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name + 9, ".tlv")) return true;
+                if (nlen == 15 && !strncmp(name, "wcnhpbtfw", 9) && hex_digit(name[9]) && hex_digit(name[10]) && !strcmp(name + 11, ".tlv")) return true;
                 const char *nv = NULL;
-                if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
-                else if (!strncmp(name, "hmtnv", 5) && nlen >= 11 && hex_digit(name[5]) && hex_digit(name[6])) nv = name + 7;
+                if (!strncmp(name, "wcnhpnv", 7) && nlen >= 13 && hex_digit(name[7]) && hex_digit(name[8])) nv = name + 9;
+                else if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
                 if (!nv) return false;
                 if (nv[0] == 'g') nv++;
                 if (!strcmp(nv, ".bin")) return true;
@@ -315,8 +315,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 assert(firmware_name("qca/hpnv21g.301"));
                 assert(firmware_name("qca/hpnv21.b111"));
                 assert(firmware_name("qca/hpnv21.ba0"));
-                assert(firmware_name("qca/hmtbtfw20.tlv"));
-                assert(firmware_name("qca/hmtnv20.bin"));
+                assert(firmware_name("qca/wcnhpbtfw21.tlv"));
+                assert(firmware_name("qca/wcnhpnv21g.bin"));
+                assert(!firmware_name("qca/hmtbtfw20.tlv"));
+                assert(!firmware_name("qca/hmtnv20.bin"));
                 assert(!firmware_name("qca/../etc/passwd"));
                 assert(!firmware_name("hpbtfw21.tlv"));
                 assert(!firmware_name("qca/hpbtfw21.bin"));

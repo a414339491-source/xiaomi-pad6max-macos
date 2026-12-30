@@ -110,7 +110,14 @@ bool sm8550_geni_uart14_vote(volatile uint32_t *reg, bool enabled) {
 BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
     ('#include "BluetoothFirmware.h"',
      'extern "C" int yudi_bt_firmware_read(const char *name, uint8_t **data, size_t *size);\n'
-     'extern "C" void yudi_bt_firmware_release(uint8_t *data, size_t size);'),
+     'extern "C" void yudi_bt_firmware_release(uint8_t *data, size_t size);\n'
+     '#include "YudiBluetoothPolicy.h"\n'
+     '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+     '#include <IOKit/IOMessage.h>\n'
+     '#include <IOKit/pwr_mgt/RootDomain.h>\n'
+     '#endif'),
+    ('constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;',
+     'constexpr unsigned kRx=YUDI_BT_GPIO_RX,kBtEnable=YUDI_BT_GPIO_BT_EN,kSwCtrl=YUDI_BT_GPIO_SW_CTRL;'),
     ('sheng_bt_firmware_read(', 'yudi_bt_firmware_read('),
     ('sheng_bt_firmware_release(', 'yudi_bt_firmware_release('),
     ('extern "C" volatile uint32_t native_wifi_stats[29];',
@@ -119,7 +126,11 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      'extern "C" volatile uint32_t yudi_cdc_ready __attribute__((weak_import));\n'
      'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
      'static uint64_t gBtLastActivityNs = 0;\n'
-     'static volatile uint64_t gBtBootAnchorNs = 0;'),
+     'static volatile uint64_t gBtBootAnchorNs = 0;\n'
+     'static volatile uint32_t gBtSleepRequested = 0;\n'
+     'static volatile uint32_t gBtSleepSeq = 0;\n'
+     'static volatile uint32_t gBtSleepAcked = 0;\n'
+     'static bool gBtSleepQuiesced = false;'),
     ('0x52010', '0x62010'),
     ('0x52018', '0x62018'),
     ('0x1e754', '0x2e610'),
@@ -145,9 +156,11 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '    bt.gated=false;\n'
      '    IOLog("[YUDI-BT] G5:urd68 vote=0x%x halt=0x%x\\n", grd(nullptr,0x62010), grd(nullptr,0x2e610)); IOSleep(50);\n'
      '    uint32_t fwrev=urd(nullptr,0x68);\n'
-     '    native_bluetooth_stats[11]=fwrev;native_bluetooth_stats[12]=0x20050000u;\n'
+     '    native_bluetooth_stats[11]=fwrev;native_bluetooth_stats[12]=bt.wrapper.va[1];\n'
      '    native_bluetooth_stats[13]=grd(nullptr,0x62010);native_bluetooth_stats[14]=4;\n'
-     '    IOLog("[YUDI-BT] J:fwrev=0x%x proto=%u vote=0x%x (skipped wrapper 0x8c0004)\\n", fwrev, (fwrev>>8)&255u, grd(nullptr,0x62010)); IOSleep(50);'),
+     '    IOLog("[YUDI-BT] J:fwrev=0x%x proto=%u wrap=0x%x vote=0x%x\\n", fwrev, (fwrev>>8)&255u, bt.wrapper.va[1], grd(nullptr,0x62010)); IOSleep(50);\n'
+     '    if(!bt.wrapper.va[1])return -ENXIO;\n'
+     '    if(((fwrev>>8)&255u)!=2u)return -ENXIO;'),
     ('int resources() {\n'
      '    if(bt.resources)return 0;\n'
      '    if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,SM8550_UART14_BASE,0x4000) ||\n'
@@ -195,11 +208,8 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '    IOLog("[YUDI-BT] K:stop+prep\\n");\n'
      '    e=stopEngine();if(e)return e;\n'
      '    e=prepareEngine();if(e)return e;\n'
-     '    unsigned btIrq=0;PE_parse_boot_argn("bt-irq",&btIrq,sizeof(btIrq));\n'
-     '    if(btIrq){\n'
-     '        if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}\n'
-     '    }\n'
-     '    if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}\n'
+     '    if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}\n'
+     '    if(!bt.wake_irq){e=armcpu_spi_share(YUDI_BT_TLMM_INTID,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}\n'
      '    if(bt.log>=2){e=loopbackCheck();if(e)return e;}\n'
      '    pin(kBtEnable,kBtEnableCfg,1);IOSleep(60);'),
     ('    uwr(nullptr,0x22c,3);bt.loopback=true;bt.loop_length=0;\n'
@@ -241,17 +251,30 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      'size_t writeUart(void *,const uint8_t *p,size_t n){size_t w=qbt_geni_write(&bt.geni,p,n);if(w)gBtLastActivityNs=nowNs(nullptr);return w;}'),
     ('int clockVote(void *,bool enabled) {\n'
      '    if(enabled) {\n'
-     '        if(!bt.gated)return 0;',
+     '        if(!bt.gated)return 0;\n'
+     '        if(!serialClock(true))return -EIO;\n'
+     '        disarmRxWake();IODelay(10);bt.gated=false;\n'
+     '        return qbt_geni_resume(&bt.geni);\n'
+     '    }\n'
+     '    if(bt.gated)return 0;',
      'int clockVote(void *,bool enabled) {\n'
-     '    /* Keep SM8475 QUP2 SE5 UART clock live during active BT session (avoids unclocked SE5 SError & GPIO79 wake-IRQ races). */\n'
-     '    (void)enabled;\n'
-     '    return 0;\n'
+     '    if(!bt.wake_irq)return -ENXIO;\n'
      '    if(enabled) {\n'
-     '        if(!bt.gated)return 0;'),
+     '        if(!bt.gated)return 0;\n'
+     '        if(!serialClock(true))return -EIO;\n'
+     '        disarmRxWake();IODelay(10);bt.gated=false;\n'
+     '        return qbt_geni_resume(&bt.geni);\n'
+     '    }\n'
+     '    if(bt.gated)return 0;'),
     ('    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;',
      '    IOLog("[YUDI-BT] O2:calling qbt_boot(3200000)\\n");\n'
      '    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;\n'
-     '    IOLog("[YUDI-BT] P:qbt_boot rc=%d\\n", e);'),
+     '    IOLog("[YUDI-BT] P:qbt_boot rc=%d\\n", e);\n'
+     '    if(!e) {\n'
+     '        struct qbt_info ready;qbt_get_info(bt.core,&ready);\n'
+     '        int ve=yudi_bt_validate_ready(ready.baud,ready.product,ready.soc,ready.rom,ready.firmware,bt.address);\n'
+     '        if(ve){IOLog("[YUDI-BT] fail-closed ready baud=%u soc=0x%x rom=0x%x fw=%s rc=%d\\n", ready.baud, ready.soc, ready.rom, ready.firmware, ve);e=ve;}\n'
+     '    }'),
     ('    if(wifi>=2) {\n'
      '        uint64_t end=nowNs(nullptr)+15000000000ULL;\n'
      '        while(nowNs(nullptr)<end) {\n'
@@ -307,6 +330,11 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '    const int32_t audVal = (&native_audio_stats) ? __atomic_load_n(&native_audio_stats[0], __ATOMIC_ACQUIRE) : 0;\n'
      '    IOLog("[YUDI-BT] boot-gate ready dt_ms=%llu cdc=%u wifi=%d audio=%d\\n",\n'
      '          (unsigned long long)dtMs, (unsigned)cdcVal, (int)wifiVal, (int)audVal);'),
+    ('        for(unsigned i=0;i<6;i++)bt.address[i]=(uint8_t)(hash>>(i*8));\n'
+     '        bt.address[0]=(bt.address[0]&0xfe)|2;',
+     '        for(unsigned i=0;i<6;i++)bt.address[i]=(uint8_t)(hash>>(i*8));\n'
+     '        bt.address[0]=(bt.address[0]&0xfe)|2;\n'
+     '        if(!yudi_bt_bdaddr_valid(bt.address)){chosen->release();return false;}'),
     ('        if(node && wire==1 && baud==3200000) {\n'
      '            published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&\n'
      '                node->setProperty("local-mac-address",bt.address,6);\n'
@@ -337,6 +365,82 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '        if(!dtOk && encData)encData->release();\n'
      '        if(!dtOk && spdData)spdData->release();\n'
      '        if(node)node->release();'),
+    ('void worker(void *,wait_result_t) {\n'
+     '    thread_set_thread_name(current_thread(),"bluetooth");',
+     'extern "C" void yudi_bt_sleep_quiesce(void);\n'
+     '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+     'IONotifier *gYudiBtSleepNotifier;\n'
+     'IOReturn yudiBtSleepWake(void *, void *, natural_t message, IOService *, void *arg, vm_size_t) {\n'
+     '    switch (message) {\n'
+     '    case kIOMessageCanSystemSleep:\n'
+     '        acknowledgeSleepWakeNotification(arg);\n'
+     '        break;\n'
+     '    case kIOMessageSystemWillSleep:\n'
+     '        yudi_bt_sleep_quiesce();\n'
+     '        acknowledgeSleepWakeNotification(arg);\n'
+     '        break;\n'
+     '    case kIOMessageSystemWillNotSleep:\n'
+     '    case kIOMessageSystemHasPoweredOn:\n'
+     '        __atomic_store_n(&gBtSleepRequested, 0u, __ATOMIC_RELEASE);\n'
+     '        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);\n'
+     '        break;\n'
+     '    default:\n'
+     '        break;\n'
+     '    }\n'
+     '    return kIOReturnSuccess;\n'
+     '}\n'
+     '#endif\n'
+     'void yudiBtSleepQuiesceOnWorker() {\n'
+     '    if (!gBtSleepQuiesced) {\n'
+     '        if (bt.powered && !bt.gated) {\n'
+     '            int ce = -EBUSY;\n'
+     '            for (unsigned i = 0; i < 8u && ce; ++i) {\n'
+     '                ce = clockVote(nullptr, false);\n'
+     '                if (ce == -EBUSY) IOSleep(5);\n'
+     '                else break;\n'
+     '            }\n'
+     '            if (ce) IOLog("[YUDI-BT] sleep kept UART clocked rc=%d\\n", ce);\n'
+     '        }\n'
+     '        gBtSleepQuiesced = true;\n'
+     '    }\n'
+     '    __atomic_store_n(&gBtSleepAcked, __atomic_load_n(&gBtSleepSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);\n'
+     '}\n'
+     'void yudiBtSleepResumeOnWorker() {\n'
+     '    if (!gBtSleepQuiesced) return;\n'
+     '    gBtSleepQuiesced = false;\n'
+     '    if (!bt.powered) return;\n'
+     '    if (bt.gated) (void)clockVote(nullptr, true);\n'
+     '    else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);\n'
+     '    irqMask(nullptr, false);\n'
+     '}\n'
+     'extern "C" void yudi_bt_sleep_quiesce(void) {\n'
+     '    if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;\n'
+     '    const uint32_t already = __atomic_exchange_n(&gBtSleepRequested, 1u, __ATOMIC_ACQ_REL);\n'
+     '    const uint32_t seq = already ? __atomic_load_n(&gBtSleepSeq, __ATOMIC_ACQUIRE)\n'
+     '                                 : __atomic_add_fetch(&gBtSleepSeq, 1u, __ATOMIC_ACQ_REL);\n'
+     '    wake(nullptr);\n'
+     '    for (unsigned i = 0; i < 60u; ++i) {\n'
+     '        if ((int32_t)(__atomic_load_n(&gBtSleepAcked, __ATOMIC_ACQUIRE) - seq) >= 0) break;\n'
+     '        IOSleep(5);\n'
+     '    }\n'
+     '}\n'
+     'void worker(void *,wait_result_t) {\n'
+     '    thread_set_thread_name(current_thread(),"bluetooth");'),
+    ('    for(;;) {\n'
+     '        uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);',
+     '    for(;;) {\n'
+     '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+     '        if (!gYudiBtSleepNotifier && IOService::getPMRootDomain()) {\n'
+     '            gYudiBtSleepNotifier = registerSleepWakeInterest(yudiBtSleepWake, nullptr, nullptr);\n'
+     '        }\n'
+     '#endif\n'
+     '        if (__atomic_load_n(&gBtSleepRequested, __ATOMIC_ACQUIRE)) {\n'
+     '            yudiBtSleepQuiesceOnWorker();\n'
+     '            waitUntil(nullptr, UINT64_MAX);\n'
+     '            continue;\n'
+     '        }\n'
+     '        if (gBtSleepQuiesced) yudiBtSleepResumeOnWorker();\n'
+     '        uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);'),
     ('extern "C" void sheng_bluetooth_probe(void) {\n'
      '    unsigned enabled=0;\n'
      '    if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;\n'
@@ -389,6 +493,15 @@ def build_bluetooth(
     bt_out = out_root / 'yudi-bluetooth'
     bt_out.mkdir(parents=True, exist_ok=True)
     run_fn([py_exe, qbt_dir / 'tools/prepare-linux.py'])
+
+    policy_candidates = (
+        Path(__file__).resolve().parents[2] / 'package' / 'YudiBluetoothPolicy.h',
+        kits.parent.parent / 'package' / 'YudiBluetoothPolicy.h',
+        kits / 'YudiBluetoothPolicy.h',
+    )
+    policy_h = next((p for p in policy_candidates if p.is_file()), None)
+    require_fn(policy_h is not None, 'missing YudiBluetoothPolicy.h')
+    (bt_out / 'YudiBluetoothPolicy.h').write_text(policy_h.read_text())
 
     (bt_out / 'Sm8550GeniUart.h').write_text(SM8550_GENI_UART_H)
     (bt_out / 'Sm8475GeniUart.c').write_text(SM8475_GENI_UART_C)
@@ -449,10 +562,10 @@ def build_bluetooth(
         '    return true;',
         'size_t nlen=strlen(name);\n'
         '    if(nlen==12 && !strncmp(name,"hpbtfw",6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name+8,".tlv"))return true;\n'
-        '    if(nlen==13 && !strncmp(name,"hmtbtfw",7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name+9,".tlv"))return true;\n'
+        '    if(nlen==15 && !strncmp(name,"wcnhpbtfw",9) && hex_digit(name[9]) && hex_digit(name[10]) && !strcmp(name+11,".tlv"))return true;\n'
         '    const char *nv=NULL;\n'
-        '    if(!strncmp(name,"hpnv",4) && nlen>=10 && hex_digit(name[4]) && hex_digit(name[5]))nv=name+6;\n'
-        '    else if(!strncmp(name,"hmtnv",5) && nlen>=11 && hex_digit(name[5]) && hex_digit(name[6]))nv=name+7;\n'
+        '    if(!strncmp(name,"wcnhpnv",7) && nlen>=13 && hex_digit(name[7]) && hex_digit(name[8]))nv=name+9;\n'
+        '    else if(!strncmp(name,"hpnv",4) && nlen>=10 && hex_digit(name[4]) && hex_digit(name[5]))nv=name+6;\n'
         '    if(!nv)return false;\n'
         '    if(nv[0]==\'g\')nv++;\n'
         '    if(!strcmp(nv,".bin"))return true;\n'
@@ -479,6 +592,27 @@ def build_bluetooth(
     )
     bt_fw_c = bt_fw_c.replace('int sheng_bt_firmware_read(', 'int yudi_bt_firmware_read(', 1)
     bt_fw_c = bt_fw_c.replace('void sheng_bt_firmware_release(', 'void yudi_bt_firmware_release(', 1)
+    require_fn('#include "BluetoothFirmware.h"' in bt_fw_c, 'BluetoothFirmware.c missing BluetoothFirmware.h')
+    bt_fw_c = bt_fw_c.replace(
+        '#include "BluetoothFirmware.h"',
+        '#include "BluetoothFirmware.h"\n#include "YudiBluetoothPolicy.h"',
+        1,
+    )
+    bt_fw_c = bt_fw_c.replace(
+        '    if(vp)vnode_close(vp,FREAD,ctx);\n'
+        '    if(error){if(buffer)IOFreeData(buffer,length);return error;}\n'
+        '    *data=buffer;*size=length;return 0;',
+        '    if(vp)vnode_close(vp,FREAD,ctx);\n'
+        '    if(error){if(buffer)IOFreeData(buffer,length);return error;}\n'
+        '    if(yudi_bt_contains(name,".tlv") && !yudi_bt_tlv_header_ok(buffer,length,YUDI_BT_TLV_TYPE_PATCH)){\n'
+        '        IOFreeData(buffer,length);return EINVAL;\n'
+        '    }\n'
+        '    if(yudi_bt_contains(name,"nv") && !yudi_bt_nvm_ok(buffer,length)){\n'
+        '        IOFreeData(buffer,length);return EINVAL;\n'
+        '    }\n'
+        '    *data=buffer;*size=length;return 0;',
+        1,
+    )
     (bt_out / 'BluetoothFirmware.c').write_text(bt_fw_c)
 
     qbt_linux_c = (qbt_dir / 'src/qbt_linux.c').read_text()
