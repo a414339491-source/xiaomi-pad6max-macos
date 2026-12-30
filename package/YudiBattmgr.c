@@ -8,7 +8,7 @@ typedef struct {
     uint8_t slow;
 } YudiBattField;
 
-/* Profile 0: Xiaomi Pad 6 family (shifted battery property IDs + dual gauge). */
+/* Profile 0: Xiaomi Pad 6 Max 14 (yudi-t-oss) XM_PROP ids + dual gauge. */
 static const YudiBattField kFieldsXiaomi[YBmFields] = {
     [YBmStatus] = {YUDI_BATTMGR_OP_BATTERY_GET, 0, 0},
     [YBmPresent] = {YUDI_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -23,10 +23,10 @@ static const YudiBattField kFieldsXiaomi[YBmFields] = {
     [YBmUsbCurrent] = {YUDI_BATTMGR_OP_USB_GET, 3, 0},
     [YBmTimeToEmpty] = {YUDI_BATTMGR_OP_BATTERY_GET, 21, 0},
     [YBmTimeToFull] = {YUDI_BATTMGR_OP_BATTERY_GET, 20, 0},
-    [YBmGauge1Remaining] = {YUDI_BATTMGR_OP_BOARD_GET, 0x8a, 0},
-    [YBmGauge1Full] = {YUDI_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [YBmGauge2Remaining] = {YUDI_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [YBmGauge2Full] = {YUDI_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    [YBmGauge1Remaining] = {YUDI_BATTMGR_OP_BOARD_GET, 0x76, 0},
+    [YBmGauge1Full] = {YUDI_BATTMGR_OP_BOARD_GET, 0x77, 0},
+    [YBmGauge2Remaining] = {YUDI_BATTMGR_OP_BOARD_GET, 0x96, 0},
+    [YBmGauge2Full] = {YUDI_BATTMGR_OP_BOARD_GET, 0x97, 0},
     [YBmFull] = {YUDI_BATTMGR_OP_BATTERY_GET, 18, 1},
     [YBmDesign] = {YUDI_BATTMGR_OP_BATTERY_GET, 17, 1},
     [YBmCycles] = {YUDI_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -36,8 +36,8 @@ static const YudiBattField kFieldsXiaomi[YBmFields] = {
     [YBmChargeType] = {YUDI_BATTMGR_OP_BATTERY_GET, 3, 0},
     [YBmThermalLevel] = {YUDI_BATTMGR_OP_BATTERY_GET, 10, 0},
     [YBmChargeCurrent] = {YUDI_BATTMGR_OP_BATTERY_GET, 12, 0},
-    [YBmRealType] = {YUDI_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [YBmPowerMax] = {YUDI_BATTMGR_OP_BOARD_GET, 0x33, 0},
+    [YBmRealType] = {YUDI_BATTMGR_OP_BOARD_GET, 0x06, 0},
+    [YBmPowerMax] = {YUDI_BATTMGR_OP_BOARD_GET, 0x2c, 0},
 };
 
 /* Profile 1: Standard QTI SM8475 qti_battery_charger IDs (no BOARD_GET). */
@@ -334,10 +334,7 @@ void yudi_battmgr_snapshot(const YudiBattmgr *b, YudiBatterySnapshot *s)
             s->adapter_ma = b->value[YBmUsbCurrent] / 1000;
         else if (has(b, YBmUsbMax) && b->value[YBmUsbMax] > 0)
             s->adapter_ma = b->value[YBmUsbMax] / 1000;
-        if (has(b, YBmPowerMax) && b->value[YBmPowerMax] > 0)
-            s->adapter_watts = b->value[YBmPowerMax];
-        else if (s->adapter_mv > 0 && s->adapter_ma > 0)
+        if (s->adapter_mv > 0 && s->adapter_ma > 0)
             s->adapter_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma) / 1000000);
-        if (s->adapter_watts <= 0) s->adapter_watts = 5;
     }
 }

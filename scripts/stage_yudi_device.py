@@ -1748,6 +1748,7 @@ def stage_device(
         "ShengChargeAuth.h",
         "ShengChargeAuth.c",
         "ShengChargeThermal.h",
+        "ShengBattery.cpp",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
 

@@ -4,7 +4,7 @@ Upgrades yudi from read-only YudiBattery to full SharkyWoA-aligned ShengBattmgr 
 (dual-gauge HMAC-SHA256 auth + Xiaomi SVID 0x2717 MiPPS VDM auth over UCSI 1.2/2.0 DR_Swap with
 3x retries, 3x PDO2 exponential backoff re-probes, 15s late FG1 retry, 500ms VDM5 digest settle,
 and ICL PD/PPS guard) + ShengChargeThermal (official Xiaomi [MONITOR-BAT] + [SIC-BAT] incremental
-PID FCC up to 22000 mA + pack JEITA safety backstop) + ShengBattery, with SM8475 refinements:
+PID FCC up to 10000 mA + pack JEITA safety backstop) + ShengBattery, with SM8475 refinements:
 1. observeCable() accepts EITHER UCSI PD sink OR Xiaomi RealType 6..8 (PD / PD_DRP / PD_PPS).
 2. Adaptive refresh cadence: 10 s while externally powered, 60 s on battery.
 3. IOPMrootDomain AC state sync on first reading & AC edges so macOS engages battery power-saving
@@ -226,7 +226,7 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            putI32("SmartChgFaulted", bm.charge_limit_faulted ? 1 : 0);\n'
         '            const char *protoStr = "USB";\n'
         '            if (!s.external) protoStr = "Battery";\n'
-        '            else if (auth.adapter_verified) protoStr = "MiPPS 67W";\n'
+        '            else if (auth.adapter_verified) protoStr = "MiPPS";\n'
         '            else if (native_charger_stats[3] == 8) protoStr = "USB-PD PPS";\n'
         '            else if (native_charger_stats[3] == 6 || native_charger_stats[3] == 7) protoStr = "USB-PD";\n'
         '            else if (native_charger_stats[3] == 2) protoStr = "DCP";\n'
@@ -261,7 +261,7 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            if (ctOut.write_due) {\n'
         '                /* SM8475 yudi: BATT_CHG_CTRL_LIM (prop 10) SET takes thermal level INDEX 0..15\n'
         '                 * (0 = unthrottled max; NEVER write uA to prop 10 or ADSP charger_process faults!).\n'
-        '                 * BATT_CONSTANT_CURRENT (prop 12) takes FCC in uA (300..22000 mA). */\n'
+        '                 * BATT_CONSTANT_CURRENT (prop 12) takes FCC in uA (300..10000 mA). */\n'
         '                sheng_battmgr_set_thermal_level(&bm, ctOut.thermal_level);\n'
         '                sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);\n'
         '            }\n'
@@ -371,13 +371,17 @@ def build_battery_fastcharge(
         'ShengBattmgr.c', 'ShengBattmgr.h',
         'ShengChargeAuth.c', 'ShengChargeAuth.h',
         'ShengChargeThermal.h',
-        'ShengBattery.cpp', 'YudiBatteryProbe.cpp',
+        'YudiBatteryProbe.cpp',
     ):
         require_fn((kits_dir / req).is_file(), f'Missing battery source {kits_dir / req}')
 
+    repo_batt = Path(__file__).resolve().parents[2] / 'package' / 'ShengBattery.cpp'
     patched_batt = batt_out / 'ShengBattery.cpp'
-    batt_txt = apply_replacements((kits_dir / 'ShengBattery.cpp').read_text(), SHENG_BATTERY_YUDI_REPLS, 'ShengBattery.cpp')
-    patched_batt.write_text(batt_txt)
+    if repo_batt.is_file():
+        patched_batt.write_text(repo_batt.read_text())
+    else:
+        batt_txt = apply_replacements((kits_dir / 'ShengBattery.cpp').read_text(), SHENG_BATTERY_YUDI_REPLS, 'ShengBattery.cpp')
+        patched_batt.write_text(batt_txt)
 
     compile_c_fn(kits_dir / 'ShengBattmgr.c', batt_out / 'ShengBattmgr.o', extra=('-I', str(kits_dir)))
     compile_c_fn(kits_dir / 'ShengChargeAuth.c', batt_out / 'ShengChargeAuth.o', extra=('-I', str(kits_dir)))
