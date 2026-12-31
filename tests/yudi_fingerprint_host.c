@@ -509,6 +509,376 @@ static void test_tz_log_parser_and_16k_span(void) {
     assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 5u && strcmp(out, "MINOK") == 0);
 }
 
+static void *test_fts_alloc(size_t sz) { return malloc(sz); }
+static void test_fts_free(void *p, size_t sz) { (void)sz; free(p); }
+
+static void test_t7_qtee_gpfile_7000_and_fs_000a(void)
+{
+    assert(YUDI_GF_CMD_TEST_SET_CONFIG == 1058u);
+
+    /* Path normalization and traversal/non-NUL rejection */
+    char key[YUDI_FP_FTS_NAME_MAX];
+    assert(yudi_fp_fts_path_to_key("/data/vendor/fpc/1/0.so", 256u, key) == 1);
+    assert(strcmp(key, "0.so") == 0);
+    assert(yudi_fp_fts_path_to_key("/persist/data/gfs/0.so", 256u, key) == 1);
+    assert(strcmp(key, "0.so") == 0);
+    assert(yudi_fp_fts_path_to_key("plain_1.bin", 256u, key) == 1);
+    assert(strcmp(key, "plain_1.bin") == 0);
+    assert(yudi_fp_fts_path_to_key("/data/vendor/../0.so", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("/data/./0.so", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("../evil", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("/data/vendor/fpc/", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("/data\\evil.so", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("/data/\x01.so", 256u, key) == 0);
+    assert(yudi_fp_fts_path_to_key("/data/\x80.so", 256u, key) == 0);
+    char no_nul[256];
+    memset(no_nul, 'a', sizeof(no_nul));
+    assert(yudi_fp_fts_path_to_key(no_nul, sizeof(no_nul), key) == 0);
+
+    YudiFpFtsStore *st = (YudiFpFtsStore *)calloc(1u, sizeof(YudiFpFtsStore));
+    assert(st != NULL);
+    st->alloc_fn = test_fts_alloc;
+    st->free_fn = test_fts_free;
+
+    const uint32_t buf_cap = 64u * 1024u;
+    uint8_t *buf = (uint8_t *)calloc(1u, buf_cap);
+    assert(buf != NULL);
+
+    /* 0x7000 GPFILE_CMD_CHECK_VERSION (0x20) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_CHECK_VERSION);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 0) == YUDI_FP_GPFILE_CMD_CHECK_VERSION);
+    assert(yudi_fp_get_le32(buf + 4) == YUDI_FP_GPFILE_VERSION);
+    assert(yudi_fp_get_le32(buf + 8) == 0u);
+
+    /* 0x7000 WRITE 150 KiB in 3 x 50 KiB chunks + READ back + EOF semantics */
+    const uint32_t chunk_sz = 50u * 1024u;
+    const uint32_t total_sz = 3u * chunk_sz;
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        memset(buf, 0, buf_cap);
+        yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_WRITE_1);
+        memcpy(buf + 4, "/data/vendor/fpc/1/big.so", 26u);
+        yudi_fp_put_le32(buf + 260, c * chunk_sz);
+        yudi_fp_put_le32(buf + 264, chunk_sz);
+        yudi_fp_put_le32(buf + 268, c == 0u ? 1u : 0u);
+        for (uint32_t i = 0u; i < chunk_sz; ++i) {
+            buf[272u + i] = (uint8_t)((c * 37u + i) & 0xffu);
+        }
+        assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+        assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+        assert(yudi_fp_get_le32(buf + 8) == chunk_sz);
+    }
+    assert(st->total_bytes == total_sz);
+
+    /* Verify all 3 chunks via READ_0 */
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        memset(buf, 0, buf_cap);
+        yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_READ_0);
+        memcpy(buf + 4, "/persist/data/gfs/big.so", 25u);
+        yudi_fp_put_le32(buf + 260, c * chunk_sz);
+        yudi_fp_put_le32(buf + 264, chunk_sz);
+        assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+        assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+        assert(yudi_fp_get_le32(buf + 8) == chunk_sz);
+        for (uint32_t i = 0u; i < chunk_sz; ++i) {
+            assert(buf[12u + i] == (uint8_t)((c * 37u + i) & 0xffu));
+        }
+    }
+
+    /* CRITICAL: READ at EOF for existing file -> err=0, bytes_read=0 */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_READ_0);
+    memcpy(buf + 4, "/data/vendor/fpc/1/big.so", 26u);
+    yudi_fp_put_le32(buf + 260, total_sz);
+    yudi_fp_put_le32(buf + 264, 4096u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+    assert(yudi_fp_get_le32(buf + 8) == 0u);
+
+    /* READ on missing file -> positive ENOENT (2), bytes_read=0 (cmnlib64 checks cmp w19, #2) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_READ_0);
+    memcpy(buf + 4, "/data/vendor/fpc/1/missing.so", 30u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    yudi_fp_put_le32(buf + 264, 64u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_ENOENT);
+    assert(yudi_fp_get_le32(buf + 8) == 0u);
+
+    /* WRITE overflow rejection (len > buf_cap - 272 and off + len wrap) -> positive EINVAL (22) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_WRITE_1);
+    memcpy(buf + 4, "/data/vendor/fpc/1/big.so", 26u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    yudi_fp_put_le32(buf + 264, buf_cap);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_EINVAL);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_WRITE_1);
+    memcpy(buf + 4, "/data/vendor/fpc/1/big.so", 26u);
+    yudi_fp_put_le32(buf + 260, 0xfffffff0u);
+    yudi_fp_put_le32(buf + 264, 32u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_EINVAL);
+
+    /* Unknown 0x7000 cmd -> positive EINVAL (22) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, 0x9999u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == -1);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_EINVAL);
+
+    /* P1-S5-1: GPFILE_CMD_WRITE with off=0, flags=0 MUST truncate existing 40 KiB file to 12 KiB */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_WRITE_5);
+    memcpy(buf + 4, "/data/vendor/tzstorage/gfyudi/AbCdEf0123+9_bak.bak", 51u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    yudi_fp_put_le32(buf + 264, 40u * 1024u);
+    yudi_fp_put_le32(buf + 268, 0u);
+    memset(buf + 272, 0xaa, 40u * 1024u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == 0u && yudi_fp_get_le32(buf + 8) == 40u * 1024u);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_WRITE_5);
+    memcpy(buf + 4, "/data/vendor/tzstorage/gfyudi/AbCdEf0123+9_bak.bak", 51u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    yudi_fp_put_le32(buf + 264, 12u * 1024u);
+    yudi_fp_put_le32(buf + 268, 0u);
+    memset(buf + 272, 0x55, 12u * 1024u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == 0u && yudi_fp_get_le32(buf + 8) == 12u * 1024u);
+    const int plus_idx = yudi_fp_fts_find(st, "AbCdEf0123+9_bak.bak");
+    assert(plus_idx >= 0 && st->slots[plus_idx].size == 12u * 1024u);
+
+    /* EOF probe at off=12 KiB on truncated '+' file -> err=0, bytes_read=0 */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_READ_4);
+    memcpy(buf + 4, "/data/vendor/tzstorage/gfyudi/AbCdEf0123+9_bak.bak", 51u);
+    yudi_fp_put_le32(buf + 260, 12u * 1024u);
+    yudi_fp_put_le32(buf + 264, 4096u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == 0u && yudi_fp_get_le32(buf + 8) == 0u);
+
+    /* Verify '+' filename is readable via 0x000A FILE_SERVICE too */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+    memcpy(buf + 4, "/persist/data/gfs/AbCdEf0123+9_bak.bak", 39u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    const uint32_t plus_fd = yudi_fp_get_le32(buf + 4);
+    assert(plus_fd == 1u);
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_READ);
+    yudi_fp_put_le32(buf + 4, plus_fd);
+    yudi_fp_put_le32(buf + 8, 16u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 20004) == 16u && buf[4] == 0x55u && buf[19] == 0x55u);
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_CLOSE);
+    yudi_fp_put_le32(buf + 4, plus_fd);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+
+    /* Remove '+' file and verify REMOVE/RENAME on missing return positive ENOENT (2) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_REMOVE_6);
+    memcpy(buf + 4, "/data/vendor/tzstorage/gfyudi/AbCdEf0123+9_bak.bak", 51u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == 0u);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_REMOVE_6);
+    memcpy(buf + 4, "/data/vendor/tzstorage/gfyudi/AbCdEf0123+9_bak.bak", 51u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_ENOENT);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_RENAME_7);
+    memcpy(buf + 4, "/data/vendor/fpc/1/missing.so", 30u);
+    memcpy(buf + 260, "/data/vendor/fpc/1/dest.so", 27u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == (uint32_t)YUDI_FP_FS_ENOENT);
+
+    /* 0x7000 RENAME + REMOVE */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_RENAME_3);
+    memcpy(buf + 4, "/data/vendor/fpc/1/big.so", 26u);
+    memcpy(buf + 260, "/data/vendor/fpc/1/big2.so", 27u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_REMOVE_2);
+    memcpy(buf + 4, "/data/vendor/fpc/1/big2.so", 27u);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+    assert(st->total_bytes == 0u);
+
+    /* 0x000A FILE_SERVICE: OPEN missing -> -1 / ENOENT */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+    memcpy(buf + 4, "/persist/data/gfs/cross.so", 27u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+    assert(st->last_errno == YUDI_FP_FS_ENOENT);
+
+    /* 0x000A OPEN O_CREAT|O_TRUNC -> fd=1, WRITE 20000 B, LSEEK checks, READ back */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+    memcpy(buf + 4, "/persist/data/gfs/cross.so", 27u);
+    yudi_fp_put_le32(buf + 260, YUDI_FP_FS_O_CREAT | YUDI_FP_FS_O_TRUNC | 2u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    const uint32_t fd1 = yudi_fp_get_le32(buf + 4);
+    assert(fd1 == 1u);
+
+    /* Reject count > 20000 */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_WRITE);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 20008, YUDI_FP_FS_MAX_IO_CHUNK + 1u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+
+    /* Write exact 20000 B */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_WRITE);
+    yudi_fp_put_le32(buf + 4, fd1);
+    for (uint32_t i = 0u; i < YUDI_FP_FS_MAX_IO_CHUNK; ++i) buf[8u + i] = (uint8_t)((i * 7u) ^ 0x5au);
+    yudi_fp_put_le32(buf + 20008, YUDI_FP_FS_MAX_IO_CHUNK);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == YUDI_FP_FS_MAX_IO_CHUNK);
+
+    /* LSEEK negative & overflow rejected */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_LSEEK);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 8, (uint32_t)-1);
+    yudi_fp_put_le32(buf + 12, YUDI_FP_FS_SEEK_SET);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_LSEEK);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 8, YUDI_FP_FTS_MAX_FILE_BYTES);
+    yudi_fp_put_le32(buf + 12, YUDI_FP_FS_SEEK_END);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+
+    /* LSEEK back to 0 and READ 20000 B */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_LSEEK);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 8, 0u);
+    yudi_fp_put_le32(buf + 12, YUDI_FP_FS_SEEK_SET);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 4) == 0u);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_READ);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 8, YUDI_FP_FS_MAX_IO_CHUNK);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le32(buf + 20004) == YUDI_FP_FS_MAX_IO_CHUNK);
+    for (uint32_t i = 0u; i < YUDI_FP_FS_MAX_IO_CHUNK; ++i) {
+        assert(buf[4u + i] == (uint8_t)((i * 7u) ^ 0x5au));
+    }
+
+    /* Cross-service interop: read 0x000A file via 0x7000 GPFILE under different prefix */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_GPFILE_CMD_READ_0);
+    memcpy(buf + 4, "/data/vendor/fpc/1/cross.so", 28u);
+    yudi_fp_put_le32(buf + 260, 0u);
+    yudi_fp_put_le32(buf + 264, YUDI_FP_FS_MAX_IO_CHUNK);
+    assert(yudi_fp_gpfile_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+    assert(yudi_fp_get_le32(buf + 8) == YUDI_FP_FS_MAX_IO_CHUNK);
+    assert(buf[12u + 123u] == (uint8_t)((123u * 7u) ^ 0x5au));
+
+    /* 0x000A FREE_SIZE (0x0218): 16-byte layout {cmd @ 0, u64 avail @ 4, i32 ret @ 12} */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_FREE_SIZE);
+    memcpy(buf + 4, "/data/vendor/fpc/1", 19u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert(yudi_fp_get_le64(buf + 4) == (uint64_t)(YUDI_FP_FTS_MAX_TOTAL_BYTES - YUDI_FP_FS_MAX_IO_CHUNK));
+    assert((int32_t)yudi_fp_get_le32(buf + 12) == 0);
+
+    /* Open-FD safety after UNLINK: reading unlinked FD returns -1 / ENOENT cleanly */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_UNLINK);
+    memcpy(buf + 4, "/persist/data/gfs/cross.so", 27u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_READ);
+    yudi_fp_put_le32(buf + 4, fd1);
+    yudi_fp_put_le32(buf + 8, 16u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 20004) == -1);
+    assert(st->last_errno == YUDI_FP_FS_ENOENT);
+
+    /* CLOSE fd1, then verify EBADF on double-close */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_CLOSE);
+    yudi_fp_put_le32(buf + 4, fd1);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == 0);
+
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_CLOSE);
+    yudi_fp_put_le32(buf + 4, fd1);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+    assert(st->last_errno == YUDI_FP_FS_EBADF);
+
+    /* EMFILE: open 8 FDs -> succeed, 9th fails with EMFILE WITHOUT truncating existing or creating ghost */
+    const uint8_t keep_payload[8] = {0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44};
+    assert(yudi_fp_fts_write_at(st, "protected.so", 0u, keep_payload, sizeof(keep_payload), 1, 0u) == 0);
+    for (unsigned i = 0u; i < YUDI_FP_FS_MAX_FDS; ++i) {
+        memset(buf, 0, buf_cap);
+        yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+        memcpy(buf + 4, "/persist/data/gfs/fdtest.so", 28u);
+        yudi_fp_put_le32(buf + 260, YUDI_FP_FS_O_CREAT | 2u);
+        assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+        assert(yudi_fp_get_le32(buf + 4) == i + 1u);
+    }
+    /* OPEN(existing, O_CREAT|O_TRUNC) under EMFILE must leave protected.so intact (size=8, dirty=0) */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+    memcpy(buf + 4, "/persist/data/gfs/protected.so", 31u);
+    yudi_fp_put_le32(buf + 260, YUDI_FP_FS_O_CREAT | YUDI_FP_FS_O_TRUNC | 2u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+    assert(st->last_errno == YUDI_FP_FS_EMFILE);
+    /* CREAT(existing) under EMFILE must also leave protected.so intact */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_CREAT);
+    memcpy(buf + 4, "/persist/data/gfs/protected.so", 31u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+    assert(st->last_errno == YUDI_FP_FS_EMFILE);
+    const int pidx = yudi_fp_fts_find(st, "protected.so");
+    assert(pidx >= 0 && st->slots[pidx].size == sizeof(keep_payload) && st->slots[pidx].dirty == 0u);
+    assert(memcmp(st->slots[pidx].data, keep_payload, sizeof(keep_payload)) == 0);
+    /* OPEN(new_missing, O_CREAT) under EMFILE must NOT create a ghost slot */
+    memset(buf, 0, buf_cap);
+    yudi_fp_put_le32(buf + 0, YUDI_FP_FS_CMD_OPEN);
+    memcpy(buf + 4, "/persist/data/gfs/ghost.so", 27u);
+    yudi_fp_put_le32(buf + 260, YUDI_FP_FS_O_CREAT | 2u);
+    assert(yudi_fp_fs_dispatch(st, buf, buf_cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(buf + 4) == -1);
+    assert(st->last_errno == YUDI_FP_FS_EMFILE);
+    assert(yudi_fp_fts_find(st, "ghost.so") < 0);
+
+    yudi_fp_fts_destroy(st);
+    free(buf);
+    free(st);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -645,6 +1015,7 @@ int main(void) {
     test_t5_cbor_creds_and_iio_callback();
     test_t6_low_cmd_dma_dxe_carveout();
     test_tz_log_parser_and_16k_span();
+    test_t7_qtee_gpfile_7000_and_fs_000a();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

@@ -29,7 +29,9 @@
 #include "FingerprintPolicy.h"
 #include "YudiFingerprint.h"
 
+#ifndef YUDI_GF_FTS_DIR
 #define YUDI_GF_FTS_DIR       "/private/var/db/unixnu_goodix_fts"
+#endif
 #define YUDI_GF_GROUP_ID      1u
 #define YUDI_GF_IRQ_MAX_STEPS 16u
 
@@ -160,14 +162,20 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
 
 static void yudi_gf_fts_load_dir(sheng_fpc_client *c)
 {
-#ifndef YUDI_GF_BRIDGE_MOCK_IO
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
     if (!c || c->fd < 0) return;
     DIR *dir = opendir(YUDI_GF_FTS_DIR);
     if (!dir) return;
+    const size_t chunk_cap = sizeof(YudiFpFtsSyncHdr) + (size_t)YUDI_FP_FTS_SYNC_CHUNK_BYTES;
+    uint8_t *buf = (uint8_t *)malloc(chunk_cap);
+    if (!buf) {
+        closedir(dir);
+        return;
+    }
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (!yudi_fp_fts_valid_name(de->d_name)) continue;
-        char full[256];
+        char full[512];
         int n = snprintf(full, sizeof(full), "%s/%s", YUDI_GF_FTS_DIR, de->d_name);
         if (n <= 0 || (size_t)n >= sizeof(full)) continue;
         int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -179,20 +187,41 @@ static void yudi_gf_fts_load_dir(sheng_fpc_client *c)
             continue;
         }
         const uint32_t sz = (uint32_t)st.st_size;
-        const size_t total = sizeof(YudiFpFtsSyncHdr) + (size_t)sz;
-        uint8_t *buf = (uint8_t *)calloc(1u, total);
-        if (!buf) { close(fd); continue; }
-        YudiFpFtsSyncHdr *hdr = (YudiFpFtsSyncHdr *)buf;
-        hdr->op = YUDI_FP_FTS_OP_PUT;
-        hdr->data_len = sz;
-        strlcpy(hdr->name, de->d_name, sizeof(hdr->name));
-        ssize_t r = sz ? read(fd, buf + sizeof(YudiFpFtsSyncHdr), sz) : 0;
+        uint32_t off = 0u;
+        int ok = 1;
+        do {
+            uint32_t chunk = sz - off;
+            if (chunk > YUDI_FP_FTS_SYNC_CHUNK_BYTES) chunk = YUDI_FP_FTS_SYNC_CHUNK_BYTES;
+            uint32_t got = 0u;
+            while (got < chunk) {
+                ssize_t r = read(fd, buf + sizeof(YudiFpFtsSyncHdr) + got, chunk - got);
+                if (r <= 0) { ok = 0; break; }
+                got += (uint32_t)r;
+            }
+            if (!ok) break;
+            YudiFpFtsSyncHdr *hdr = (YudiFpFtsSyncHdr *)buf;
+            memset(hdr, 0, sizeof(*hdr));
+            hdr->op = YUDI_FP_FTS_OP_PUT;
+            hdr->index = off;
+            hdr->data_len = chunk;
+            strlcpy(hdr->name, de->d_name, sizeof(hdr->name));
+            if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC,
+                              buf, (socklen_t)(sizeof(YudiFpFtsSyncHdr) + chunk)) != 0) {
+                ok = 0;
+                break;
+            }
+            off += chunk;
+        } while (off < sz);
         close(fd);
-        if (r == (ssize_t)sz) {
-            (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, buf, (socklen_t)total);
+        if (!ok && off > 0u) {
+            YudiFpFtsSyncHdr rm;
+            memset(&rm, 0, sizeof(rm));
+            rm.op = YUDI_FP_FTS_OP_REMOVE;
+            strlcpy(rm.name, de->d_name, sizeof(rm.name));
+            (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, &rm, sizeof(rm));
         }
-        free(buf);
     }
+    free(buf);
     closedir(dir);
 #else
     (void)c;
@@ -202,54 +231,116 @@ static void yudi_gf_fts_load_dir(sheng_fpc_client *c)
 static int yudi_gf_fts_flush_dir(sheng_fpc_client *c)
 {
     if (!c || c->fd < 0) return -1;
-    YudiFpFtsListRsp list;
-    memset(&list, 0, sizeof(list));
-    socklen_t llen = sizeof(list);
-    if (GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_LIST, &list, &llen) != 0)
+    YudiFpFtsListRsp *list = (YudiFpFtsListRsp *)calloc(1u, sizeof(YudiFpFtsListRsp));
+    if (!list) return -1;
+    socklen_t llen = (socklen_t)sizeof(*list);
+    if (GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_LIST, list, &llen) != 0 ||
+        llen < (socklen_t)sizeof(*list)) {
+        free(list);
         return -1;
-#ifndef YUDI_GF_BRIDGE_MOCK_IO
+    }
+    const uint32_t count = (list->count < YUDI_FP_FTS_MAX_FILES) ? list->count : YUDI_FP_FTS_MAX_FILES;
+    uint8_t *chunk_buf = (uint8_t *)malloc(YUDI_FP_FTS_SYNC_CHUNK_BYTES);
+    if (!chunk_buf) {
+        free(list);
+        return -1;
+    }
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
     (void)mkdir(YUDI_GF_FTS_DIR, 0700);
 #endif
-    for (uint32_t i = 0; i < list.count && i < YUDI_FP_FTS_MAX_FILES; ++i) {
-        if (!list.entries[i].dirty || list.entries[i].size > YUDI_FP_FTS_MAX_FILE_BYTES) continue;
-        if (!yudi_fp_fts_valid_name(list.entries[i].name)) continue;
-        YudiFpFtsSyncHdr sel;
-        memset(&sel, 0, sizeof(sel));
-        sel.op = YUDI_FP_FTS_OP_GET;
-        strlcpy(sel.name, list.entries[i].name, sizeof(sel.name));
-        if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, &sel, sizeof(sel)) != 0)
-            continue;
-        const uint32_t sz = list.entries[i].size;
-        uint8_t dummy = 0;
-        uint8_t *data = sz ? (uint8_t *)malloc(sz) : &dummy;
-        if (sz && !data) continue;
-        socklen_t dlen = sz ? sz : 1u;
-        const int grc = GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, data, &dlen);
-#ifndef YUDI_GF_BRIDGE_MOCK_IO
-        if (grc == 0 && dlen == sz) {
-            char dst[256], tmp[272];
-            int dn = snprintf(dst, sizeof(dst), "%s/%s", YUDI_GF_FTS_DIR, list.entries[i].name);
-            int tn = snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", YUDI_GF_FTS_DIR, list.entries[i].name);
-            if (dn > 0 && (size_t)dn < sizeof(dst) && tn > 0 && (size_t)tn < sizeof(tmp)) {
-                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-                if (fd >= 0) {
-                    ssize_t w = sz ? write(fd, data, sz) : 0;
-                    close(fd);
-                    if (w == (ssize_t)sz) (void)rename(tmp, dst);
-                    else (void)unlink(tmp);
-                }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!list->entries[i].dirty || list->entries[i].size > YUDI_FP_FTS_MAX_FILE_BYTES) continue;
+        if (!yudi_fp_fts_valid_name(list->entries[i].name)) continue;
+        const uint32_t sz = list->entries[i].size;
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
+        char dst[512], tmp[528];
+        int dn = snprintf(dst, sizeof(dst), "%s/%s", YUDI_GF_FTS_DIR, list->entries[i].name);
+        int tn = snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", YUDI_GF_FTS_DIR, list->entries[i].name);
+        if (dn <= 0 || (size_t)dn >= sizeof(dst) || tn <= 0 || (size_t)tn >= sizeof(tmp)) continue;
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) continue;
+#endif
+        uint32_t off = 0u;
+        int ok = 1;
+        do {
+            uint32_t expect = sz - off;
+            if (expect > YUDI_FP_FTS_SYNC_CHUNK_BYTES) expect = YUDI_FP_FTS_SYNC_CHUNK_BYTES;
+            YudiFpFtsSyncHdr sel;
+            memset(&sel, 0, sizeof(sel));
+            sel.op = YUDI_FP_FTS_OP_GET;
+            sel.index = off;
+            strlcpy(sel.name, list->entries[i].name, sizeof(sel.name));
+            if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, &sel, sizeof(sel)) != 0) {
+                ok = 0;
+                break;
             }
-        }
+            socklen_t dlen = expect ? expect : 1u;
+            const int grc = GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, chunk_buf, &dlen);
+            if (grc != 0 || dlen != expect) {
+                ok = 0;
+                break;
+            }
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
+            uint32_t written = 0u;
+            while (written < expect) {
+                ssize_t w = write(fd, chunk_buf + written, expect - written);
+                if (w <= 0) { ok = 0; break; }
+                written += (uint32_t)w;
+            }
+            if (!ok) break;
+#endif
+            off += expect;
+        } while (off < sz);
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
+        close(fd);
+        if (ok) (void)rename(tmp, dst);
+        else (void)unlink(tmp);
 #else
-        if (grc != 0 || dlen != sz) {
-            if (sz) free(data);
+        if (!ok) {
+            free(chunk_buf);
+            free(list);
             return -1;
         }
 #endif
-        if (sz) free(data);
     }
+
+#if !defined(YUDI_GF_BRIDGE_MOCK_IO) || defined(YUDI_GF_BRIDGE_FTS_REAL_FS)
+    /* Reconcile deletions: remove orphaned regular FTS files no longer in kernel store. */
+    DIR *dir = opendir(YUDI_GF_FTS_DIR);
+    if (dir) {
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (!yudi_fp_fts_valid_name(de->d_name)) continue;
+            int present = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (strncmp(list->entries[i].name, de->d_name, YUDI_FP_FTS_NAME_MAX) == 0) {
+                    present = 1;
+                    break;
+                }
+            }
+            if (!present) {
+                char full[512];
+                int n = snprintf(full, sizeof(full), "%s/%s", YUDI_GF_FTS_DIR, de->d_name);
+                if (n > 0 && (size_t)n < sizeof(full)) {
+                    struct stat st;
+                    if (lstat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                        (void)unlink(full);
+                    }
+                }
+            }
+        }
+        closedir(dir);
+    }
+#endif
+    free(chunk_buf);
+    free(list);
     return 0;
 }
+
+#ifdef YUDI_GF_BRIDGE_FTS_REAL_FS
+void yudi_gf_test_fts_load_dir(sheng_fpc_client *c) { yudi_gf_fts_load_dir(c); }
+int yudi_gf_test_fts_flush_dir(sheng_fpc_client *c) { return yudi_gf_fts_flush_dir(c); }
+#endif
 
 static int yudi_gf_bootstrap(sheng_fpc_client *c)
 {
@@ -262,6 +353,10 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     uint8_t *buf = (uint8_t *)calloc(1u, YUDI_GF_LEN_INIT);
     if (!buf) return -1;
     int32_t ta_res = -1;
+
+    /* 0. Reset Goodix sensor via GPIO 41 before DETECT_SENSOR (avoids TA status=1062
+     *    on repeated DETECT_SENSOR after kernel boot probe). */
+    (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_RESET, NULL, 0);
 
     /* 1. GF_CMD_DETECT_SENSOR (1000, 544 B) -> read 440B g_config */
     yudi_gf_pack_detect_sensor(buf, YUDI_GF_LEN_INIT, 0u);
@@ -276,20 +371,18 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     g_gf.auth_token_verify_flag = cfg[YUDI_GF_CFG_AUTH_TOKEN_FLAG];
     g_gf.single_pass_irq = yudi_fp_get_le32(cfg + YUDI_GF_CFG_SINGLE_PASS_IRQ);
 
-    /* Clear g_config[88] (auth_token_verify_flag) via GF_CMD_TEST_SET_CONFIG (target=3, cmd=1059)
-     * when Gatekeeper TA is absent, then re-read DETECT_SENSOR to confirm. */
+    /* Clear g_config[88] (auth_token_verify_flag) via GF_CMD_TEST_SET_CONFIG (target=3, cmd=1058)
+     * when Gatekeeper TA is absent; do not issue a second DETECT_SENSOR afterward. */
     if (g_gf.auth_token_verify_flag != 0u) {
         cfg[YUDI_GF_CFG_AUTH_TOKEN_FLAG] = 0u;
         yudi_gf_pack_test_set_config(buf, YUDI_GF_LEN_INIT, cfg);
         int32_t set_res = -1;
         if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_TEST, YUDI_GF_CMD_TEST_SET_CONFIG,
-                             buf, YUDI_GF_LEN_TEST_SET_CONFIG, &set_res) == 0 && set_res == 0) {
-            yudi_gf_pack_detect_sensor(buf, YUDI_GF_LEN_INIT, 0u);
-            if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_DETECT_SENSOR,
-                                 buf, YUDI_GF_LEN_DETECT_SENSOR, &ta_res) == 0 && ta_res == 0) {
-                g_gf.auth_token_verify_flag = buf[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG];
-            }
+                             buf, YUDI_GF_LEN_TEST_SET_CONFIG, &set_res) != 0 || set_res != 0) {
+            free(buf);
+            return -1;
         }
+        g_gf.auth_token_verify_flag = 0u;
     }
 
     /* 2. GF_CMD_INIT (1001, 4096 B) */
@@ -316,6 +409,7 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
         free(buf);
         return -1;
     }
+    (void)yudi_gf_fts_flush_dir(c);
 
     free(buf);
     g_gf.initialized = 1;

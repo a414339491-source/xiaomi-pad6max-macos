@@ -104,16 +104,68 @@
 #define YUDI_FP_TZ_DIAG_OFF_RING_LEN        0x20u
 #define YUDI_FP_TZ_LOG_TAIL_MAX             1024u
 
-/* Bounded kernel FTS cache limits for GPFS/FTS CBO listener (0x5000). */
-#define YUDI_FP_FTS_SERVICE_ID     0x5000u
-#define YUDI_FP_FTS_MAX_FILES      24u
-#define YUDI_FP_FTS_MAX_FILE_BYTES (64u * 1024u)
-#define YUDI_FP_FTS_MAX_TOTAL_BYTES (512u * 1024u)
-#define YUDI_FP_FTS_NAME_MAX       96u
-#define YUDI_FP_FTS_OP_PUT         1u
-#define YUDI_FP_FTS_OP_REMOVE      2u
-#define YUDI_FP_FTS_OP_LIST        3u
-#define YUDI_FP_FTS_OP_GET         4u
+/* Bounded kernel FTS cache limits for QTEE GPFILE (0x7000) & FILE_SERVICE (0x000A).
+ * Sized from gfyudi.mbn disassembly (g_fts_template_buf = 307,200 B = 300 KiB; ~48 files). */
+#define YUDI_FP_GPFILE_SERVICE_ID    0x7000u
+#define YUDI_FP_FILE_SERVICE_ID      0x000Au
+#define YUDI_FP_FTS_SERVICE_ID       YUDI_FP_GPFILE_SERVICE_ID
+#define YUDI_FP_FTS_MAX_FILES        64u
+#define YUDI_FP_FTS_MAX_FILE_BYTES   (384u * 1024u)       /* 393,216 B */
+#define YUDI_FP_FTS_MAX_TOTAL_BYTES  (4u * 1024u * 1024u) /* 4 MiB on-demand heap cap */
+#define YUDI_FP_FTS_SYNC_CHUNK_BYTES (32u * 1024u)        /* 32 KiB chunked FTS sync */
+#define YUDI_FP_FTS_NAME_MAX         96u
+#define YUDI_FP_FTS_OP_PUT           1u
+#define YUDI_FP_FTS_OP_REMOVE        2u
+#define YUDI_FP_FTS_OP_LIST          3u
+#define YUDI_FP_FTS_OP_GET           4u
+
+/* QTEE GPFILE_SERVICE (0x7000) opcodes (disassembly-verified from SM8475 cmnlib64). */
+#define YUDI_FP_GPFILE_VERSION           2u
+#define YUDI_FP_GPFILE_CMD_READ_0        0u
+#define YUDI_FP_GPFILE_CMD_WRITE_1       1u
+#define YUDI_FP_GPFILE_CMD_REMOVE_2      2u
+#define YUDI_FP_GPFILE_CMD_RENAME_3      3u
+#define YUDI_FP_GPFILE_CMD_READ_4        4u
+#define YUDI_FP_GPFILE_CMD_WRITE_5       5u
+#define YUDI_FP_GPFILE_CMD_REMOVE_6      6u
+#define YUDI_FP_GPFILE_CMD_RENAME_7      7u
+#define YUDI_FP_GPFILE_CMD_READ_8        8u
+#define YUDI_FP_GPFILE_CMD_WRITE_9       9u
+#define YUDI_FP_GPFILE_CMD_REMOVE_10     10u
+#define YUDI_FP_GPFILE_CMD_RENAME_11     11u
+#define YUDI_FP_GPFILE_CMD_CHECK_VERSION 12u
+
+/* QTEE FILE_SERVICE (0x000A) opcodes & QSEE POSIX flags (disassembly-verified). */
+#define YUDI_FP_FS_MAX_FDS          8u
+#define YUDI_FP_FS_MAX_IO_CHUNK     20000u
+#define YUDI_FP_FS_CMD_OPEN         0x0202u
+#define YUDI_FP_FS_CMD_CREAT        0x0206u
+#define YUDI_FP_FS_CMD_READ         0x0207u
+#define YUDI_FP_FS_CMD_WRITE        0x0208u
+#define YUDI_FP_FS_CMD_CLOSE        0x0209u
+#define YUDI_FP_FS_CMD_LSEEK        0x020Au
+#define YUDI_FP_FS_CMD_UNLINK       0x020Cu
+#define YUDI_FP_FS_CMD_RMDIR        0x020Du
+#define YUDI_FP_FS_CMD_MKDIR        0x0210u
+#define YUDI_FP_FS_CMD_TESTDIR      0x0211u
+#define YUDI_FP_FS_CMD_REMOVE       0x0213u
+#define YUDI_FP_FS_CMD_FSYNC        0x0216u
+#define YUDI_FP_FS_CMD_FRENAME      0x0217u
+#define YUDI_FP_FS_CMD_FREE_SIZE    0x0218u
+#define YUDI_FP_FS_CMD_GET_ERRNO    0x021Cu
+
+#define YUDI_FP_FS_O_CREAT          0x40u
+#define YUDI_FP_FS_O_TRUNC          0x200u
+#define YUDI_FP_FS_O_APPEND         0x400u
+#define YUDI_FP_FS_SEEK_SET         0
+#define YUDI_FP_FS_SEEK_CUR         1
+#define YUDI_FP_FS_SEEK_END         2
+#define YUDI_FP_FS_ENOENT           2
+#define YUDI_FP_FS_EBADF            9
+#define YUDI_FP_FS_ENOMEM           12
+#define YUDI_FP_FS_EINVAL           22
+#define YUDI_FP_FS_EMFILE           24
+#define YUDI_FP_FS_ENOSPC           28
 
 /* QTEE / Goodix gfyudi DMA & wire constants (disassembly-verified). */
 #define YUDI_GF_QSEE_REQ_BYTES       128u
@@ -155,7 +207,7 @@
 #define YUDI_GF_CMD_IRQ              1016u
 #define YUDI_GF_CMD_SCREEN_ON        1017u
 #define YUDI_GF_CMD_SCREEN_OFF       1018u
-#define YUDI_GF_CMD_TEST_SET_CONFIG  1059u /* target=3 */
+#define YUDI_GF_CMD_TEST_SET_CONFIG  1058u /* target=3; 0x1607c memcpy(g_config, buf+96, 440) */
 #define YUDI_GF_CMD_GET_FW_VER       1086u
 #define YUDI_GF_CMD_GET_DEV_INFO     1089u
 
@@ -482,7 +534,8 @@ static inline int yudi_fp_rpmb_validate_blocks(uint32_t blk_cnt, uint32_t max_da
 }
 
 /* Strict FTS filename validator: non-empty, < YUDI_FP_FTS_NAME_MAX, no leading '.',
- * no "..", no path separators, strictly [A-Za-z0-9._-]. */
+ * no "..", no path separators, strictly [A-Za-z0-9._+-] (cmnlib64 Base64 hashed FTS
+ * filenames include '+' and '-'). */
 static inline int yudi_fp_fts_valid_name(const char *name)
 {
     if (!name || !name[0]) return 0;
@@ -492,12 +545,566 @@ static inline int yudi_fp_fts_valid_name(const char *name)
         const unsigned char c = (unsigned char)name[len];
         if (c == '\0') break;
         const int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+                       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+';
         if (!ok) return 0;
         if (c == '.' && len > 0u && name[len - 1u] == '.') return 0;
     }
     if (len == 0u || len >= YUDI_FP_FTS_NAME_MAX) return 0;
     return 1;
+}
+
+/* Bounded path-to-basename key normalizer for 0x7000 GPFILE & 0x000A FILE_SERVICE.
+ * Rejects missing NUL, backslashes, control/non-ASCII bytes, trailing '/', or any
+ * '.' / '..' path segment, then validates final basename via yudi_fp_fts_valid_name(). */
+static inline int yudi_fp_fts_path_to_key(const char *raw_path, size_t raw_cap,
+                                          char key_out[YUDI_FP_FTS_NAME_MAX])
+{
+    if (!raw_path || !key_out || raw_cap == 0u) return 0;
+    key_out[0] = '\0';
+    size_t len = 0u;
+    int nul_found = 0;
+    for (; len < raw_cap; ++len) {
+        const unsigned char c = (unsigned char)raw_path[len];
+        if (c == '\0') { nul_found = 1; break; }
+        if (c == '\\' || c < 0x20u || c > 0x7eu) return 0;
+    }
+    if (!nul_found || len == 0u || raw_path[len - 1u] == '/') return 0;
+
+    size_t seg_start = 0u;
+    size_t last_seg_start = 0u;
+    size_t last_seg_len = 0u;
+    for (size_t i = 0u; i <= len; ++i) {
+        if (i == len || raw_path[i] == '/') {
+            const size_t seg_len = i - seg_start;
+            if (seg_len > 0u) {
+                if ((seg_len == 1u && raw_path[seg_start] == '.') ||
+                    (seg_len == 2u && raw_path[seg_start] == '.' && raw_path[seg_start + 1u] == '.')) {
+                    return 0;
+                }
+                last_seg_start = seg_start;
+                last_seg_len = seg_len;
+            }
+            seg_start = i + 1u;
+        }
+    }
+    if (last_seg_len == 0u || last_seg_len >= YUDI_FP_FTS_NAME_MAX) return 0;
+    memcpy(key_out, raw_path + last_seg_start, last_seg_len);
+    key_out[last_seg_len] = '\0';
+    if (!yudi_fp_fts_valid_name(key_out)) {
+        key_out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+/* Bounded virtual directory path validator for 0x000A mkdir/rmdir/testdir/free_size. */
+static inline int yudi_fp_fts_dir_path_valid(const char *raw_path, size_t raw_cap)
+{
+    if (!raw_path || raw_cap == 0u) return 0;
+    size_t len = 0u;
+    int nul_found = 0;
+    for (; len < raw_cap; ++len) {
+        const unsigned char c = (unsigned char)raw_path[len];
+        if (c == '\0') { nul_found = 1; break; }
+        if (c == '\\' || c < 0x20u || c > 0x7eu) return 0;
+    }
+    if (!nul_found || len == 0u) return 0;
+    size_t seg_start = 0u;
+    for (size_t i = 0u; i <= len; ++i) {
+        if (i == len || raw_path[i] == '/') {
+            const size_t seg_len = i - seg_start;
+            if ((seg_len == 1u && raw_path[seg_start] == '.') ||
+                (seg_len == 2u && raw_path[seg_start] == '.' && raw_path[seg_start + 1u] == '.')) {
+                return 0;
+            }
+            seg_start = i + 1u;
+        }
+    }
+    return 1;
+}
+
+typedef void *(*YudiFpAllocFn)(size_t bytes);
+typedef void (*YudiFpFreeFn)(void *ptr, size_t bytes);
+
+typedef struct {
+    char name[YUDI_FP_FTS_NAME_MAX];
+    uint8_t *data;
+    uint32_t size;
+    uint8_t used;
+    uint8_t dirty;
+} YudiFpFtsSlot;
+
+typedef struct {
+    uint8_t open;
+    uint8_t reserved[3];
+    uint32_t flags;
+    uint32_t pos;
+    char key[YUDI_FP_FTS_NAME_MAX];
+} YudiFpFsFd;
+
+typedef struct {
+    YudiFpFtsSlot slots[YUDI_FP_FTS_MAX_FILES];
+    YudiFpFsFd fds[YUDI_FP_FS_MAX_FDS];
+    uint32_t total_bytes;
+    uint32_t selected_idx;
+    uint32_t selected_off;
+    int32_t last_errno;
+    YudiFpAllocFn alloc_fn;
+    YudiFpFreeFn free_fn;
+} YudiFpFtsStore;
+
+static inline int yudi_fp_fts_find(const YudiFpFtsStore *st, const char *key)
+{
+    if (!st || !key || !key[0]) return -1;
+    for (unsigned i = 0u; i < YUDI_FP_FTS_MAX_FILES; ++i) {
+        if (st->slots[i].used && strncmp(st->slots[i].name, key, YUDI_FP_FTS_NAME_MAX) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+static inline int yudi_fp_fts_write_at(YudiFpFtsStore *st, const char *key,
+                                       uint32_t offset, const uint8_t *data, uint32_t len,
+                                       int truncate_first, uint8_t dirty)
+{
+    if (!st || !st->alloc_fn || !st->free_fn || !yudi_fp_fts_valid_name(key)) return YUDI_FP_FS_EINVAL;
+    if (offset > YUDI_FP_FTS_MAX_FILE_BYTES || len > YUDI_FP_FTS_MAX_FILE_BYTES - offset)
+        return YUDI_FP_FS_EINVAL;
+    if (len > 0u && !data) return YUDI_FP_FS_EINVAL;
+
+    int idx = yudi_fp_fts_find(st, key);
+    uint32_t old_size = 0u;
+    if (idx >= 0) {
+        old_size = st->slots[idx].size;
+    } else {
+        for (unsigned i = 0u; i < YUDI_FP_FTS_MAX_FILES; ++i) {
+            if (!st->slots[i].used) { idx = (int)i; break; }
+        }
+        if (idx < 0) return YUDI_FP_FS_ENOSPC;
+    }
+
+    const uint32_t end_off = offset + len;
+    const uint32_t new_size = truncate_first ? end_off : ((end_off > old_size) ? end_off : old_size);
+    if (new_size > YUDI_FP_FTS_MAX_TOTAL_BYTES ||
+        st->total_bytes - old_size > YUDI_FP_FTS_MAX_TOTAL_BYTES - new_size) {
+        return YUDI_FP_FS_ENOSPC;
+    }
+
+    YudiFpFtsSlot *slot = &st->slots[idx];
+    if (new_size == 0u) {
+        if (slot->data && slot->size > 0u) st->free_fn(slot->data, slot->size);
+        slot->data = NULL;
+        slot->size = 0u;
+    } else if (new_size != old_size || !slot->data || truncate_first) {
+        uint8_t *buf = (uint8_t *)st->alloc_fn(new_size);
+        if (!buf) return YUDI_FP_FS_ENOMEM;
+        memset(buf, 0, new_size);
+        if (!truncate_first && slot->data && old_size > 0u) {
+            const uint32_t keep = (old_size < new_size) ? old_size : new_size;
+            memcpy(buf, slot->data, keep);
+        }
+        if (len > 0u) memcpy(buf + offset, data, len);
+        if (slot->data && slot->size > 0u) st->free_fn(slot->data, slot->size);
+        slot->data = buf;
+        slot->size = new_size;
+    } else if (len > 0u) {
+        memcpy(slot->data + offset, data, len);
+    }
+
+    memset(slot->name, 0, sizeof(slot->name));
+    memcpy(slot->name, key, strlen(key));
+    slot->used = 1u;
+    slot->dirty = dirty;
+    st->total_bytes = st->total_bytes - old_size + new_size;
+    return 0;
+}
+
+static inline int yudi_fp_fts_remove(YudiFpFtsStore *st, const char *key)
+{
+    if (!st || !st->free_fn || !yudi_fp_fts_valid_name(key)) return YUDI_FP_FS_EINVAL;
+    const int idx = yudi_fp_fts_find(st, key);
+    if (idx < 0) return YUDI_FP_FS_ENOENT;
+    YudiFpFtsSlot *slot = &st->slots[idx];
+    if (slot->data && slot->size > 0u) st->free_fn(slot->data, slot->size);
+    st->total_bytes -= slot->size;
+    memset(slot, 0, sizeof(*slot));
+    return 0;
+}
+
+static inline int yudi_fp_fts_rename(YudiFpFtsStore *st, const char *old_key, const char *new_key)
+{
+    if (!st || !st->free_fn || !yudi_fp_fts_valid_name(old_key) || !yudi_fp_fts_valid_name(new_key))
+        return YUDI_FP_FS_EINVAL;
+    const int src_idx = yudi_fp_fts_find(st, old_key);
+    if (src_idx < 0) return YUDI_FP_FS_ENOENT;
+    if (strncmp(old_key, new_key, YUDI_FP_FTS_NAME_MAX) == 0) {
+        st->slots[src_idx].dirty = 1u;
+        return 0;
+    }
+    const int dst_idx = yudi_fp_fts_find(st, new_key);
+    if (dst_idx >= 0) {
+        YudiFpFtsSlot *dst = &st->slots[dst_idx];
+        if (dst->data && dst->size > 0u) st->free_fn(dst->data, dst->size);
+        st->total_bytes -= dst->size;
+        memset(dst, 0, sizeof(*dst));
+    }
+    YudiFpFtsSlot *src = &st->slots[src_idx];
+    memset(src->name, 0, sizeof(src->name));
+    memcpy(src->name, new_key, strlen(new_key));
+    src->dirty = 1u;
+    return 0;
+}
+
+static inline void yudi_fp_fts_destroy(YudiFpFtsStore *st)
+{
+    if (!st || !st->free_fn) return;
+    for (unsigned i = 0u; i < YUDI_FP_FTS_MAX_FILES; ++i) {
+        if (st->slots[i].used && st->slots[i].data && st->slots[i].size > 0u) {
+            st->free_fn(st->slots[i].data, st->slots[i].size);
+        }
+    }
+    memset(st->slots, 0, sizeof(st->slots));
+    memset(st->fds, 0, sizeof(st->fds));
+    st->total_bytes = 0u;
+}
+
+/* QTEE GPFILE_SERVICE (0x7000) in-place DMA request/response dispatcher. */
+static inline int yudi_fp_gpfile_dispatch(YudiFpFtsStore *st, uint8_t *buf, uint32_t buf_cap)
+{
+    if (!st || !buf || buf_cap < 1024u) return -1;
+    const uint32_t cmd = yudi_fp_get_le32(buf + 0);
+
+    if (cmd == YUDI_FP_GPFILE_CMD_CHECK_VERSION) {
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, YUDI_FP_GPFILE_VERSION);
+        yudi_fp_put_le32(buf + 8, 0u);
+        return 0;
+    }
+    if (cmd == YUDI_FP_GPFILE_CMD_READ_0 || cmd == YUDI_FP_GPFILE_CMD_READ_4 || cmd == YUDI_FP_GPFILE_CMD_READ_8) {
+        char key[YUDI_FP_FTS_NAME_MAX];
+        const uint32_t off = yudi_fp_get_le32(buf + 260);
+        const uint32_t len = yudi_fp_get_le32(buf + 264);
+        if (!yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, key)) {
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)YUDI_FP_FS_EINVAL);
+            yudi_fp_put_le32(buf + 8, 0u);
+            return 0;
+        }
+        const int idx = yudi_fp_fts_find(st, key);
+        if (idx < 0) {
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)YUDI_FP_FS_ENOENT);
+            yudi_fp_put_le32(buf + 8, 0u);
+            return 0;
+        }
+        const YudiFpFtsSlot *slot = &st->slots[idx];
+        /* CRITICAL: existing file at EOF (off >= slot->size) MUST return err=0, bytes_read=0. */
+        uint32_t n = 0u;
+        if (off < slot->size) {
+            const uint32_t avail = slot->size - off;
+            const uint32_t max_chunk = buf_cap - 12u;
+            n = len;
+            if (n > avail) n = avail;
+            if (n > max_chunk) n = max_chunk;
+            if (n > 0u && slot->data) memcpy(buf + 12, slot->data + off, n);
+        }
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, 0u);
+        yudi_fp_put_le32(buf + 8, n);
+        return 0;
+    }
+    if (cmd == YUDI_FP_GPFILE_CMD_WRITE_1 || cmd == YUDI_FP_GPFILE_CMD_WRITE_5 || cmd == YUDI_FP_GPFILE_CMD_WRITE_9) {
+        char key[YUDI_FP_FTS_NAME_MAX];
+        const uint32_t off = yudi_fp_get_le32(buf + 260);
+        const uint32_t len = yudi_fp_get_le32(buf + 264);
+        const uint32_t flags = yudi_fp_get_le32(buf + 268);
+        (void)flags;
+        if (len > buf_cap - 272u || !yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, key)) {
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)YUDI_FP_FS_EINVAL);
+            yudi_fp_put_le32(buf + 8, 0u);
+            return 0;
+        }
+        /* cmnlib64 qsee_fts_write_file always passes flags=0 even on chunk 0: truncate on off==0. */
+        const int trunc = (off == 0u) ? 1 : 0;
+        const int rc = yudi_fp_fts_write_at(st, key, off, buf + 272, len, trunc, 1u);
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (rc == 0) ? 0u : (uint32_t)rc);
+        yudi_fp_put_le32(buf + 8, (rc == 0) ? len : 0u);
+        return 0;
+    }
+    if (cmd == YUDI_FP_GPFILE_CMD_REMOVE_2 || cmd == YUDI_FP_GPFILE_CMD_REMOVE_6 || cmd == YUDI_FP_GPFILE_CMD_REMOVE_10) {
+        char key[YUDI_FP_FTS_NAME_MAX];
+        int rc = YUDI_FP_FS_EINVAL;
+        if (yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, key)) {
+            rc = yudi_fp_fts_remove(st, key);
+        }
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (rc == 0) ? 0u : (uint32_t)rc);
+        return 0;
+    }
+    if (cmd == YUDI_FP_GPFILE_CMD_RENAME_3 || cmd == YUDI_FP_GPFILE_CMD_RENAME_7 || cmd == YUDI_FP_GPFILE_CMD_RENAME_11) {
+        char old_key[YUDI_FP_FTS_NAME_MAX], new_key[YUDI_FP_FTS_NAME_MAX];
+        int rc = YUDI_FP_FS_EINVAL;
+        if (buf_cap >= 516u &&
+            yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, old_key) &&
+            yudi_fp_fts_path_to_key((const char *)(buf + 260), 256u, new_key)) {
+            rc = yudi_fp_fts_rename(st, old_key, new_key);
+        }
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (rc == 0) ? 0u : (uint32_t)rc);
+        return 0;
+    }
+    yudi_fp_put_le32(buf + 0, cmd);
+    yudi_fp_put_le32(buf + 4, (uint32_t)YUDI_FP_FS_EINVAL);
+    return -1;
+}
+
+/* QTEE FILE_SERVICE (0x000A) in-place DMA request/response dispatcher. */
+static inline int yudi_fp_fs_dispatch(YudiFpFtsStore *st, uint8_t *buf, uint32_t buf_cap)
+{
+    if (!st || !buf || buf_cap < 20016u) return -1;
+    const uint32_t cmd = yudi_fp_get_le32(buf + 0);
+
+    if (cmd == YUDI_FP_FS_CMD_OPEN || cmd == YUDI_FP_FS_CMD_CREAT) {
+        char key[YUDI_FP_FTS_NAME_MAX];
+        const uint32_t flags = (cmd == YUDI_FP_FS_CMD_CREAT)
+            ? (YUDI_FP_FS_O_CREAT | YUDI_FP_FS_O_TRUNC | 1u)
+            : yudi_fp_get_le32(buf + 260);
+        if (!yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, key)) {
+            st->last_errno = YUDI_FP_FS_EINVAL;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        int fd_slot = -1;
+        for (unsigned i = 0u; i < YUDI_FP_FS_MAX_FDS; ++i) {
+            if (!st->fds[i].open) { fd_slot = (int)i; break; }
+        }
+        if (fd_slot < 0) {
+            st->last_errno = YUDI_FP_FS_EMFILE;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        int idx = yudi_fp_fts_find(st, key);
+        if (idx < 0) {
+            if ((flags & YUDI_FP_FS_O_CREAT) == 0u) {
+                st->last_errno = YUDI_FP_FS_ENOENT;
+                yudi_fp_put_le32(buf + 0, cmd);
+                yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+                return 0;
+            }
+            const int wrc = yudi_fp_fts_write_at(st, key, 0u, NULL, 0u, 1, 1u);
+            if (wrc != 0) {
+                st->last_errno = wrc;
+                yudi_fp_put_le32(buf + 0, cmd);
+                yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+                return 0;
+            }
+        } else if ((flags & YUDI_FP_FS_O_TRUNC) != 0u) {
+            const int wrc = yudi_fp_fts_write_at(st, key, 0u, NULL, 0u, 1, 1u);
+            if (wrc != 0) {
+                st->last_errno = wrc;
+                yudi_fp_put_le32(buf + 0, cmd);
+                yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+                return 0;
+            }
+        }
+        YudiFpFsFd *f = &st->fds[fd_slot];
+        memset(f, 0, sizeof(*f));
+        f->open = 1u;
+        f->flags = flags;
+        f->pos = 0u;
+        memcpy(f->key, key, strlen(key));
+        st->last_errno = 0;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (uint32_t)(fd_slot + 1));
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_READ) {
+        const int32_t fd = (int32_t)yudi_fp_get_le32(buf + 4);
+        const uint32_t count = yudi_fp_get_le32(buf + 8);
+        if (fd < 1 || (uint32_t)fd > YUDI_FP_FS_MAX_FDS || !st->fds[fd - 1].open) {
+            st->last_errno = YUDI_FP_FS_EBADF;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 20004, (uint32_t)-1);
+            return 0;
+        }
+        YudiFpFsFd *f = &st->fds[fd - 1];
+        const int idx = yudi_fp_fts_find(st, f->key);
+        if (idx < 0) {
+            st->last_errno = YUDI_FP_FS_ENOENT;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 20004, (uint32_t)-1);
+            return 0;
+        }
+        const YudiFpFtsSlot *slot = &st->slots[idx];
+        uint32_t n = 0u;
+        if (f->pos < slot->size) {
+            const uint32_t avail = slot->size - f->pos;
+            n = count;
+            if (n > YUDI_FP_FS_MAX_IO_CHUNK) n = YUDI_FP_FS_MAX_IO_CHUNK;
+            if (n > avail) n = avail;
+            if (n > 0u && slot->data) memcpy(buf + 4, slot->data + f->pos, n);
+            f->pos += n;
+        }
+        st->last_errno = 0;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 20004, n);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_WRITE) {
+        const int32_t fd = (int32_t)yudi_fp_get_le32(buf + 4);
+        const uint32_t count = yudi_fp_get_le32(buf + 20008);
+        if (fd < 1 || (uint32_t)fd > YUDI_FP_FS_MAX_FDS || !st->fds[fd - 1].open) {
+            st->last_errno = YUDI_FP_FS_EBADF;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        if (count > YUDI_FP_FS_MAX_IO_CHUNK) {
+            st->last_errno = YUDI_FP_FS_EINVAL;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        YudiFpFsFd *f = &st->fds[fd - 1];
+        const int idx = yudi_fp_fts_find(st, f->key);
+        if (idx < 0) {
+            st->last_errno = YUDI_FP_FS_ENOENT;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        uint32_t off = (f->flags & YUDI_FP_FS_O_APPEND) ? st->slots[idx].size : f->pos;
+        const int wrc = yudi_fp_fts_write_at(st, f->key, off, buf + 8, count, 0, 1u);
+        if (wrc != 0) {
+            st->last_errno = wrc;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        f->pos = off + count;
+        st->last_errno = 0;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, count);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_CLOSE) {
+        const int32_t fd = (int32_t)yudi_fp_get_le32(buf + 4);
+        if (fd < 1 || (uint32_t)fd > YUDI_FP_FS_MAX_FDS || !st->fds[fd - 1].open) {
+            st->last_errno = YUDI_FP_FS_EBADF;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        memset(&st->fds[fd - 1], 0, sizeof(st->fds[fd - 1]));
+        st->last_errno = 0;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, 0u);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_LSEEK) {
+        const int32_t fd = (int32_t)yudi_fp_get_le32(buf + 4);
+        const int32_t offset = (int32_t)yudi_fp_get_le32(buf + 8);
+        const int32_t whence = (int32_t)yudi_fp_get_le32(buf + 12);
+        if (fd < 1 || (uint32_t)fd > YUDI_FP_FS_MAX_FDS || !st->fds[fd - 1].open) {
+            st->last_errno = YUDI_FP_FS_EBADF;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        YudiFpFsFd *f = &st->fds[fd - 1];
+        const int idx = yudi_fp_fts_find(st, f->key);
+        if (idx < 0) {
+            st->last_errno = YUDI_FP_FS_ENOENT;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        int64_t base = 0;
+        if (whence == YUDI_FP_FS_SEEK_SET) base = 0;
+        else if (whence == YUDI_FP_FS_SEEK_CUR) base = (int64_t)f->pos;
+        else if (whence == YUDI_FP_FS_SEEK_END) base = (int64_t)st->slots[idx].size;
+        else {
+            st->last_errno = YUDI_FP_FS_EINVAL;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        const int64_t next = base + (int64_t)offset;
+        if (next < 0 || next > (int64_t)YUDI_FP_FTS_MAX_FILE_BYTES) {
+            st->last_errno = YUDI_FP_FS_EINVAL;
+            yudi_fp_put_le32(buf + 0, cmd);
+            yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+            return 0;
+        }
+        f->pos = (uint32_t)next;
+        st->last_errno = 0;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, f->pos);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_UNLINK || cmd == YUDI_FP_FS_CMD_REMOVE) {
+        char key[YUDI_FP_FTS_NAME_MAX];
+        int rc = YUDI_FP_FS_EINVAL;
+        if (yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, key)) {
+            rc = yudi_fp_fts_remove(st, key);
+        }
+        st->last_errno = rc;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (rc == 0) ? 0u : (uint32_t)-1);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_RMDIR || cmd == YUDI_FP_FS_CMD_MKDIR || cmd == YUDI_FP_FS_CMD_TESTDIR) {
+        const int ok = yudi_fp_fts_dir_path_valid((const char *)(buf + 4), 256u);
+        st->last_errno = ok ? 0 : YUDI_FP_FS_EINVAL;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, ok ? 0u : (uint32_t)-1);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_FSYNC) {
+        const int32_t fd = (int32_t)yudi_fp_get_le32(buf + 4);
+        const int ok = (fd >= 1 && (uint32_t)fd <= YUDI_FP_FS_MAX_FDS && st->fds[fd - 1].open);
+        st->last_errno = ok ? 0 : YUDI_FP_FS_EBADF;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, ok ? 0u : (uint32_t)-1);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_FRENAME) {
+        char old_key[YUDI_FP_FTS_NAME_MAX], new_key[YUDI_FP_FTS_NAME_MAX];
+        int rc = YUDI_FP_FS_EINVAL;
+        if (yudi_fp_fts_path_to_key((const char *)(buf + 4), 256u, old_key) &&
+            yudi_fp_fts_path_to_key((const char *)(buf + 260), 256u, new_key)) {
+            rc = yudi_fp_fts_rename(st, old_key, new_key);
+        }
+        st->last_errno = rc;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (rc == 0) ? 0u : (uint32_t)-1);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_FREE_SIZE) {
+        const int ok = yudi_fp_fts_dir_path_valid((const char *)(buf + 4), 256u);
+        const uint64_t avail = ok
+            ? ((st->total_bytes < YUDI_FP_FTS_MAX_TOTAL_BYTES)
+                   ? (uint64_t)(YUDI_FP_FTS_MAX_TOTAL_BYTES - st->total_bytes) : 0ULL)
+            : 0ULL;
+        st->last_errno = ok ? 0 : YUDI_FP_FS_EINVAL;
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le64(buf + 4, avail);
+        yudi_fp_put_le32(buf + 12, ok ? 0u : (uint32_t)-1);
+        return 0;
+    }
+    if (cmd == YUDI_FP_FS_CMD_GET_ERRNO) {
+        yudi_fp_put_le32(buf + 0, cmd);
+        yudi_fp_put_le32(buf + 4, (uint32_t)st->last_errno);
+        return 0;
+    }
+    st->last_errno = YUDI_FP_FS_EINVAL;
+    yudi_fp_put_le32(buf + 0, cmd);
+    yudi_fp_put_le32(buf + 4, (uint32_t)-1);
+    return -1;
 }
 
 static inline int yudi_fp_ctl_parse_req(const uint8_t *hdr, size_t frame_len,

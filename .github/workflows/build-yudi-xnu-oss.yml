@@ -6,18 +6,25 @@ on:
       core_ref:
         description: UniXNU core branch or commit
         type: string
-        default: main
+        default: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+      page_size:
+        description: Kernel CPU page size (16k hybrid or 4k)
+        type: choice
+        options:
+          - 16k
+          - 4k
+        default: 16k
       enable_cache:
         description: Use GitHub Actions cache for XNU feeds and build tree
         type: boolean
         default: true
       runner:
-        description: Runner label (self-hosted or macos-26)
+        description: Runner label (macos-26 or self-hosted)
         type: choice
         options:
-          - self-hosted
           - macos-26
-        default: self-hosted
+          - self-hosted
+        default: macos-26
 
 permissions:
   contents: read
@@ -59,12 +66,35 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 300
     env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      UNIXNU_IPSW_JOBS: 16
-      UNIXNU_XNU_TARGET: macosx
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      UNIXNU_IPSW_JOBS: "16"
+      UNIXNU_XNU_TARGET: "macosx"
       YUDI_PLACEHOLDER_FW: "1"
       GITHUB_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ github.token }}
+      LC_ALL: C
+      LANG: C
+      LC_TIME: C
+      TZ: UTC
     steps:
+      - name: Configure page-size build variables
+        run: |
+          set -euo pipefail
+          PAGE_MODE="${{ inputs.page_size }}"
+          if [ "$PAGE_MODE" = "16k" ]; then
+            DEFCONFIG_NAME="yudi_macos27_16k_defconfig"
+            OUT_SUBDIR="yudi_macos27_16k"
+            HAL_PAGESIZE="16384"
+          else
+            DEFCONFIG_NAME="yudi_macos27_defconfig"
+            OUT_SUBDIR="yudi_macos27"
+            HAL_PAGESIZE="4096"
+          fi
+          echo "YUDI_PAGE_MODE=$PAGE_MODE" >> "$GITHUB_ENV"
+          echo "YUDI_DEFCONFIG=$DEFCONFIG_NAME" >> "$GITHUB_ENV"
+          echo "YUDI_OUT_SUBDIR=$OUT_SUBDIR" >> "$GITHUB_ENV"
+          echo "YUDI_HAL_PAGESIZE=$HAL_PAGESIZE" >> "$GITHUB_ENV"
+
       - name: Checkout yudi-port-lab
         uses: actions/checkout@v4
         with:
@@ -85,6 +115,83 @@ jobs:
           ref: 632d260efe314b07a481d260367b4d4984a2c4b2
           path: UniXNU-sheng
 
+      - name: Checkout TurnipMetal (pinned v1.0.1)
+        uses: actions/checkout@v4
+        with:
+          repository: yzddmr6/TurnipMetal
+          ref: 20f51840c8c2849e208c6e60def9065c5ec51d14
+          path: TurnipMetal
+
+      - name: Checkout QcomCamera cache (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcomCamera
+          ref: e84684dd850a3c9e4bd5dd3c1ed680af861c92af
+          path: .cache-qcom-camera
+
+      - name: Checkout QcomIris cache (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/QcomIris
+          ref: 3944d594347d39c4723e6fb41ac37018483e13e5
+          path: .cache-qcom-iris
+
+      - name: Pin GopFramebuffer & Adreno740 and populate driver caches
+        run: |
+          set -euo pipefail
+          GOP_SHA="526b52c107b3ed530683c0ae14dde0e400f4d24b"
+          ADRENO_SHA="9bf9160945029173f2c64a688f8caed8d74927c5"
+          if ! git -C UniXNU/drivers/GopFramebuffer cat-file -e "${GOP_SHA}^{commit}" 2>/dev/null; then
+            git -C UniXNU/drivers/GopFramebuffer fetch --depth 1 origin "$GOP_SHA" || git -C UniXNU/drivers/GopFramebuffer fetch origin main
+          fi
+          git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
+          # Mark tracked file locally modified so unixnu/feeds.py preserves our 526b52c pin.
+          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+
+          if ! git -C UniXNU/drivers/Adreno740 cat-file -e "${ADRENO_SHA}^{commit}" 2>/dev/null; then
+            git -C UniXNU/drivers/Adreno740 fetch --depth 1 origin "$ADRENO_SHA" || git -C UniXNU/drivers/Adreno740 fetch origin main
+          fi
+          git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
+          echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
+          echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
+
+          # Populate UniXNU-sheng driver submodules + btqca Linux sources
+          for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth; do
+            git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
+          done
+          mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
+          for f in btqca.c btqca.h; do
+            if [ ! -s "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" ]; then
+              curl -fsSL --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" \
+                "https://api.github.com/repos/ianchb/sm8550-mainline/contents/drivers/bluetooth/$f?ref=1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c"
+            fi
+          done
+
+          # Populate QcomIris pinned Linux v7.3.3 headers/sources
+          mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
+          for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
+            if [ ! -s ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" ]; then
+              curl -fsSL --max-time 30 --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" \
+                "https://api.github.com/repos/torvalds/linux/contents/drivers/media/platform/qcom/iris/$f?ref=d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
+            fi
+          done
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+          test -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+
+          # Linux v7.0 ath11k + mhi + qcom + include sparse checkout
+          if [ ! -d linux-ath11k/.git ]; then
+            git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
+          fi
+          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ] || [ ! -f linux-ath11k/drivers/soc/qcom/qmi_interface.c ] || [ ! -f linux-ath11k/lib/rbtree.c ]; then
+            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
+          fi
+
       - name: Install macOS kernel build dependencies
         run: |
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
@@ -101,7 +208,8 @@ jobs:
           fi
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           export DEVELOPER_DIR="$XCODE_DEV"
-          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           NEED_BREW=""
           for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd; do
@@ -111,7 +219,6 @@ jobs:
             brew install $NEED_BREW
           fi
           echo 'Skipping ipsw install (open-source --skip-prelink mode)'
-          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun clang --version
@@ -126,61 +233,143 @@ jobs:
               subprocess.check_output(["xcodebuild", "-version"])
               + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
           )
-          key = "yudi-macos27-xnu12377-oss-v1-" + hashlib.sha256(version).hexdigest()[:16]
+          page_mode = os.environ["YUDI_PAGE_MODE"]
+          key = f"yudi-macos27-xnu12377-oss-{page_mode}-v2-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
               out.write(f"key={key}\n")
           PY
 
       - name: Restore feeds and kernel build cache
         id: build-cache
+        if: inputs.enable_cache
         uses: actions/cache/restore@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
           path: |
             UniXNU/out/feeds
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
+            UniXNU/out/.yudi_xnu_cfg_stamp_${{ env.YUDI_OUT_SUBDIR }}
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/build/xnu
 
-      - name: Stage yudi macOS 27.3 (26C5035r) device definition
+      - name: Smoke-build yudi-biometricd and stage yudi device definition
         run: |
           set -euo pipefail
-          git -C UniXNU-sheng submodule update --init --depth 1 drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi
-          if [ ! -d linux-ath11k/.git ]; then
-            git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
-          fi
-          if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ] || [ ! -f linux-ath11k/drivers/soc/qcom/qmi_interface.c ] || [ ! -f linux-ath11k/lib/rbtree.c ]; then
-            git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
-          fi
-          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD"
+          UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 yudi-port-lab/scripts/build-yudi-fingerprint-app.py /tmp/yudi-biometricd-ci
+          rm -rf /tmp/yudi-biometricd-ci
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD" --page-size "$YUDI_PAGE_MODE" --turnip-dir "$PWD/TurnipMetal"
 
-      - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
+          XNU_CFG_STAMP_FILE="UniXNU/out/.yudi_xnu_cfg_stamp_${YUDI_OUT_SUBDIR}"
+          NEW_XNU_CFG_STAMP=$(python3 - <<'PYSTAMP'
+          import hashlib
+          from pathlib import Path
+          h = hashlib.sha256()
+          for pat in sorted(Path("yudi-port-lab/patches/xnu-12377").glob("*.patch")):
+              h.update(pat.name.encode())
+              h.update(pat.read_bytes())
+          for p in (
+              Path("yudi-port-lab/scripts/stage_yudi_device.py"),
+              Path("UniXNU/profiles/os/macos-27.3-26C5035r/patches/xnu/series"),
+          ):
+              if p.is_file():
+                  h.update(p.name.encode())
+                  h.update(p.read_bytes())
+          print(h.hexdigest()[:24])
+          PYSTAMP
+          )
+          XNU_BUILD_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/${YUDI_OUT_SUBDIR}/tree/build/xnu"
+          if [ ! -f "$XNU_CFG_STAMP_FILE" ] || [ "$(cat "$XNU_CFG_STAMP_FILE" 2>/dev/null || true)" != "$NEW_XNU_CFG_STAMP" ]; then
+            echo "XNU patch/config ABI stamp changed -> auto-cleaning $XNU_BUILD_DIR..."
+            rm -rf "$XNU_BUILD_DIR"
+          fi
+          mkdir -p UniXNU/out
+          printf '%s\n' "$NEW_XNU_CFG_STAMP" > "$XNU_CFG_STAMP_FILE"
+
+      - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r kernel feeds
         working-directory: UniXNU
         run: |
           set -euo pipefail
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
-          ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
-          ./unixnu fetch --os macos-27
+          ./unixnu defconfig "$YUDI_DEFCONFIG" -D ../yudi-device --os macos-27
+
+          # Fast-seed apple-oss-distributions/xnu (ac9718fb1af6) from ci-artifacts bundle if present
+          XNU_DIR="out/feeds/xnu-3199e8bc"
+          XNU_SHA="ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+          if [ "$(git -C "$XNU_DIR" rev-parse HEAD 2>/dev/null || true)" != "$XNU_SHA" ]; then
+            BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/xnu-12377.121.6.bundle"
+            rm -f /tmp/xnu-12377.121.6.bundle
+            if gh release download ci-artifacts --repo "${GITHUB_REPOSITORY}" --pattern "xnu-12377.121.6.bundle" --dir /tmp --clobber 2>/dev/null || \
+               curl -fsSL --connect-timeout 10 --max-time 60 "$BUNDLE_URL" -o /tmp/xnu-12377.121.6.bundle; then
+              if [ -s /tmp/xnu-12377.121.6.bundle ]; then
+                rm -rf "$XNU_DIR"
+                mkdir -p "$(dirname "$XNU_DIR")"
+                git clone /tmp/xnu-12377.121.6.bundle "$XNU_DIR"
+                git -C "$XNU_DIR" remote set-url origin https://github.com/apple-oss-distributions/xnu.git
+                git -C "$XNU_DIR" checkout --detach "$XNU_SHA"
+                echo "Seeded $XNU_DIR @ $(git -C "$XNU_DIR" rev-parse --short HEAD)"
+              fi
+            fi
+            rm -f /tmp/xnu-12377.121.6.bundle
+          fi
+          if [ "$(git -C out/feeds/corecrypto-2023-c0651bae rev-parse HEAD 2>/dev/null || true)" != "11fba65b12d8830630e248dfa8344caf8b065f26" ]; then
+            SMALL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/oss-feeds-small.tar.gz"
+            rm -f /tmp/oss-feeds-small.tar.gz
+            if gh release download ci-artifacts --repo "${GITHUB_REPOSITORY}" --pattern "oss-feeds-small.tar.gz" --dir /tmp --clobber 2>/dev/null || \
+               curl -fsSL --connect-timeout 10 --max-time 60 "$SMALL_URL" -o /tmp/oss-feeds-small.tar.gz; then
+              if [ -s /tmp/oss-feeds-small.tar.gz ]; then
+                mkdir -p out/feeds
+                tar -xzf /tmp/oss-feeds-small.tar.gz -C out/feeds
+                echo "Seeded small OSS feeds into out/feeds/"
+              fi
+            fi
+            rm -f /tmp/oss-feeds-small.tar.gz
+          fi
+
+          KERNEL_FEEDS="xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs"
+          ./unixnu fetch --os macos-27 $KERNEL_FEEDS
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
 
       - name: Compile open-source XNU 12377.121.6 kernel (--skip-prelink)
         id: build-kernel
         working-directory: UniXNU
         run: |
+          set -euo pipefail
+          find "out/yudi/macos-27.3-26C5035r/${YUDI_OUT_SUBDIR}/tree/build/xnu" \( -name "version.c" -o -name "version.o" -o -name "vers.c" -o -name "vers.o" \) -delete 2>/dev/null || true
           ./unixnu build kernel --os macos-27 --skip-prelink
 
-      - name: Stage open-source unprelinked XNU artifacts (zero Apple/vendor blobs)
+      - name: Verify Mach-O __DATA hole gate and stage unprelinked XNU artifacts
         if: always()
         run: |
+          set -euo pipefail
           mkdir -p artifacts
-          OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27"
+          OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/${YUDI_OUT_SUBDIR}"
           if [ -d "$OUT_DIR" ]; then
             find "$OUT_DIR" -maxdepth 6 \( -name "mach.development.bcm2837.unstripped.noctf" -o -name "xnu-inputs.json" \) -type f -print0 \
               | xargs -0 -I{} cp -v "{}" artifacts/ || true
             (cd artifacts && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
             ls -lh artifacts/
+          fi
+          if [ "${{ steps.build-kernel.outcome }}" = "success" ]; then
+            python3 - <<'PYDATA'
+          import pathlib, struct
+          kb = pathlib.Path("artifacts/mach.development.bcm2837.unstripped.noctf").read_bytes()
+          ncmds = struct.unpack_from("<I", kb, 16)[0]
+          off = 32
+          data_sz = 0
+          for _ in range(ncmds):
+              cmd, csz = struct.unpack_from("<II", kb, off)
+              if cmd == 0x19 and kb[off + 8 : off + 24].split(b"\x00", 1)[0] == b"__DATA":
+                  data_sz = struct.unpack_from("<Q", kb, off + 32)[0]
+              off += csz
+          print(f"Unprelinked __DATA vmsize = {data_sz:#x} ({data_sz / 1048576:.3f} MiB)")
+          assert 0 < data_sz <= 0x280000, f"LETHAL: unprelinked __DATA {data_sz:#x} > 0x280000 (spills into __NATIVE_DATA!)"
+          assert b"uefi-watchdog=0" in kb, "Missing uefi-watchdog=0 in PE_builtin_boot_args"
+          assert b"('options')" in kb, "FATAL: ArmDTPlatform::excludeList() missing ('options') in unprelinked kernel"
+          assert b"GPFILE listener (0x7000) registered" in kb, "Missing GPFILE 0x7000 listener in unprelinked kernel"
+          assert b"FILE_SERVICE listener (0x000A) registered" in kb, "Missing FILE_SERVICE 0x000A listener in unprelinked kernel"
+          PYDATA
           fi
 
       - name: Upload open-source unprelinked XNU artifact
@@ -197,18 +386,19 @@ jobs:
         with:
           name: yudi-xnu-build-logs
           path: |
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/logs/*.log
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/logs/*.log
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/xnu-inputs.json
           retention-days: 3
 
       - name: Save feeds and kernel build cache
-        if: always() && steps.build-kernel.outcome == 'success'
+        if: always() && inputs.enable_cache && steps.build-kernel.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/xnu-inputs.json
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/xnu-work
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/.cache/fakeroot
-            UniXNU/out/yudi/macos-27.3-26C5035r/yudi_macos27/tree/build/xnu
+            UniXNU/out/.yudi_xnu_cfg_stamp_${{ env.YUDI_OUT_SUBDIR }}
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/build/xnu

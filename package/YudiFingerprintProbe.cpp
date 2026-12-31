@@ -9,7 +9,7 @@
 //     stock signed modem:gfyudi (5,799,544 B) from UFS modem_a FAT with a
 //     transient 6.25 MiB LOAD_BUF DMA buffer (immediately SHM_DELETE'd + freed)
 //     and a permanent strict-<4 GiB 384 KiB qseeCmd DMA buffer,
-//   - UFS RPMB (0x2000) & GPFS/FTS (0x5000) CBO listeners,
+//   - UFS RPMB (0x2000), GPFILE (0x7000) & FILE_SERVICE (0x000A) CBO listeners,
 //   - /arm-io/mesa publication (opt-out via fingerprint-mesa=0),
 //   - privileged org.unixnu.fingerprint kern_ctl and one-shot ACM_MATCH / BIO_UNLOCKED.
 //
@@ -63,12 +63,15 @@ constexpr uint32_t kFpFtsBufAlloc = 64u * 1024u;
 constexpr uint32_t kFpRpmbMemId = QTEE_OBJ_NS_BIT | 0x201u;
 constexpr uint32_t kFpRpmbCboId = QTEE_OBJ_NS_BIT | 0x202u;
 constexpr uint32_t kFpRpmbMapId = QTEE_OBJ_NS_BIT | 0x203u;
-constexpr uint32_t kFpFtsMemId  = QTEE_OBJ_NS_BIT | 0x204u;
-constexpr uint32_t kFpFtsCboId  = QTEE_OBJ_NS_BIT | 0x205u;
-constexpr uint32_t kFpFtsMapId  = QTEE_OBJ_NS_BIT | 0x206u;
+constexpr uint32_t kFpGpfsMemId = QTEE_OBJ_NS_BIT | 0x204u;
+constexpr uint32_t kFpGpfsCboId = QTEE_OBJ_NS_BIT | 0x205u;
+constexpr uint32_t kFpGpfsMapId = QTEE_OBJ_NS_BIT | 0x206u;
 constexpr uint32_t kFpCredCboId = QTEE_OBJ_NS_BIT | 0x207u;
 constexpr uint32_t kFpCmdMemId  = QTEE_OBJ_NS_BIT | 0x208u;
 constexpr uint32_t kFpCmdMapId  = QTEE_OBJ_NS_BIT | 0x209u;
+constexpr uint32_t kFpFsMemId   = QTEE_OBJ_NS_BIT | 0x20au;
+constexpr uint32_t kFpFsCboId   = QTEE_OBJ_NS_BIT | 0x20bu;
+constexpr uint32_t kFpFsMapId   = QTEE_OBJ_NS_BIT | 0x20cu;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
@@ -252,13 +255,8 @@ struct ScopedIoData {
     ScopedIoData &operator=(const ScopedIoData &) = delete;
 };
 
-struct FtsSlot {
-    char name[YUDI_FP_FTS_NAME_MAX];
-    uint8_t *data;
-    uint32_t size;
-    uint8_t used;
-    uint8_t dirty;
-};
+void *fpFtsAlloc(size_t sz) { return IOMallocData(sz); }
+void fpFtsFree(void *ptr, size_t sz) { if (ptr && sz) IOFreeData(ptr, sz); }
 
 struct AcmMatchSlot {
     uint32_t valid;
@@ -284,12 +282,14 @@ struct FpRuntime {
     DmaBuf qseeOut;
     DmaBuf qseeCmd;
     DmaBuf rpmbBuf;
-    DmaBuf ftsBuf;
+    DmaBuf gpfsBuf;
+    DmaBuf fsBuf;
     uint8_t *rpmbScratch;
     bool shmEnabled;
     bool rpmbRegistered;
     bool rpmbInited;
-    bool ftsRegistered;
+    bool gpfsRegistered;
+    bool fsRegistered;
     uint32_t rpmbSectors;
     uint32_t rpmbRelWr;
     uint32_t clientEnv;
@@ -297,9 +297,7 @@ struct FpRuntime {
     uint32_t appLoader;
     uint32_t appController;
     uint32_t cmdToken;
-    uint32_t ftsTotalBytes;
-    uint32_t ftsSelectedIdx;
-    FtsSlot ftsFiles[YUDI_FP_FTS_MAX_FILES];
+    YudiFpFtsStore fts;
     AcmMatchSlot acm;
     uint32_t bioUnlocked;
     uint64_t bioUnlockedMs;
@@ -604,74 +602,21 @@ int fpHandleRpmbDispatch(FpRuntime *rt) {
     return 0;
 }
 
-/* ---- Bounded heap FTS/GPFS object store (service 0x5000) ---- */
-int ftsFindSlot(FpRuntime *rt, const char *name) {
-    for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-        if (rt->ftsFiles[i].used && strncmp(rt->ftsFiles[i].name, name, YUDI_FP_FTS_NAME_MAX) == 0)
-            return static_cast<int>(i);
-    }
-    return -1;
+/* ---- QTEE storage listeners: GPFILE (0x7000) & FILE_SERVICE (0x000A) ---- */
+int fpHandleGpfileDispatch(FpRuntime *rt) {
+    if (!rt->gpfsBuf.va) return -1;
+    flushRange(rt->gpfsBuf.va, kFpFtsBufAlloc);
+    const int rc = yudi_fp_gpfile_dispatch(&rt->fts, static_cast<uint8_t *>(rt->gpfsBuf.va), kFpFtsBufAlloc);
+    flushRange(rt->gpfsBuf.va, kFpFtsBufAlloc);
+    return rc;
 }
 
-int ftsPutLocked(FpRuntime *rt, const char *name, const uint8_t *data, uint32_t size, uint8_t dirty) {
-    if (!yudi_fp_fts_valid_name(name) || size > YUDI_FP_FTS_MAX_FILE_BYTES) return EINVAL;
-    if (size && !data) return EINVAL;
-    int idx = ftsFindSlot(rt, name);
-    uint32_t oldSize = 0;
-    if (idx >= 0) {
-        oldSize = rt->ftsFiles[idx].size;
-    } else {
-        for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-            if (!rt->ftsFiles[i].used) { idx = static_cast<int>(i); break; }
-        }
-        if (idx < 0) return ENOSPC;
-    }
-    const uint32_t nextTotal = rt->ftsTotalBytes - oldSize + size;
-    if (nextTotal > YUDI_FP_FTS_MAX_TOTAL_BYTES) return ENOSPC;
-    uint8_t *copy = nullptr;
-    if (size > 0) {
-        copy = static_cast<uint8_t *>(IOMallocData(size));
-        if (!copy) return ENOMEM;
-        memcpy(copy, data, size);
-    }
-    if (rt->ftsFiles[idx].data && rt->ftsFiles[idx].size) {
-        IOFreeData(rt->ftsFiles[idx].data, rt->ftsFiles[idx].size);
-    }
-    memset(rt->ftsFiles[idx].name, 0, sizeof(rt->ftsFiles[idx].name));
-    strlcpy(rt->ftsFiles[idx].name, name, sizeof(rt->ftsFiles[idx].name));
-    rt->ftsFiles[idx].data = copy;
-    rt->ftsFiles[idx].size = size;
-    rt->ftsFiles[idx].used = 1u;
-    rt->ftsFiles[idx].dirty = dirty;
-    rt->ftsTotalBytes = nextTotal;
-    return 0;
-}
-
-int ftsRemoveLocked(FpRuntime *rt, const char *name) {
-    int idx = ftsFindSlot(rt, name);
-    if (idx < 0) return ENOENT;
-    if (rt->ftsFiles[idx].data && rt->ftsFiles[idx].size) {
-        IOFreeData(rt->ftsFiles[idx].data, rt->ftsFiles[idx].size);
-    }
-    rt->ftsTotalBytes -= rt->ftsFiles[idx].size;
-    memset(&rt->ftsFiles[idx], 0, sizeof(rt->ftsFiles[idx]));
-    return 0;
-}
-
-int fpHandleFtsDispatch(FpRuntime *rt) {
-    if (!rt->ftsBuf.va) return -1;
-    flushRange(rt->ftsBuf.va, kFpFtsBufAlloc);
-    const uint8_t *raw = static_cast<const uint8_t *>(rt->ftsBuf.va);
-    const uint32_t w0 = yudi_fp_get_le32(raw + 0);
-    const uint32_t w1 = yudi_fp_get_le32(raw + 4);
-    const uint32_t w2 = yudi_fp_get_le32(raw + 8);
-    const uint32_t w3 = yudi_fp_get_le32(raw + 12);
-    IOLog("[yudi-fp] GPFS/FTS 0x5000 request w0=0x%x w1=0x%x w2=0x%x w3=0x%x\n", w0, w1, w2, w3);
-    /* Diagnostic fail-closed until live SM8475 GPFS wire opcodes are confirmed on 400eef14. */
-    uint8_t *out = static_cast<uint8_t *>(rt->ftsBuf.va);
-    yudi_fp_put_le32(out + 4, static_cast<uint32_t>(-1));
-    flushRange(rt->ftsBuf.va, kFpFtsBufAlloc);
-    return -1;
+int fpHandleFsDispatch(FpRuntime *rt) {
+    if (!rt->fsBuf.va) return -1;
+    flushRange(rt->fsBuf.va, kFpFtsBufAlloc);
+    const int rc = yudi_fp_fs_dispatch(&rt->fts, static_cast<uint8_t *>(rt->fsBuf.va), kFpFtsBufAlloc);
+    flushRange(rt->fsBuf.va, kFpFtsBufAlloc);
+    return rc;
 }
 
 /* ---- QTEE SMCInvoke transport ---- */
@@ -727,12 +672,19 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
                     cb->args[cNib].b.size = sizeof(info);
                     cb->args[cNib + cNob + cNio].o = kFpRpmbMapId;
                     res = QTEE_MSG_OK;
-                } else if (memObj == kFpFtsMemId && rt->ftsBuf.pa && off <= rt->qseeOut.size &&
+                } else if (memObj == kFpGpfsMemId && rt->gpfsBuf.pa && off <= rt->qseeOut.size &&
                            sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
-                    qtee_mapping_info info{rt->ftsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
+                    qtee_mapping_info info{rt->gpfsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
                     memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
                     cb->args[cNib].b.size = sizeof(info);
-                    cb->args[cNib + cNob + cNio].o = kFpFtsMapId;
+                    cb->args[cNib + cNob + cNio].o = kFpGpfsMapId;
+                    res = QTEE_MSG_OK;
+                } else if (memObj == kFpFsMemId && rt->fsBuf.pa && off <= rt->qseeOut.size &&
+                           sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
+                    qtee_mapping_info info{rt->fsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpFsMapId;
                     res = QTEE_MSG_OK;
                 } else if (memObj == kFpCmdMemId && rt->qseeCmd.pa && rt->qseeCmd.size &&
                            off <= rt->qseeOut.size &&
@@ -754,9 +706,11 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
                 memcpy(&ms, static_cast<const uint8_t *>(rt->qseeOut.va) + off, 4);
             if (ms > 1000u) ms = 1000u;
             IOSleep(ms); res = QTEE_MSG_OK;
-        } else if (cb->cxt == kFpRpmbCboId || cb->cxt == kFpFtsCboId) {
+        } else if (cb->cxt == kFpRpmbCboId || cb->cxt == kFpGpfsCboId || cb->cxt == kFpFsCboId) {
             if (cbOp == QTEE_CBO_OP_REQUEST) {
-                const int drc = (cb->cxt == kFpRpmbCboId) ? fpHandleRpmbDispatch(rt) : fpHandleFtsDispatch(rt);
+                const int drc = (cb->cxt == kFpRpmbCboId) ? fpHandleRpmbDispatch(rt)
+                              : (cb->cxt == kFpGpfsCboId) ? fpHandleGpfileDispatch(rt)
+                                                          : fpHandleFsDispatch(rt);
                 for (unsigned i = 0; i < cNob; ++i) {
                     const uint32_t off = cb->args[cNib + i].b.offset, sz = cb->args[cNib + i].b.size;
                     if (off <= rt->qseeOut.size && sz <= rt->qseeOut.size - off && sz)
@@ -869,23 +823,40 @@ void fpRegisterListeners(FpRuntime *rt) {
         }
     }
 
-    /* GPFS/FTS listener (0x5000) */
-    if (!rt->ftsRegistered) {
-        if (rt->ftsBuf.va || allocDma(rt->ftsBuf, kFpFtsBufAlloc)) {
+    /* GPFILE listener (0x7000) */
+    if (!rt->gpfsRegistered) {
+        if (rt->gpfsBuf.va || allocDma(rt->gpfsBuf, kFpFtsBufAlloc)) {
             int32_t shmErr = 0;
-            if (!rt->shmEnabled || rt->ftsBuf.hasShm || registerShm(rt->ftsBuf, shmErr)) {
-                const uint32_t svc = YUDI_FP_FTS_SERVICE_ID;
+            if (!rt->shmEnabled || rt->gpfsBuf.hasShm || registerShm(rt->gpfsBuf, shmErr)) {
+                const uint32_t svc = YUDI_FP_GPFILE_SERVICE_ID;
                 const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
-                const uint32_t io[2] = {kFpFtsCboId, kFpFtsMemId};
+                const uint32_t io[2] = {kFpGpfsCboId, kFpGpfsMemId};
                 if (qseeInvoke(rt, rt->regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
                                io, 2, nullptr, 0) == 0) {
-                    rt->ftsRegistered = true;
-                    IOLog("[yudi-fp] GPFS/FTS listener (0x5000) registered\n");
+                    rt->gpfsRegistered = true;
+                    IOLog("[yudi-fp] GPFILE listener (0x7000) registered\n");
                 }
             }
         }
     }
-    if (rt->rpmbRegistered || rt->ftsRegistered) {
+
+    /* FILE_SERVICE listener (0x000A) */
+    if (!rt->fsRegistered) {
+        if (rt->fsBuf.va || allocDma(rt->fsBuf, kFpFtsBufAlloc)) {
+            int32_t shmErr = 0;
+            if (!rt->shmEnabled || rt->fsBuf.hasShm || registerShm(rt->fsBuf, shmErr)) {
+                const uint32_t svc = YUDI_FP_FILE_SERVICE_ID;
+                const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
+                const uint32_t io[2] = {kFpFsCboId, kFpFsMemId};
+                if (qseeInvoke(rt, rt->regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
+                               io, 2, nullptr, 0) == 0) {
+                    rt->fsRegistered = true;
+                    IOLog("[yudi-fp] FILE_SERVICE listener (0x000A) registered\n");
+                }
+            }
+        }
+    }
+    if (rt->rpmbRegistered || rt->gpfsRegistered || rt->fsRegistered) {
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (lock) IOLockLock(lock);
         gFp.state.qsee_stage = YudiFpQseeListeners;
@@ -1403,10 +1374,10 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
             return ENXIO;
         }
         for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-            if (rt->ftsFiles[i].used && rsp->count < YUDI_FP_FTS_MAX_FILES) {
-                rsp->entries[rsp->count].size = rt->ftsFiles[i].size;
-                rsp->entries[rsp->count].dirty = rt->ftsFiles[i].dirty;
-                strlcpy(rsp->entries[rsp->count].name, rt->ftsFiles[i].name,
+            if (rt->fts.slots[i].used && rsp->count < YUDI_FP_FTS_MAX_FILES) {
+                rsp->entries[rsp->count].size = rt->fts.slots[i].size;
+                rsp->entries[rsp->count].dirty = rt->fts.slots[i].dirty;
+                strlcpy(rsp->entries[rsp->count].name, rt->fts.slots[i].name,
                         sizeof(rsp->entries[rsp->count].name));
                 rsp->count++;
             }
@@ -1423,25 +1394,33 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
         IOLockLock(lock);
         FpRuntime *rt = gFp.rt;
         if (!rt) { IOLockUnlock(lock); return ENXIO; }
-        const uint32_t idx = rt->ftsSelectedIdx;
-        if (idx >= YUDI_FP_FTS_MAX_FILES || !rt->ftsFiles[idx].used) {
+        const uint32_t idx = rt->fts.selected_idx;
+        if (idx >= YUDI_FP_FTS_MAX_FILES || !rt->fts.slots[idx].used) {
             IOLockUnlock(lock);
             return ENOENT;
         }
-        const uint32_t sz = rt->ftsFiles[idx].size;
+        YudiFpFtsSlot *slot = &rt->fts.slots[idx];
+        const uint32_t off = rt->fts.selected_off;
+        if (off > slot->size) {
+            IOLockUnlock(lock);
+            return EINVAL;
+        }
+        const uint32_t rem = slot->size - off;
+        const uint32_t chunk = (rem > YUDI_FP_FTS_SYNC_CHUNK_BYTES) ? YUDI_FP_FTS_SYNC_CHUNK_BYTES : rem;
         if (!data) {
-            *len = sz;
+            *len = chunk;
             IOLockUnlock(lock);
             return 0;
         }
-        if (*len < sz) {
+        if (*len < chunk) {
             IOLockUnlock(lock);
             return EMSGSIZE;
         }
-        if (sz && rt->ftsFiles[idx].data) memcpy(data, rt->ftsFiles[idx].data, sz);
-        rt->ftsFiles[idx].dirty = 0u;
+        if (chunk > 0u && slot->data) memcpy(data, slot->data + off, chunk);
+        rt->fts.selected_off = off + chunk;
+        if (off + chunk == slot->size) slot->dirty = 0u;
         IOLockUnlock(lock);
-        *len = sz;
+        *len = chunk;
         return 0;
     }
     if (opt != YUDI_FP_CTL_GET_STATUS) return ENOPROTOOPT;
@@ -1538,18 +1517,29 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (!rt) { IOLockUnlock(lock); return ENXIO; }
         errno_t rc = EINVAL;
         if (hdr.op == YUDI_FP_FTS_OP_PUT) {
-            if (hdr.data_len <= YUDI_FP_FTS_MAX_FILE_BYTES &&
+            if (hdr.data_len <= YUDI_FP_FTS_SYNC_CHUNK_BYTES &&
                 len - sizeof(YudiFpFtsSyncHdr) == hdr.data_len) {
-                rc = ftsPutLocked(rt, hdr.name,
-                                  static_cast<const uint8_t *>(data) + sizeof(YudiFpFtsSyncHdr),
-                                  hdr.data_len, 0u);
+                const uint8_t *payload = hdr.data_len
+                    ? (static_cast<const uint8_t *>(data) + sizeof(YudiFpFtsSyncHdr))
+                    : nullptr;
+                rc = yudi_fp_fts_write_at(&rt->fts, hdr.name, hdr.index, payload, hdr.data_len,
+                                          hdr.index == 0u ? 1 : 0, 0u);
             }
         } else if (hdr.op == YUDI_FP_FTS_OP_REMOVE) {
-            rc = ftsRemoveLocked(rt, hdr.name);
+            rc = yudi_fp_fts_remove(&rt->fts, hdr.name);
         } else if (hdr.op == YUDI_FP_FTS_OP_GET) {
-            int idx = ftsFindSlot(rt, hdr.name);
-            if (idx >= 0) { rt->ftsSelectedIdx = static_cast<uint32_t>(idx); rc = 0; }
-            else rc = ENOENT;
+            const int idx = yudi_fp_fts_find(&rt->fts, hdr.name);
+            if (idx >= 0) {
+                if (hdr.index <= rt->fts.slots[idx].size) {
+                    rt->fts.selected_idx = static_cast<uint32_t>(idx);
+                    rt->fts.selected_off = hdr.index;
+                    rc = 0;
+                } else {
+                    rc = EINVAL;
+                }
+            } else {
+                rc = ENOENT;
+            }
         }
         IOLockUnlock(lock);
         return rc;
@@ -1718,7 +1708,11 @@ void fpThread(void *, wait_result_t) {
     const uint64_t t0 = nowMs();
 
     auto *rt = static_cast<FpRuntime *>(IOMallocData(sizeof(FpRuntime)));
-    if (rt) memset(rt, 0, sizeof(FpRuntime));
+    if (rt) {
+        memset(rt, 0, sizeof(FpRuntime));
+        rt->fts.alloc_fn = fpFtsAlloc;
+        rt->fts.free_fn = fpFtsFree;
+    }
     if (lock) IOLockLock(lock);
     gFp.rt = rt;
     gFp.state.qsee_stage = YUDI_FP_QSEE_IDLE;

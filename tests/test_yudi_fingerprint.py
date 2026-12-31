@@ -350,6 +350,8 @@ static struct {
     uint8_t auth_token_flag;
     int test_set_config_calls;
     int reset_calls;
+    int reset_since_detect;
+    int detect_calls;
     int init_calls;
     int active_group_calls;
     int save_calls;
@@ -446,6 +448,7 @@ int yudi_gf_mock_setsockopt(int fd, int level, int opt, const void *val, socklen
     }
     if (opt == YUDI_FP_CTL_RESET) {
         gMock.reset_calls++;
+        gMock.reset_since_detect = 1;
         return 0;
     }
     if (opt == YUDI_FP_CTL_BIO_UNLOCKED) {
@@ -478,11 +481,18 @@ ssize_t yudi_gf_mock_send(int fd, const void *buf, size_t len, int flags) {
     switch (gMock.last_meta.cmd_id) {
     case YUDI_GF_CMD_DETECT_SENSOR:
         assert(gMock.last_meta.target_id == YUDI_GF_TARGET_MAIN && plen == YUDI_GF_LEN_DETECT_SENSOR);
+        if (!gMock.reset_since_detect) {
+            ta_rc = 1062;
+            break;
+        }
+        gMock.reset_since_detect = 0;
+        gMock.detect_calls++;
         yudi_fp_put_le16(p + YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_ENROLL_MIN_TMPL, 3u);
         p[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG] = gMock.auth_token_flag;
         yudi_fp_put_le32(p + YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_SINGLE_PASS_IRQ, gMock.single_pass_irq);
         break;
     case YUDI_GF_CMD_TEST_SET_CONFIG:
+        assert(YUDI_GF_CMD_TEST_SET_CONFIG == 1058u);
         assert(gMock.last_meta.target_id == YUDI_GF_TARGET_TEST && plen == YUDI_GF_LEN_TEST_SET_CONFIG);
         gMock.auth_token_flag = p[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG];
         gMock.test_set_config_calls++;
@@ -626,6 +636,7 @@ int main(void) {
     uint32_t cnt = 99u;
     assert(sheng_fpc_list(&c, fids, 5, &cnt, &ta) == 0);
     assert(ta == 0 && cnt == 0u);
+    assert(gMock.reset_calls == 1 && gMock.detect_calls == 1);
     assert(gMock.test_set_config_calls == 1 && gMock.auth_token_flag == 0u);
     assert(gMock.init_calls == 1 && gMock.active_group_calls == 1);
 
@@ -668,7 +679,7 @@ int main(void) {
     gMock.auth_mode = 3;
     assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0);
     assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
-    assert(gMock.reset_calls == 1 && c.ready == 0);
+    assert(gMock.reset_calls == 2 && c.ready == 0);
 
     /* Delete finger (auto re-bootstraps after reset_flag!) */
     assert(sheng_fpc_delete(&c, 42u, &ta) == 0 && ta == 0);
@@ -858,8 +869,15 @@ int main(void) {
         self.assertIn("fwModemLock()", bld)
         self.assertIn("0 < fp_data_bss < 2048", bld)
         self.assertIn("YUDI_FP_CTL_FTS_LIST", probe)
+        self.assertIn("YUDI_FP_GPFILE_SERVICE_ID", probe)
+        self.assertIn("YUDI_FP_FILE_SERVICE_ID", probe)
+        self.assertIn("yudi_fp_gpfile_dispatch", probe)
+        self.assertIn("yudi_fp_fs_dispatch", probe)
         self.assertIn("yudi_fp_rpmb_validate_blocks", probe)
-        self.assertIn("yudi_fp_fts_valid_name", probe)
+        self.assertIn("yudi_fp_fts_write_at", probe)
+        self.assertIn("yudi_fp_fts_remove", probe)
+        fp_hdr = (REPO / "package" / "YudiFingerprint.h").read_text(encoding="utf-8")
+        self.assertIn("yudi_fp_fts_valid_name", fp_hdr)
         self.assertIn("kFpQseeOutBytes = 4096u;", probe)
         self.assertIn("kFpCredCboId", probe)
         self.assertIn("yudi_fp_pack_cbor_creds", probe)
@@ -1016,6 +1034,233 @@ int main(void) {
             self.assertEqual(pfile.read_text(encoding="utf-8"), p_after)
             self.assertEqual(kexec.read_text(encoding="utf-8"), k_after)
             self.assertEqual(p_after.count("/private/var/ngpu/libexec"), 1)
+
+    def test_t8_fts_chunked_sync_and_deletion_reconcile(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS kern_control headers required for yudi_goodix_bridge.c")
+        bridge = REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c"
+        with tempfile.TemporaryDirectory() as td:
+            fts_dir = Path(td) / "fts"
+            fts_dir.mkdir(mode=0o700)
+            big_data = bytes((i * 29 + 7) & 0xFF for i in range(100 * 1024))
+            (fts_dir / "tmpl_big.so").write_bytes(big_data)
+            (fts_dir / "zero.so").write_bytes(b"")
+            (fts_dir / ".keep").write_text("dotfile", encoding="utf-8")
+            os.symlink("/etc/hosts", fts_dir / "sym.so")
+
+            harness_c = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "sheng_fpc_bridge.h"
+#include "YudiFingerprint.h"
+
+extern void yudi_gf_test_fts_load_dir(sheng_fpc_client *c);
+extern int yudi_gf_test_fts_flush_dir(sheng_fpc_client *c);
+
+static YudiFpFtsStore gStore;
+static int gFailList = 0;
+
+static void *k_alloc(size_t sz) { return malloc(sz); }
+static void k_free(void *p, size_t sz) { (void)sz; free(p); }
+
+int yudi_gf_mock_getsockopt(int fd, int level, int opt, void *val, socklen_t *len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_FTS_LIST) {
+        if (gFailList) return -1;
+        YudiFpFtsListRsp *rsp = (YudiFpFtsListRsp *)calloc(1u, sizeof(YudiFpFtsListRsp));
+        assert(rsp != NULL && val != NULL && len != NULL && *len >= sizeof(*rsp));
+        for (unsigned i = 0u; i < YUDI_FP_FTS_MAX_FILES; ++i) {
+            if (gStore.slots[i].used && rsp->count < YUDI_FP_FTS_MAX_FILES) {
+                rsp->entries[rsp->count].size = gStore.slots[i].size;
+                rsp->entries[rsp->count].dirty = gStore.slots[i].dirty;
+                strlcpy(rsp->entries[rsp->count].name, gStore.slots[i].name,
+                        sizeof(rsp->entries[rsp->count].name));
+                rsp->count++;
+            }
+        }
+        memcpy(val, rsp, sizeof(*rsp));
+        *len = (socklen_t)sizeof(*rsp);
+        free(rsp);
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_FTS_SYNC && val && len) {
+        const uint32_t idx = gStore.selected_idx;
+        if (idx >= YUDI_FP_FTS_MAX_FILES || !gStore.slots[idx].used) return -1;
+        YudiFpFtsSlot *slot = &gStore.slots[idx];
+        const uint32_t off = gStore.selected_off;
+        if (off > slot->size) return -1;
+        const uint32_t rem = slot->size - off;
+        const uint32_t chunk = (rem > YUDI_FP_FTS_SYNC_CHUNK_BYTES) ? YUDI_FP_FTS_SYNC_CHUNK_BYTES : rem;
+        if (*len < chunk) return -1;
+        if (chunk > 0u && slot->data) memcpy(val, slot->data + off, chunk);
+        gStore.selected_off = off + chunk;
+        if (off + chunk == slot->size) slot->dirty = 0u;
+        *len = (socklen_t)chunk;
+        return 0;
+    }
+    return -1;
+}
+
+int yudi_gf_mock_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_FTS_SYNC && val && len >= sizeof(YudiFpFtsSyncHdr)) {
+        YudiFpFtsSyncHdr hdr;
+        memcpy(&hdr, val, sizeof(hdr));
+        hdr.name[YUDI_FP_FTS_NAME_MAX - 1u] = '\0';
+        if (hdr.op == YUDI_FP_FTS_OP_PUT) {
+            if (hdr.data_len > YUDI_FP_FTS_SYNC_CHUNK_BYTES ||
+                (size_t)len - sizeof(YudiFpFtsSyncHdr) != hdr.data_len) return -1;
+            const uint8_t *p = hdr.data_len ? ((const uint8_t *)val + sizeof(YudiFpFtsSyncHdr)) : NULL;
+            return yudi_fp_fts_write_at(&gStore, hdr.name, hdr.index, p, hdr.data_len,
+                                        hdr.index == 0u ? 1 : 0, 0u) == 0 ? 0 : -1;
+        }
+        if (hdr.op == YUDI_FP_FTS_OP_REMOVE) {
+            return yudi_fp_fts_remove(&gStore, hdr.name) == 0 ? 0 : -1;
+        }
+        if (hdr.op == YUDI_FP_FTS_OP_GET) {
+            const int idx = yudi_fp_fts_find(&gStore, hdr.name);
+            if (idx < 0 || hdr.index > gStore.slots[idx].size) return -1;
+            gStore.selected_idx = (uint32_t)idx;
+            gStore.selected_off = hdr.index;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+ssize_t yudi_gf_mock_send(int fd, const void *buf, size_t len, int flags) {
+    (void)fd; (void)buf; (void)len; (void)flags; return -1;
+}
+ssize_t yudi_gf_mock_recv(int fd, void *buf, size_t len, int flags) {
+    (void)fd; (void)buf; (void)len; (void)flags; return -1;
+}
+
+int main(void) {
+    memset(&gStore, 0, sizeof(gStore));
+    gStore.alloc_fn = k_alloc;
+    gStore.free_fn = k_free;
+
+    sheng_fpc_client c;
+    memset(&c, 0, sizeof(c));
+    c.fd = 9;
+    c.lock_fd = -1;
+
+    /* 1. Chunked load from disk: 100 KiB + 0 B loaded; symlink & dotfile skipped */
+    yudi_gf_test_fts_load_dir(&c);
+    int idx_big = yudi_fp_fts_find(&gStore, "tmpl_big.so");
+    assert(idx_big >= 0 && gStore.slots[idx_big].size == 100u * 1024u);
+    for (uint32_t i = 0u; i < 100u * 1024u; ++i) {
+        assert(gStore.slots[idx_big].data[i] == (uint8_t)((i * 29u + 7u) & 0xffu));
+    }
+    int idx_zero = yudi_fp_fts_find(&gStore, "zero.so");
+    assert(idx_zero >= 0 && gStore.slots[idx_zero].size == 0u);
+    assert(yudi_fp_fts_find(&gStore, "sym.so") < 0);
+    assert(yudi_fp_fts_find(&gStore, ".keep") < 0);
+
+    /* 2. Mutate kernel store via 0x7000 (write 100 KiB enrolled.so) & 0x000A (unlink tmpl_big.so) */
+    const uint32_t cap = 64u * 1024u;
+    uint8_t *wire = (uint8_t *)calloc(1u, cap);
+    assert(wire != NULL);
+    for (uint32_t off = 0u; off < 100u * 1024u; off += 50u * 1024u) {
+        memset(wire, 0, cap);
+        yudi_fp_put_le32(wire + 0, YUDI_FP_GPFILE_CMD_WRITE_1);
+        memcpy(wire + 4, "/data/vendor/fpc/1/enrolled.so", 31u);
+        yudi_fp_put_le32(wire + 260, off);
+        yudi_fp_put_le32(wire + 264, 50u * 1024u);
+        yudi_fp_put_le32(wire + 268, off == 0u ? 1u : 0u);
+        for (uint32_t i = 0u; i < 50u * 1024u; ++i) {
+            wire[272u + i] = (uint8_t)(((off + i) * 13u + 3u) & 0xffu);
+        }
+        assert(yudi_fp_gpfile_dispatch(&gStore, wire, cap) == 0);
+        assert((int32_t)yudi_fp_get_le32(wire + 4) == 0);
+    }
+    memset(wire, 0, cap);
+    yudi_fp_put_le32(wire + 0, YUDI_FP_FS_CMD_UNLINK);
+    memcpy(wire + 4, "/persist/data/gfs/tmpl_big.so", 30u);
+    assert(yudi_fp_fs_dispatch(&gStore, wire, cap) == 0);
+    assert((int32_t)yudi_fp_get_le32(wire + 4) == 0);
+    free(wire);
+
+    /* 3. Failed FTS_LIST MUST NOT delete any existing disk files */
+    gFailList = 1;
+    assert(yudi_gf_test_fts_flush_dir(&c) == -1);
+    gFailList = 0;
+
+    /* 4. Successful flush writes 100 KiB enrolled.so, unlinks tmpl_big.so, keeps zero.so/sym.so/.keep */
+    assert(yudi_gf_test_fts_flush_dir(&c) == 0);
+    int idx_enr = yudi_fp_fts_find(&gStore, "enrolled.so");
+    assert(idx_enr >= 0 && gStore.slots[idx_enr].dirty == 0u);
+
+    yudi_fp_fts_destroy(&gStore);
+    puts("yudi_fts_chunked_sync_host: PASS");
+    return 0;
+}
+"""
+            src = Path(td) / "fts_sync_test.c"
+            exe = Path(td) / "fts_sync_test"
+            src.write_text(harness_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-DYUDI_GF_BRIDGE_MOCK_IO=1",
+                    "-DYUDI_GF_BRIDGE_FTS_REAL_FS=1",
+                    f'-DYUDI_GF_FTS_DIR="{fts_dir.as_posix()}"',
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "package"),
+                    "-I", str(REPO / "drivers" / "NativeTouchID"),
+                    str(bridge), str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+            # Verify final disk state after chunked flush + deletion reconciliation
+            self.assertFalse((fts_dir / "tmpl_big.so").exists())
+            self.assertTrue((fts_dir / "enrolled.so").is_file())
+            expected_enr = bytes((i * 13 + 3) & 0xFF for i in range(100 * 1024))
+            self.assertEqual((fts_dir / "enrolled.so").read_bytes(), expected_enr)
+            self.assertTrue((fts_dir / "zero.so").is_file())
+            self.assertEqual((fts_dir / "zero.so").stat().st_size, 0)
+            self.assertTrue((fts_dir / "sym.so").is_symlink())
+            self.assertTrue((fts_dir / ".keep").is_file())
+
+    def test_t9_macos26_oss_workflow_invariants(self) -> None:
+        import re
+        wf = (REPO / ".github" / "workflows" / "build-yudi-xnu-oss.yml").read_text(encoding="utf-8")
+        for needle in (
+            "default: 6a8a3639b16b2bae452034e3701b03d8d9a4b111",
+            "default: 16k",
+            "default: macos-26",
+            "LC_ALL: C",
+            "TZ: UTC",
+            "yudi_macos27_16k_defconfig",
+            "yudi_macos27_defconfig",
+            "526b52c107b3ed530683c0ae14dde0e400f4d24b",
+            "9bf9160945029173f2c64a688f8caed8d74927c5",
+            "20f51840c8c2849e208c6e60def9065c5ec51d14",
+            "e84684dd850a3c9e4bd5dd3c1ed680af861c92af",
+            "3944d594347d39c4723e6fb41ac37018483e13e5",
+            "drivers/QcaBluetooth",
+            "linux-ath11k",
+            "if: inputs.enable_cache",
+            "GH_TOKEN: ${{ github.token }}",
+            "gh release download ci-artifacts",
+            "GPFILE listener (0x7000) registered",
+            "FILE_SERVICE listener (0x000A) registered",
+            "build-yudi-fingerprint-app.py",
+            'stage_yudi_device.py --ws-root "$PWD" --page-size "$YUDI_PAGE_MODE" --turnip-dir "$PWD/TurnipMetal"',
+            "0 < data_sz <= 0x280000",
+        ):
+            self.assertIn(needle, wf, f"missing workflow invariant: {needle}")
+        # Every pinned commit SHA in checkout ref:, core_ref default, GOP_SHA, ADRENO_SHA must be full 40-char hex
+        for m in re.finditer(r"(?m)^\s*(?:ref:|GOP_SHA=|ADRENO_SHA=)\s*\"?([0-9a-f]{7,40})\"?\s*$", wf):
+            self.assertEqual(len(m.group(1)), 40, f"short SHA not allowed in actions/checkout or shallow fetch: {m.group(0)}")
 
 
 if __name__ == "__main__":
