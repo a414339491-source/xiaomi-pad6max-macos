@@ -242,6 +242,40 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
     ],
     "kernel/GpuDevice.cpp": [
         (
+            "page->lost=lost_;",
+            "page->lost=lost();",
+        ),
+        (
+            "if(lost_)return kIOReturnNotResponding;",
+            "if(lost())return kIOReturnNotResponding;",
+        ),
+        (
+            "lost_?\", LOST\":\"\"",
+            "lost()?\", LOST\":\"\"",
+        ),
+        (
+            "    if(!scheduler_.pending())return;",
+            "    // Pair the queue-head check with the mutex protecting list mutations.\n    // Never hold it over power.acquire(), which may block.\n    {\n        GpuHeld held(lock_);\n        if(!scheduler_.pending())return;\n    }",
+        ),
+        # GpuTimes::add updates counts and reads longest outside the device mutex.
+        (
+            "        if(took>submits_.longest) {\n"
+            "            submits_.longest=took;",
+            "        if(took>__atomic_load_n(&submits_.longest,__ATOMIC_RELAXED)) {\n"
+            "            __atomic_store_n(&submits_.longest,took,__ATOMIC_RELAXED);",
+        ),
+        (
+            "        const uint32_t *n=t.counts;\n"
+            "        line(\"%s: %u under 50 us, %u under 200, %u under 1000, %u under 5000, %u longer; longest since the last look %u us\\n\",what,n[0],n[1],n[2],\n"
+            "            n[3],n[4],t.longest);\n"
+            "        t.longest=0;",
+            "        uint32_t n[sizeof t.counts/sizeof *t.counts];\n"
+            "        for(unsigned i=0;i<sizeof n/sizeof *n;++i)n[i]=__atomic_load_n(&t.counts[i],__ATOMIC_RELAXED);\n"
+            "        line(\"%s: %u under 50 us, %u under 200, %u under 1000, %u under 5000, %u longer; longest since the last look %u us\\n\",what,n[0],n[1],n[2],\n"
+            "            n[3],n[4],__atomic_load_n(&t.longest,__ATOMIC_RELAXED));\n"
+            "        __atomic_store_n(&t.longest,0u,__ATOMIC_RELAXED);",
+        ),
+        (
             "            for(unsigned i=0;i<job->writes;++i) {",
             "            if(job->cold) {\n"
             "                // The device mutex keeps the cold set stable across both passes.\n"
