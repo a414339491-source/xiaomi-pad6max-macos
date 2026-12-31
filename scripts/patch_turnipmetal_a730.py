@@ -194,7 +194,108 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "    if(!task || !address || (address%GPU_CPU_PAGE_SIZE) || (bytes%GPU_CPU_PAGE_SIZE) || !sizeFits(bytes,bits) || address>UINT64_MAX-bytes)return kIOReturnBadArgument;",
         ),
     ],
+    "kernel/GpuScheduler.h": [
+        (
+            "struct GpuSurface;",
+            "struct GpuSurface;\n"
+            "\n"
+            "/* One zero-initialized link per cold reference. Access only under GpuDevice::lock_. */\n"
+            "struct GpuColdLink {\n"
+            "    GpuJob *job;\n"
+            "    GpuColdLink *next,**back;\n"
+            "\n"
+            "    void attach(GpuColdLink *&head,GpuJob *owner) {\n"
+            "        job=owner;back=&head;next=head;\n"
+            "        if(next)next->back=&this->next;\n"
+            "        head=this;\n"
+            "    }\n"
+            "    void detach() {\n"
+            "        if(!back)return;\n"
+            "        *back=next;\n"
+            "        if(next)next->back=back;\n"
+            "        back=nullptr;\n"
+            "    }\n"
+            "};",
+        ),
+        (
+            "    uint16_t ranges=0;",
+            "    uint16_t linkCount=0;                              /* initial cold references, including duplicates */\n"
+            "    uint16_t ranges=0;",
+        ),
+        (
+            "    GpuBuffer *sparse=nullptr,*memory=nullptr;",
+            "    GpuColdLink *links=nullptr;                        /* absent on warm jobs and on allocation failure */\n"
+            "    GpuBuffer *sparse=nullptr,*memory=nullptr;",
+        ),
+    ],
+    "kernel/GpuDevice.h": [
+        (
+            "    GpuSurface *next_asked=nullptr;",
+            "    GpuSurface *next_asked=nullptr;\n"
+            "    GpuColdLink *waiting=nullptr;",
+        ),
+        (
+            "    bool for_render_server=false;",
+            "    bool scanWaiters=false;                           /* at least one job could not allocate links */\n"
+            "    bool for_render_server=false;",
+        ),
+    ],
+    "kernel/GpuDevice.cpp": [
+        (
+            "            for(unsigned i=0;i<job->writes;++i) {",
+            "            if(job->cold) {\n"
+            "                // The device mutex keeps the cold set stable across both passes.\n"
+            "                job->linkCount=uint16_t(job->cold);\n"
+            "                job->links=static_cast<GpuColdLink *>(IOMallocZero(sizeof(GpuColdLink)*job->linkCount));\n"
+            "                for(unsigned i=0,n=0;i<job->surfaces;++i) {\n"
+            "                    GpuSurface *s=job->surface()[i];\n"
+            "                    if(s->pages==GpuSurfacePages::Wired)continue;\n"
+            "                    if(job->links)job->links[n++].attach(s->waiting,job);\n"
+            "                    else s->scanWaiters=true;\n"
+            "                }\n"
+            "            }\n"
+            "            for(unsigned i=0;i<job->writes;++i) {",
+        ),
+        (
+            "void GpuDevice::letGoLocked(GpuJob *job)\n"
+            "{",
+            "void GpuDevice::letGoLocked(GpuJob *job)\n"
+            "{\n"
+            "    if(job->links) {\n"
+            "        // A skipped job can retire before the remaining surfaces arrive.\n"
+            "        if(job->cold)for(unsigned i=0;i<job->linkCount;++i)job->links[i].detach();\n"
+            "        IOFree(job->links,sizeof(GpuColdLink)*job->linkCount);\n"
+            "    }",
+        ),
+    ],
     "kernel/GpuResidency.cpp": [
+        (
+            "            scheduler_.eachPending([&](GpuJob *job) {\n"
+            "                for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {\n"
+            "                    --job->cold;\n"
+            "                    if(status) {lost+=!job->skipped;job->skipped=true;}\n"
+            "                }\n"
+            "            });",
+            "            while(GpuColdLink *link=s->waiting) {\n"
+            "                GpuJob *job=link->job;\n"
+            "                link->detach();\n"
+            "                if(!--job->cold) {\n"
+            "                    IOFree(job->links,sizeof(GpuColdLink)*job->linkCount);\n"
+            "                    job->links=nullptr;\n"
+            "                }\n"
+            "                if(status && !job->skipped) {++lost;job->skipped=true;}\n"
+            "            }\n"
+            "            if(s->scanWaiters) {\n"
+            "                s->scanWaiters=false;\n"
+            "                scheduler_.eachPending([&](GpuJob *job) {\n"
+            "                    if(job->links || !job->cold || job->skipped)return;\n"
+            "                    for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {\n"
+            "                        --job->cold;\n"
+            "                        if(status && !job->skipped) {++lost;job->skipped=true;}\n"
+            "                    }\n"
+            "                });\n"
+            "            }",
+        ),
         (
             "#include \"GpuDevice.h\"\n#include <IOKit/IOLib.h>",
             "#include \"GpuDevice.h\"\n#include <IOKit/IOLib.h>\n#ifndef GPU_HOST_TEST\n#include <mach/vm_param.h>\n#endif",

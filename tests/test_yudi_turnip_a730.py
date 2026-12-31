@@ -214,7 +214,7 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 11, "Expected all 11 TurnipMetal files patched")
+            self.assertEqual(changed1, 14, "Expected all 14 TurnipMetal files patched")
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 
@@ -299,6 +299,37 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 fake_os = Path(td) / "fake_inc" / "libkern" / "c++"
                 fake_os.mkdir(parents=True)
                 (fake_os / "OSObject.h").write_text('#include "GpuHost.h"\n', encoding="utf-8")
+                # Exercise duplicate references and retirement before the worker pins.
+                model = dst / "tests/kernel/gpu-device.cpp"
+                source = model.read_text(encoding="utf-8")
+                main = "int main()\n{"
+                self.assertEqual(source.count(main), 1)
+                model.write_text(source.replace(main, main + r"""
+    {
+        Rig rig;
+        Client a(rig), b(rig);
+        Rig::surface(1,Page,{&a.task,&b.task});
+        GpuSurfaceUse x{a.import(1).handle,GpuSurfaceRead,0};
+        GpuSurfaceUse y{b.import(1).handle,GpuSurfaceRead,0};
+        const auto q=b.queue();
+        a.submit(a.queue().handle,{{a.ib(1)},{x,x}});
+        b.submit(q.handle,{{b.ib(2)},{y,y}});
+        CHECK(a.c->first && a.c->first->links && a.c->first->cold==2);
+        rig.device.close(a.c);
+        rig.device.forget(a.c);
+        a.c=nullptr;
+        CHECK(rig.step());
+        rig.device.completed();
+        rig.device.retired();
+        CHECK(b.c->first && b.c->first->cold==2);
+        rig.run();
+        CHECK((rig.ran==Tags{2}) && b.slot(q.value_slot)==1);
+        b.submit(q.handle,{{b.ib(3)},{y}});
+        CHECK(b.c->first && !b.c->first->links && !b.c->first->cold);
+        rig.run();
+        CHECK((rig.ran==Tags{2,3}));
+    }
+"""), encoding="utf-8")
                 gd_bin = Path(td) / "gpu-device-test"
                 paged_obj = Path(td) / "ArmSmmu4KPaged.o"
                 clang = shutil.which("clang") or clangxx.replace("clang++", "clang")
