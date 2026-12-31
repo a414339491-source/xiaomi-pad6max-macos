@@ -33,6 +33,20 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             "                   SP_CS_CNTL_1 = 0xa9b1, SP_CS_NDRANGE = 0xa9d4, SP_CS_NDRANGE_7 = 0xa9df, SP_SHARED_CONSTANT_GFX = 0xab40;",
         ),
     ],
+    "backend/queue.cc": [
+        (
+            "    std::vector<GpuPoint> result;",
+            "    std::vector<GpuPoint> result;\n    result.reserve(events.size());",
+        ),
+        (
+            "    std::vector<GpuSurfaceUse> uses;",
+            "    std::vector<GpuSurfaceUse> uses;\n    uses.reserve(surfaces.size());",
+        ),
+        (
+            "    std::vector<vk_command_buffer *> buffers;",
+            "    std::vector<vk_command_buffer *> buffers;\n    buffers.reserve(commands.size());",
+        ),
+    ],
     "backend/record.cc": [
         (
             "    if (afterWork) {\n"

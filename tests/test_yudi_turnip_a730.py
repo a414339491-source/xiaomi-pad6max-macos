@@ -214,7 +214,11 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 11, "Expected all 11 TurnipMetal files patched")
+            self.assertEqual(changed1, 12, "Expected all 12 TurnipMetal files patched")
+            queue = (dst / "backend/queue.cc").read_text(encoding="utf-8")
+            for reserve in ("result.reserve(events.size());", "uses.reserve(surfaces.size());",
+                            "buffers.reserve(commands.size());"):
+                self.assertEqual(queue.count(reserve), 1)
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 
