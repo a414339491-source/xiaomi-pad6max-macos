@@ -69,16 +69,51 @@ jobs:
           MESA=cache/backend/mesa/src/freedreno/vulkan/darwin/backend/queue.cc
           cmp tm/backend/queue.cc "$MESA"
           echo "25159627bc2ce998eb6a1ba552fa05b14a05b232d37448c7bb4acb8c964c53fd  $MESA" | shasum -a 256 -c -
-          OBJ=$(find cache/backend/build-driver -type f -name '*queue.cc.o' | grep -E 'backend[_/]queue.cc.o$')
-          test -s "$OBJ"
           LIB=cache/backend/driver/libadreno.a
-          xcrun ar -p "$LIB" "$(basename "$OBJ")" >member.o
-          cmp "$OBJ" member.o
+          python3 - <<'PY'
+          import json, pathlib, shlex, subprocess
+          P=pathlib.Path
+          build=P('cache/backend/build-driver')
+          queue=P('cache/backend/mesa/src/freedreno/vulkan/darwin/backend/queue.cc').resolve()
+          matched=set()
+          for e in json.loads((build/'compile_commands.json').read_text()):
+              if (P(e['directory'])/e['file']).resolve()!=queue: continue
+              cmd=e.get('arguments') or shlex.split(e['command'])
+              obj=P(e['directory'])/cmd[cmd.index('-o')+1]
+              print('direct source',e['file'],obj)
+              matched.add(obj.resolve())
+          deps=subprocess.check_output(['ninja','-C',str(build),'-t','deps'],text=True)
+          obj=None
+          for line in deps.splitlines():
+              if not line.startswith(' '):
+                  obj=line.partition(': #deps')[0] if ': #deps' in line else None
+              elif obj and line.strip().endswith('queue.cc') and (build/line.strip()).resolve()==queue:
+                  print('ninja dependency',obj,line.strip())
+                  matched.add((build/obj).resolve())
+          lib='cache/backend/driver/libadreno.a'
+          members=subprocess.check_output(['xcrun','ar','-t',lib],text=True).splitlines()
+          print('queue archive names',[m for m in members if 'queue' in m.lower()][:30])
+          print('source matches',matched)
+          selected=[]
+          for obj in sorted(matched):
+              if not obj.is_file():continue
+              for name in members:
+                  if P(name).name!=obj.name:continue
+                  data=subprocess.check_output(['xcrun','ar','-p',lib,name])
+                  assert data and data==obj.read_bytes(),name
+                  print('archive byte match',name,len(data))
+                  selected.append(obj.relative_to(P.cwd().resolve()))
+          assert len(selected)==1,selected
+          P('object-path').write_text(str(selected[0]))
+          PY
+          OBJ=$(cat object-path)
+          set -x
           BIN=out/TurnipMetal.bundle/Contents/MacOS/TurnipMetal
           DYLIB=out/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib
           file "$OBJ" "$BIN" "$DYLIB"
           for f in "$OBJ" "$BIN" "$DYLIB"; do xcrun lipo "$f" -verify_arch arm64e; done
           shasum -a 256 source/scripts/patch_turnipmetal_a730.py source/tests/test_yudi_turnip_a730.py tm/backend/queue.cc "$MESA" "$OBJ" "$LIB" "$BIN" "$DYLIB" out/trust.json >manifest
+          set +x
           echo GPU001D_BEGIN
           cat manifest
           echo GPU001D_END
