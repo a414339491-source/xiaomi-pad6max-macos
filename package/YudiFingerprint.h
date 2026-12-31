@@ -86,10 +86,23 @@
 #define YUDI_FP_CLIENT_ENV_OP_REG_WITH_CRED 5u
 #define YUDI_FP_LOADER_OP_LOOKUP_TA         2u
 #define YUDI_FP_LOADER_ERR_ALREADY_LOADED   16u
+#define YUDI_FP_QTEE_ERR_DEFUNCT            0xffffffa6u /* -90 */
 #define YUDI_FP_IIO_OP_GET_LENGTH           0u
 #define YUDI_FP_IIO_OP_READ_AT_OFFSET       1u
 #define YUDI_FP_CRED_CBOR_BYTES             13u
 #define YUDI_FP_LEGACY_CRED_BYTES           32u
+
+/* SM8475 TZ diagnostic log ring (tz-log@146AA720, failure-only read-only dumper). */
+#define YUDI_FP_TZ_LOG_PA                   0x146aa720ULL
+#define YUDI_FP_TZ_LOG_BYTES                0x3000u
+#define YUDI_FP_TZ_LOG_MAP_BASE_16K         0x146a8000ULL
+#define YUDI_FP_TZ_LOG_MAP_BYTES_16K        0x8000u
+#define YUDI_FP_TZ_LOG_MAP_OFF              0x2720u
+#define YUDI_FP_TZ_DIAG_MAGIC               0x747a6461u /* "adzt" LE */
+#define YUDI_FP_TZ_DIAG_VER_V9_2            0x00060002u
+#define YUDI_FP_TZ_DIAG_OFF_RING_OFF        0x1cu
+#define YUDI_FP_TZ_DIAG_OFF_RING_LEN        0x20u
+#define YUDI_FP_TZ_LOG_TAIL_MAX             1024u
 
 /* Bounded kernel FTS cache limits for GPFS/FTS CBO listener (0x5000). */
 #define YUDI_FP_FTS_SERVICE_ID     0x5000u
@@ -517,6 +530,123 @@ static inline int yudi_fp_low_cmd_dma_valid(uint64_t slot_pa, uint64_t map_bytes
     if (slot_pa > YUDI_GF_QSEE_DMA_MAX_PA || map_bytes > YUDI_GF_QSEE_DMA_MAX_PA - slot_pa) return 0;
     if (slot_pa > slot_end || map_bytes > slot_end - slot_pa) return 0;
     return 1;
+}
+
+/* Overflow-safe validator for 16K-aligned TZ diagnostic log MMIO span. */
+static inline int yudi_fp_tz_log_span_valid(uint64_t map_base, uint64_t map_bytes,
+                                            uint64_t reg_pa, uint64_t reg_bytes)
+{
+    if (map_bytes == 0ULL || reg_bytes == 0ULL) return 0;
+    if ((map_base & (YUDI_FP_PAGE_ALIGN_16K - 1ULL)) != 0ULL) return 0;
+    if ((map_bytes & (YUDI_FP_PAGE_ALIGN_16K - 1ULL)) != 0ULL) return 0;
+    if (map_bytes > UINT64_MAX - map_base) return 0;
+    if (reg_bytes > UINT64_MAX - reg_pa) return 0;
+    if (reg_pa < map_base) return 0;
+    if (reg_pa - map_base > map_bytes) return 0;
+    if (reg_bytes > map_bytes - (reg_pa - map_base)) return 0;
+    return 1;
+}
+
+/* Extract and sanitize the newest tail from a QCOM TZ diagnostic log ring buffer.
+ * Supports V9.2+ (32-bit wrap/offset) and legacy (< V9.2, 16-bit offset/wrap).
+ * Pure C11, zero allocation, always NUL-terminates out when out && out_cap > 0. */
+static inline size_t yudi_fp_extract_tz_log_tail(const uint8_t *raw, size_t raw_len,
+                                                 char *out, size_t out_cap)
+{
+    if (out && out_cap > 0u) out[0] = '\0';
+    if (!raw || !out || out_cap <= 1u || raw_len < 0x30u) return 0u;
+    if (yudi_fp_get_le32(raw + 0x00u) != YUDI_FP_TZ_DIAG_MAGIC) return 0u;
+
+    const uint32_t ver = yudi_fp_get_le32(raw + 0x04u);
+    const uint32_t ring_off = yudi_fp_get_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF);
+    const uint32_t ring_len = yudi_fp_get_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN);
+    uint32_t wrap = 0u, offset = 0u;
+
+    if (ver >= YUDI_FP_TZ_DIAG_VER_V9_2) {
+        if (ring_off < 0x28u + 8u || ring_len == 0u ||
+            ring_off > raw_len || ring_len > raw_len - ring_off)
+            return 0u;
+        wrap = yudi_fp_get_le32(raw + ring_off - 8u);
+        offset = yudi_fp_get_le32(raw + ring_off - 4u);
+    } else {
+        if (ring_off < 0x28u + 4u || ring_len == 0u ||
+            ring_off > raw_len || ring_len > raw_len - ring_off)
+            return 0u;
+        offset = yudi_fp_get_le16(raw + ring_off - 4u);
+        wrap = yudi_fp_get_le16(raw + ring_off - 2u);
+    }
+    if (offset > ring_len) return 0u;
+
+    const uint8_t *ring = raw + ring_off;
+    const uint32_t total_raw = (wrap != 0u) ? ring_len : offset;
+    if (total_raw == 0u) return 0u;
+
+    /* Pass 1: count sanitized bytes up to the last printable ASCII character. */
+    size_t san_count = 0u;
+    size_t san_trim_end = 0u;
+    int last_was_nl = 1;
+    for (uint32_t i = 0u; i < total_raw; ++i) {
+        const uint32_t pos = (wrap != 0u)
+            ? ((i < ring_len - offset) ? (offset + i) : (i - (ring_len - offset)))
+            : i;
+        const uint8_t c = ring[pos];
+        if (c >= 0x20u && c <= 0x7eu) {
+            san_count++;
+            san_trim_end = san_count;
+            last_was_nl = 0;
+        } else if (c == '\n' && !last_was_nl) {
+            san_count++;
+            last_was_nl = 1;
+        }
+    }
+    if (san_trim_end == 0u) return 0u;
+
+    const size_t max_out = out_cap - 1u;
+    const size_t skip = (san_trim_end > max_out) ? (san_trim_end - max_out) : 0u;
+
+    /* Pass 2: emit chronological tail [skip .. san_trim_end). */
+    size_t idx = 0u;
+    size_t written = 0u;
+    last_was_nl = 1;
+    for (uint32_t i = 0u; i < total_raw && idx < san_trim_end; ++i) {
+        const uint32_t pos = (wrap != 0u)
+            ? ((i < ring_len - offset) ? (offset + i) : (i - (ring_len - offset)))
+            : i;
+        const uint8_t c = ring[pos];
+        char emit = '\0';
+        if (c >= 0x20u && c <= 0x7eu) {
+            emit = (char)c;
+            last_was_nl = 0;
+        } else if (c == '\n' && !last_was_nl) {
+            emit = '\n';
+            last_was_nl = 1;
+        } else {
+            continue;
+        }
+        if (idx >= skip && written < max_out) {
+            if (!(written == 0u && emit == '\n')) {
+                out[written++] = emit;
+            }
+        }
+        idx++;
+    }
+    while (written > 0u && out[written - 1u] == '\n') written--;
+    out[written] = '\0';
+    return written;
+}
+
+/* Return byte offset into `tail` (length `tail_len`) of the newest <= max_lines lines. */
+static inline size_t yudi_fp_tz_log_tail_last_lines(const char *tail, size_t tail_len, unsigned max_lines)
+{
+    if (!tail || tail_len == 0u || max_lines == 0u) return tail_len;
+    unsigned lines = 1u;
+    for (size_t i = tail_len; i > 0u; --i) {
+        if (tail[i - 1u] == '\n') {
+            if (lines >= max_lines) return i;
+            lines++;
+        }
+    }
+    return 0u;
 }
 
 /* Registered TZ SHM length when log_level == 0: ((payload_len + 111) & ~63u). */

@@ -383,6 +383,132 @@ static void test_t6_low_cmd_dma_dxe_carveout(void) {
     assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, UINT64_MAX) == 0);
 }
 
+static void test_tz_log_parser_and_16k_span(void) {
+    /* 16K span validator */
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, 0x8000ULL, 0x146aa720ULL, 0x3000ULL) == 1);
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, 0x4000ULL, 0x146aa720ULL, 0x3000ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(0x146a9000ULL, 0x8000ULL, 0x146aa720ULL, 0x3000ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, 0x5000ULL, 0x146aa720ULL, 0x3000ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, 0ULL, 0x146aa720ULL, 0x3000ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, 0x8000ULL, 0x146aa720ULL, 0ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(UINT64_MAX - 0x3FFFULL, 0x4000ULL, UINT64_MAX, 0x100ULL) == 0);
+    assert(yudi_fp_tz_log_span_valid(0x146a8000ULL, UINT64_MAX, 0x146aa720ULL, 0x3000ULL) == 0);
+
+    uint8_t raw[YUDI_FP_TZ_LOG_BYTES];
+    char out[256];
+
+    /* 1. V9.2+ non-wrapped ring (wrap=0, offset=120) with embedded NULs & control chars */
+    memset(raw, 0, sizeof(raw));
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, YUDI_FP_TZ_DIAG_VER_V9_2);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x100u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 0x200u);
+    yudi_fp_put_le32(raw + 0x100u - 8u, 0u);    /* wrap */
+    yudi_fp_put_le32(raw + 0x100u - 4u, 120u);  /* offset */
+    const char msg1[] = "\r\n\nline1\x01\x02\x80\xff\r\n\n\nline2\0kept";
+    memcpy(raw + 0x100u, msg1, sizeof(msg1) - 1u);
+    size_t n = yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out));
+    assert(n == strlen("line1\nline2kept") && strcmp(out, "line1\nline2kept") == 0);
+
+    /* 2. V9.2+ wrapped ring (wrap=3, offset=40) chronological stitching */
+    memset(raw, 0, sizeof(raw));
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, YUDI_FP_TZ_DIAG_VER_V9_2);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x80u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 64u);
+    yudi_fp_put_le32(raw + 0x80u - 8u, 3u);   /* wrap */
+    yudi_fp_put_le32(raw + 0x80u - 4u, 40u);  /* offset */
+    memcpy(raw + 0x80u + 40u, "OLD_TAIL\n", 9u);
+    memcpy(raw + 0x80u + 0u, "NEW_HEAD", 8u);
+    n = yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out));
+    assert(strcmp(out, "OLD_TAIL\nNEW_HEAD") == 0 && n == strlen(out));
+
+    /* Tiny out_cap=16 keeps newest tail; out_cap=1 returns 0 and NUL-terminates */
+    char tiny16[16];
+    n = yudi_fp_extract_tz_log_tail(raw, sizeof(raw), tiny16, sizeof(tiny16));
+    assert(n > 0u && n < sizeof(tiny16) && strstr(tiny16, "NEW_HEAD") != NULL);
+    char tiny1[1] = {'X'};
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), tiny1, sizeof(tiny1)) == 0u && tiny1[0] == '\0');
+
+    /* 3. Legacy version (< 0x60002) 16-bit offset/wrap header */
+    memset(raw, 0, sizeof(raw));
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, 0x00050001u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x40u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 64u);
+    yudi_fp_put_le16(raw + 0x40u - 4u, 11u); /* offset */
+    yudi_fp_put_le16(raw + 0x40u - 2u, 0u);  /* wrap */
+    memcpy(raw + 0x40u, "LEGACY_OK!\n", 11u);
+    n = yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out));
+    assert(strcmp(out, "LEGACY_OK!") == 0 && n == 10u);
+
+    /* 4. Negative cases: NULLs, corrupt magic, ring_off < 0x30, OOB ring, offset > ring_len */
+    assert(yudi_fp_extract_tz_log_tail(NULL, sizeof(raw), out, sizeof(out)) == 0u);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), NULL, 16u) == 0u);
+    assert(yudi_fp_extract_tz_log_tail(raw, 0x20u, out, sizeof(out)) == 0u);
+    yudi_fp_put_le32(raw + 0x00u, 0xdeadbeefu);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u);
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, YUDI_FP_TZ_DIAG_VER_V9_2);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x2cu); /* < 0x30 */
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x2f00u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 0x200u); /* ring_off + ring_len > 0x3000 */
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x100u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 0x80u);
+    yudi_fp_put_le32(raw + 0x100u - 4u, 0x81u); /* offset > ring_len */
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u);
+
+    /* 5. P1-1 & P2-1: newest <= 12 lines selection on 20-line tail, wrap=1 offset=0/ring_len,
+     * all-NUL/all-NL, min legacy ring_off=0x2c, and out_cap=2 */
+    char twenty[256];
+    size_t pos = 0u;
+    for (unsigned l = 1u; l <= 20u; ++l) {
+        int w = snprintf(twenty + pos, sizeof(twenty) - pos, "%sL%u", l > 1u ? "\n" : "", l);
+        assert(w > 0);
+        pos += (size_t)w;
+    }
+    const size_t start12 = yudi_fp_tz_log_tail_last_lines(twenty, pos, 12u);
+    assert(strncmp(twenty + start12, "L9\n", 3u) == 0);
+    assert(strstr(twenty + start12, "L20") != NULL);
+    assert(strstr(twenty + start12, "L8") == NULL);
+    assert(yudi_fp_tz_log_tail_last_lines(twenty, pos, 25u) == 0u);
+    assert(yudi_fp_tz_log_tail_last_lines(twenty, pos, 0u) == pos);
+
+    /* wrap=1 with offset=0 and offset=ring_len */
+    memset(raw, 0, sizeof(raw));
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, YUDI_FP_TZ_DIAG_VER_V9_2);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x80u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 16u);
+    yudi_fp_put_le32(raw + 0x80u - 8u, 1u);
+    yudi_fp_put_le32(raw + 0x80u - 4u, 0u);
+    memcpy(raw + 0x80u, "WRAP_ZERO_OK", 12u);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 12u && strcmp(out, "WRAP_ZERO_OK") == 0);
+    yudi_fp_put_le32(raw + 0x80u - 4u, 16u); /* offset == ring_len */
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 12u && strcmp(out, "WRAP_ZERO_OK") == 0);
+    char tiny2[2];
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), tiny2, sizeof(tiny2)) == 1u && strcmp(tiny2, "K") == 0);
+
+    /* wrap=1 with all-NUL and all-newline */
+    memset(raw + 0x80u, 0, 16u);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u && out[0] == '\0');
+    memset(raw + 0x80u, '\n', 16u);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 0u && out[0] == '\0');
+
+    /* Minimum valid legacy ring_off=0x2c */
+    memset(raw, 0, sizeof(raw));
+    yudi_fp_put_le32(raw + 0x00u, YUDI_FP_TZ_DIAG_MAGIC);
+    yudi_fp_put_le32(raw + 0x04u, 0x00050001u);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF, 0x2cu);
+    yudi_fp_put_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN, 16u);
+    yudi_fp_put_le16(raw + 0x2cu - 4u, 5u);
+    yudi_fp_put_le16(raw + 0x2cu - 2u, 0u);
+    memcpy(raw + 0x2cu, "MINOK", 5u);
+    assert(yudi_fp_extract_tz_log_tail(raw, sizeof(raw), out, sizeof(out)) == 5u && strcmp(out, "MINOK") == 0);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -518,6 +644,7 @@ int main(void) {
     test_t4_negative_ctl_and_acm_ttl();
     test_t5_cbor_creds_and_iio_callback();
     test_t6_low_cmd_dma_dxe_carveout();
+    test_tz_log_parser_and_16k_span();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

@@ -864,6 +864,22 @@ int main(void) {
         self.assertIn("kFpCredCboId", probe)
         self.assertIn("yudi_fp_pack_cbor_creds", probe)
         self.assertIn("yudi_fp_iio_handle_cred_cb", probe)
+        # DETECT_SENSOR must run before optional GET_DEV_INFO inside probeQseeChannel
+        pq_start = probe.index("void probeQseeChannel(FpRuntime *rt)")
+        pq_end = probe.index("errno_t fpCtlConnect(", pq_start)
+        pq_body = probe[pq_start:pq_end]
+        self.assertLess(
+            pq_body.index("YUDI_GF_CMD_DETECT_SENSOR"),
+            pq_body.index("YUDI_GF_CMD_GET_DEV_INFO"),
+        )
+        self.assertIn("YUDI_FP_QTEE_ERR_DEFUNCT", probe)
+        self.assertIn("fpLoadGfyudiFromBuf", probe)
+        self.assertIn("if (!logReady) fpDumpTzLogOnFailure();", pq_body)
+        dump_start = probe.index("void fpDumpTzLogOnFailure()")
+        dump_end = probe.index("void probeQseeChannel(", dump_start)
+        dump_body = probe[dump_start:dump_end]
+        self.assertIn("kIOMapReadOnly", dump_body)
+        self.assertIn("yudi_fp_tz_log_span_valid", dump_body)
         bridge = (REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c").read_text(encoding="utf-8")
         self.assertIn("g_gf_cmd_mu", bridge)
         self.assertIn("yudi_fp_fts_valid_name", bridge)
