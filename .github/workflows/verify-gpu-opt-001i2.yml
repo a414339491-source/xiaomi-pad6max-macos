@@ -55,6 +55,15 @@ jobs:
             git -C "$1" rev-parse HEAD
           }
           pin UniXNU 6a8a363
+          aks=UniXNU/drivers/AppleKeyStoreState
+          test "$(git -C UniXNU rev-parse HEAD)" = 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          case "$(git -C "$aks" rev-parse --absolute-git-dir)" in "$WS"/*) ;; *) exit 1;; esac
+          test "$(git -C "$aks" rev-parse --show-toplevel)" = "$WS/$aks"
+          aks_rev=$(git -C UniXNU rev-parse HEAD:drivers/AppleKeyStoreState)
+          pin "$aks" "$aks_rev"
+          test "$(git -C "$aks" rev-parse HEAD)" = "$aks_rev"
+          git -C "$aks" diff --exit-code HEAD --quiet
+          echo "AKS gitlink $aks_rev" > "$WS/aks.txt"
           pin UniXNU/drivers/GopFramebuffer 526b52c
           printf '\n// yudi: pinned GopFramebuffer 526b52c\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
           pin UniXNU/drivers/Adreno740 9bf9160
@@ -616,6 +625,7 @@ jobs:
           xcrun nm -m "$kernel" >"$WS_ROOT/symbols"
           for symbol in lineUpLocked letGoLocked work; do grep -E "GpuDevice[0-9]+${symbol}E" "$WS_ROOT/symbols"; done
           shasum -a 256 "$dir/GpuDevice.o" "$dir/GpuResidency.o" "$dir/GpuScheduler.o" "$lib" "$kernel" kernel/kernel.macho >"$WS_ROOT/sha256.txt"
+          cat "$WS_ROOT/aks.txt"
           echo LATENCY_BEGIN
           cat "$WS_ROOT/results/summary.csv"
           echo LATENCY_END
