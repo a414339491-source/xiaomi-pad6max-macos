@@ -300,11 +300,38 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 fake_os.mkdir(parents=True)
                 (fake_os / "OSObject.h").write_text('#include "GpuHost.h"\n', encoding="utf-8")
                 # Exercise duplicate references and retirement before the worker pins.
+                # Fail only the reverse-index allocation in this model's new test.
+                device = dst / "kernel/GpuDevice.cpp"
+                source = device.read_text(encoding="utf-8")
+                alloc = "IOMallocZero(sizeof(GpuColdLink)*job->linkCount)"
+                self.assertEqual(source.count(alloc), 1)
+                device.write_text("extern bool rejectColdLinks;\n" + source.replace(
+                    alloc, f"(rejectColdLinks ? nullptr : {alloc})"), encoding="utf-8")
                 model = dst / "tests/kernel/gpu-device.cpp"
                 source = model.read_text(encoding="utf-8")
                 main = "int main()\n{"
                 self.assertEqual(source.count(main), 1)
-                model.write_text(source.replace(main, main + r"""
+                model.write_text(source.replace(main, "bool rejectColdLinks=false;\n" + main + r"""
+    {
+        Rig rig;
+        Client a(rig);
+        auto q=a.queue();
+        auto ib=a.ib(1);
+        Rig::surface(1,Page,{&a.task});
+        GpuSurfaceUse x{a.import(1).handle,GpuSurfaceRead,0};
+        rejectColdLinks=true;
+        for(unsigned pass=1;pass<=2;++pass) {
+            if(pass==2)for(unsigned i=0;i<3;++i) {rig.device.tick();rig.settle();}
+            for(unsigned j=1;j<=65;++j) {
+                a.submit(q.handle,{{ib},{x,x}});
+                CHECK(a.c->last && a.c->last->rescueSlot==(j<=64?j:0));
+                CHECK(a.c->last->cold==(j<=64?1u:2u));
+            }
+            rig.run();
+            CHECK(a.slot(q.value_slot)==65*pass && !a.slot(q.fault_slot) && !a.c->first);
+        }
+        rejectColdLinks=false;
+    }
     {
         Rig rig;
         Client a(rig);

@@ -218,6 +218,11 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "};",
         ),
         (
+            "    bool marking=false;",
+            "    uint8_t rescueSlot=0;                             /* one-based, zero when not in the emergency index */\n"
+            "    bool marking=false;",
+        ),
+        (
             "    uint16_t ranges=0;",
             "    uint16_t linkCount=0;                              /* initial cold references, including duplicates */\n"
             "    uint16_t ranges=0;",
@@ -230,8 +235,16 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
     ],
     "kernel/GpuDevice.h": [
         (
+            "    GpuSurface *surfaces_=nullptr;",
+            "    // Bounded allocation-free index. All access is under lock_.\n"
+            "    uint64_t rescueUsed_=0;\n"
+            "    GpuJob *rescueJobs_[64]={};\n"
+            "    GpuSurface *surfaces_=nullptr;",
+        ),
+        (
             "    GpuSurface *next_asked=nullptr;",
             "    GpuSurface *next_asked=nullptr;\n"
+            "    uint64_t rescueMask=0;                            /* one bit per distinct emergency waiter */\n"
             "    GpuColdLink *waiting=nullptr;",
         ),
         (
@@ -281,10 +294,23 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "                // The device mutex keeps the cold set stable across both passes.\n"
             "                job->linkCount=uint16_t(job->cold);\n"
             "                job->links=static_cast<GpuColdLink *>(IOMallocZero(sizeof(GpuColdLink)*job->linkCount));\n"
+            "                uint64_t bit=0;\n"
+            "                if(!job->links && ~rescueUsed_) {\n"
+            "                    const unsigned slot=__builtin_ctzll(~rescueUsed_);\n"
+            "                    bit=uint64_t(1)<<slot;\n"
+            "                    rescueUsed_|=bit;\n"
+            "                    rescueJobs_[slot]=job;\n"
+            "                    job->rescueSlot=uint8_t(slot+1);\n"
+            "                }\n"
             "                for(unsigned i=0,n=0;i<job->surfaces;++i) {\n"
             "                    GpuSurface *s=job->surface()[i];\n"
             "                    if(s->pages==GpuSurfacePages::Wired)continue;\n"
             "                    if(job->links)job->links[n++].attach(s->waiting,job);\n"
+            "                    else if(bit) {\n"
+            "                        // Duplicate references share one completion in this index only.\n"
+            "                        if(s->rescueMask&bit)--job->cold;\n"
+            "                        s->rescueMask|=bit;\n"
+            "                    }\n"
             "                    else s->scanWaiters=true;\n"
             "                }\n"
             "            }\n"
@@ -295,6 +321,15 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "{",
             "void GpuDevice::letGoLocked(GpuJob *job)\n"
             "{\n"
+            "    if(job->rescueSlot) {\n"
+            "        // Cancelled before all arrivals. Clear every membership before reuse.\n"
+            "        const unsigned slot=job->rescueSlot-1;\n"
+            "        const uint64_t bit=uint64_t(1)<<slot;\n"
+            "        for(unsigned i=0;i<job->surfaces;++i)job->surface()[i]->rescueMask&=~bit;\n"
+            "        rescueJobs_[slot]=nullptr;\n"
+            "        rescueUsed_&=~bit;\n"
+            "        job->rescueSlot=0;\n"
+            "    }\n"
             "    if(job->links) {\n"
             "        // A skipped job can retire before the remaining surfaces arrive.\n"
             "        if(job->cold)for(unsigned i=0;i<job->linkCount;++i)job->links[i].detach();\n"
@@ -327,10 +362,23 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "                }\n"
             "                if(status && !job->skipped) {++lost;job->skipped=true;}\n"
             "            }\n"
+            "            uint64_t mask=s->rescueMask;\n"
+            "            s->rescueMask=0;\n"
+            "            while(mask) {\n"
+            "                const unsigned slot=__builtin_ctzll(mask);\n"
+            "                mask&=mask-1;\n"
+            "                GpuJob *job=rescueJobs_[slot];\n"
+            "                if(!--job->cold) {\n"
+            "                    rescueJobs_[slot]=nullptr;\n"
+            "                    rescueUsed_&=~(uint64_t(1)<<slot);\n"
+            "                    job->rescueSlot=0;\n"
+            "                }\n"
+            "                if(status && !job->skipped) {++lost;job->skipped=true;}\n"
+            "            }\n"
             "            if(s->scanWaiters) {\n"
             "                s->scanWaiters=false;\n"
             "                scheduler_.eachPending([&](GpuJob *job) {\n"
-            "                    if(job->links || !job->cold || job->skipped)return;\n"
+            "                    if(job->links || job->rescueSlot || !job->cold || job->skipped)return;\n"
             "                    for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {\n"
             "                        --job->cold;\n"
             "                        if(status && !job->skipped) {++lost;job->skipped=true;}\n"
