@@ -1,0 +1,85 @@
+name: GPU-OPT-001D isolated arm64e TurnipMetal
+on:
+  push:
+    branches: ['verify/gpu-opt-001d-33e68c21']
+    paths: ['.github/workflows/verify-gpu-opt-001d.yml']
+permissions:
+  contents: read
+concurrency:
+  group: yudi-selfhosted-turnipmetal
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'a414339491-source/xiaomi-pad6max-macos' && github.run_attempt == 1
+    runs-on: self-hosted
+    timeout-minutes: 180
+    env:
+      LC_ALL: C
+      TZ: UTC
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Build pinned arm64e userspace and verify submitted objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS=$(mktemp -d "$RUNNER_TEMP/gpu001d.XXXXXX")
+          trap 'rm -rf "$WS"' EXIT
+          cd "$WS"
+          export GIT_CONFIG_GLOBAL="$WS/gitconfig"
+          export PATH="$HOME/yudi-tools/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          CANDIDATE=552237d404939f585ab89f62328c98b72a047647
+          PIN=9800a18bd7751120d14d04333ea1735c7b4d87b3
+          echo "candidate=$CANDIDATE pin=$PIN workflow=$GITHUB_SHA"
+          CACHE="$HOME/yudi-ci-ws"
+          mkdir source tm cache cache/backend
+          unpack() {
+            curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 180 "https://codeload.github.com/$1/tar.gz/$2" -o "$3.tar.gz"
+            tar -xzf "$3.tar.gz" -C "$3" --strip-components 1
+          }
+          unpack "$GITHUB_REPOSITORY" "$CANDIDATE" source
+          echo "dbbb120efdb3260a9ed52c4813d3dc6a5169693d21cb3eb042191de775f9f508  source/scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
+          echo "9c5beea67dfa4403ba8f923a332f1f92f406ab6955d6876fc47344e9d44bbf03  source/tests/test_yudi_turnip_a730.py" | shasum -a 256 -c -
+          if git -C "$CACHE/TurnipMetal-build-src" cat-file -e "$PIN^{commit}" 2>/dev/null; then
+            git -C "$CACHE/TurnipMetal-build-src" archive "$PIN" | tar -xf - -C tm
+          else
+            unpack yzddmr6/TurnipMetal "$PIN" tm
+          fi
+          for d in inputs backend/store "backend/mesa-*.tar.gz"; do
+            for p in "$CACHE"/TurnipMetal-cache/$d; do
+              if [ -e "$p" ]; then cp -cR "$p" "cache/$(dirname "$d")/"; fi
+            done
+          done
+          VENV="$HOME/yudi-tools/turnip-venv"
+          if [ ! -x "$VENV/bin/meson" ]; then
+            VENV="$WS/venv"
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install meson mako pyyaml packaging
+          fi
+          export PATH="$VENV/bin:$PATH"
+          python3 --version
+          meson --version
+          ninja --version
+          python3 -u source/scripts/build_turnipmetal_macos.py --turnip-dir "$WS/tm" --cache-dir "$WS/cache" --output "$WS/out" --pagesize 16384 --jobs "$(sysctl -n hw.ncpu)" >build.log 2>&1 || { tail -80 build.log; exit 1; }
+          tail -12 build.log
+          MESA=cache/backend/mesa/src/freedreno/vulkan/darwin/backend/queue.cc
+          cmp tm/backend/queue.cc "$MESA"
+          echo "25159627bc2ce998eb6a1ba552fa05b14a05b232d37448c7bb4acb8c964c53fd  $MESA" | shasum -a 256 -c -
+          OBJ=$(find cache/backend/build-driver -type f -name '*queue.cc.o' | grep -E 'backend[_/]queue.cc.o$')
+          test -s "$OBJ"
+          LIB=cache/backend/driver/libadreno.a
+          xcrun ar -p "$LIB" "$(basename "$OBJ")" >member.o
+          cmp "$OBJ" member.o
+          BIN=out/TurnipMetal.bundle/Contents/MacOS/TurnipMetal
+          DYLIB=out/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib
+          file "$OBJ" "$BIN" "$DYLIB"
+          for f in "$OBJ" "$BIN" "$DYLIB"; do xcrun lipo "$f" -verify_arch arm64e; done
+          shasum -a 256 source/scripts/patch_turnipmetal_a730.py source/tests/test_yudi_turnip_a730.py tm/backend/queue.cc "$MESA" "$OBJ" "$LIB" "$BIN" "$DYLIB" out/trust.json >manifest
+          echo GPU001D_BEGIN
+          cat manifest
+          echo GPU001D_END
+          shasum -a 256 -c manifest
