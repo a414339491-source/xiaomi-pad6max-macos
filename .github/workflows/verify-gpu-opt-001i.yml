@@ -1,0 +1,380 @@
+name: GPU-OPT-001I isolated 16K XNU verification
+on:
+  push:
+    branches: ['verify/gpu-opt-001i-33e68c21']
+    paths: ['.github/workflows/verify-gpu-opt-001i.yml']
+permissions:
+  contents: read
+concurrency:
+  group: yudi-selfhosted-xnu
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'a414339491-source/xiaomi-pad6max-macos' && github.run_attempt == 1
+    runs-on: self-hosted
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '16'
+      UNIXNU_XNU_TARGET: macosx
+      YUDI_PLACEHOLDER_FW: '1'
+      LC_ALL: C
+      LANG: C
+      TZ: UTC
+    steps:
+      - name: Check candidate and isolate the existing runner source cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          CANDIDATE=3f35158d9a206d603d67f1982dc5acb9215d9341
+          echo "Candidate: $CANDIDATE workflow: $GITHUB_SHA"
+          WS=$(mktemp -d "$RUNNER_TEMP/gpu001i.XXXXXX")
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_GLOBAL=$WS/gitconfig" >> "$GITHUB_ENV"
+          export GIT_CONFIG_GLOBAL="$WS/gitconfig"
+          CACHE="$HOME/yudi-ci-ws"
+          test -d "$CACHE/UniXNU/out/feeds"
+          mkdir "$WS/yudi-port-lab"
+          curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 -fsSL \
+            "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$CANDIDATE" -o "$WS/source.tar.gz"
+          tar -xzf "$WS/source.tar.gz" -C "$WS/yudi-port-lab" --strip-components 1
+          cd "$WS/yudi-port-lab"
+          echo "7f242f6bd205a4ee4a88bfdefa7c1ffbd2450cf8a08e5f44a71adf589b955d28  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
+          cd "$WS"
+          for repo in UniXNU-sheng TurnipMetal .cache-qcom-camera .cache-qcom-iris linux-ath11k; do
+            cp -cR "$CACHE/$repo" "$repo"
+          done
+          mkdir -p UniXNU/out
+          for src in "$CACHE"/UniXNU/* "$CACHE"/UniXNU/.[!.]*; do
+            case "${src##*/}" in out|build|.cache) continue;; esac
+            cp -cR "$src" UniXNU/
+          done
+          cp -cR "$CACHE/UniXNU/out/feeds" UniXNU/out/
+          pin() {
+            git -C "$1" checkout -f --detach "$2"
+            git -C "$1" rev-parse HEAD
+          }
+          pin UniXNU 6a8a363
+          pin UniXNU/drivers/GopFramebuffer 526b52c
+          printf '\n// yudi: pinned GopFramebuffer 526b52c\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          pin UniXNU/drivers/Adreno740 9bf9160
+          pin UniXNU-sheng 632d260efe314b07a481d260367b4d4984a2c4b2
+          pin .cache-qcom-camera e84684dd850a3c9e4bd5dd3c1ed680af861c92af
+          pin .cache-qcom-iris 3944d59
+          pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
+          echo "f7c5640aaee77b7c723e0f1de98d61ab812c4e926162fb1d4e72ff27bb5c1a96  TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+          echo "$HOME/yudi-tools/bin" >> "$GITHUB_PATH"
+          echo /opt/homebrew/opt/bison/bin >> "$GITHUB_PATH"
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
+          if test -d /Applications/Xcode_26.6.app/Contents/Developer; then
+            echo DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer >> "$GITHUB_ENV"
+          fi
+      - name: Verify the exact candidate and prepare the isolated host models
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/yudi-port-lab"
+          echo "74b9409903bfa7418a45290cd2bfc667a1ea998bc2c54ba879d8a206c09e87aa  tests/test_yudi_turnip_a730.py" | shasum -a 256 -c -
+          cd "$WS_ROOT"
+          xcodebuild -version
+          mkdir -p candidate/inc/IOKit candidate/inc/libkern/c++
+          cp -R TurnipMetal/kernel candidate/
+          cp TurnipMetal/gpu_abi.h candidate/
+          python3 yudi-port-lab/scripts/patch_turnipmetal_a730.py --dir candidate --mode kernel
+          for name in IOKit/IOTypes.h IOKit/IOLib.h IOKit/IOBufferMemoryDescriptor.h libkern/c++/OSObject.h; do
+            echo '#include "GpuHost.h"' > "candidate/inc/$name"
+          done
+      - name: Stage exact 16K kernel sources and check input
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$WS_ROOT" --page-size 16k --turnip-dir "$WS_ROOT/TurnipMetal"
+          echo "3a6a3c68a739c3b237ab92ed1fecd4eea58dd38fa11d1f797bf278a97367572f  yudi-device/drivers/TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+          echo "3752247e0d79be59085c579e84aa59837d4581de6e9b332d209a8722dbf71626  yudi-device/drivers/TurnipMetal/kernel/GpuDevice.cpp" | shasum -a 256 -c -
+          cmp candidate/kernel/GpuDevice.cpp yudi-device/drivers/TurnipMetal/kernel/GpuDevice.cpp
+          echo "3e346cb5a7fef6dd8c1e35d10a83f4cc28a937231f233fd4bc0620b4b7431241  yudi-device/drivers/TurnipMetal/kernel/GpuResidency.cpp" | shasum -a 256 -c -
+          cmp candidate/kernel/GpuResidency.cpp yudi-device/drivers/TurnipMetal/kernel/GpuResidency.cpp
+          echo "139051c3aa3fa4c37c7f4ce9013017903bf75bcbee97a89e7c9d49171437b320  yudi-device/drivers/TurnipMetal/kernel/GpuDevice.h" | shasum -a 256 -c -
+          cmp candidate/kernel/GpuDevice.h yudi-device/drivers/TurnipMetal/kernel/GpuDevice.h
+          echo "89c13576c776a0635052c4a828e40d57cf6d6c15022df270dde4c080546beed3  yudi-device/drivers/TurnipMetal/kernel/GpuScheduler.h" | shasum -a 256 -c -
+          cmp candidate/kernel/GpuScheduler.h yudi-device/drivers/TurnipMetal/kernel/GpuScheduler.h
+          cd UniXNU
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
+          ./unixnu defconfig yudi_macos27_16k_defconfig -D ../yudi-device --os macos-27
+          ./unixnu fetch --os macos-27 xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
+      - name: Test host concurrency and allocation fallback with ThreadSanitizer
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          cat >stress.cpp <<'INPUT'
+          #include "GpuRig.h"
+          #include <thread>
+          #include <atomic>
+          #include <cassert>
+          #include <mutex>
+          #include <unistd.h>
+          #include <sys/mman.h>
+          #include <cstdio>
+          static std::mutex guard;
+          static std::map<void*,size_t> live;
+          static size_t allocated,freed;
+          static bool reject;
+          static size_t pageSize=getpagesize();
+          void *trackedAlloc(size_t bytes){
+           std::lock_guard l(guard);
+           if(reject)return nullptr;
+           assert(bytes%8==0);size_t span=(bytes+pageSize-1)/pageSize*pageSize;
+           auto base=(char*)mmap(nullptr,span+pageSize,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+           assert(base!=MAP_FAILED&&!mprotect(base+span,pageSize,PROT_NONE));
+           void* ptr=base+span-bytes;
+           assert(live.emplace(ptr,bytes).second);++allocated;return ptr;
+          }
+          void trackedFree(void* ptr,size_t bytes){
+           std::lock_guard l(guard);
+           assert(live.at(ptr)==bytes);
+           size_t span=(bytes+pageSize-1)/pageSize*pageSize;assert(!mprotect((char*)ptr+bytes-span,span,PROT_NONE));
+           live.erase(ptr);++freed;
+          }
+          static std::atomic<size_t> linkBytes,linkCalls,rejected;
+          static bool failLinks;
+          void *trackedLinks(size_t n){
+           if(failLinks){++rejected;return nullptr;}
+           ++linkCalls;linkBytes+=n;return trackedAlloc(n);
+          }
+          size_t visits;
+          static std::atomic<int> gate;
+          void beforePin(){
+           int expected=1;
+           if(gate.compare_exchange_strong(expected,2))while(gate.load()==2)std::this_thread::yield();
+          }
+          static void scaling(unsigned n,unsigned ready){
+           Rig rig;Client a(rig);auto q=a.queue();
+           std::vector<GpuSurfaceUse> uses;
+           for(unsigned i=1;i<=n;i++){
+            Rig::surface(i,Page,{&a.task});
+            uses.push_back({a.import(i).handle,GpuSurfaceRead,0});
+            if(i==ready)rig.settle();
+           }
+           for(int pass=0;pass<2;pass++){
+            visits=0;size_t before=linkBytes.load(),calls=linkCalls.load();
+            a.submit(q.handle,{{a.ib(1)},uses});rig.run();
+            CHECK(a.slot(q.value_slot)==unsigned(pass+1)&&!a.slot(q.fault_slot));
+            size_t extra=linkBytes.load()-before;
+            assert(extra==((INDEXED&&!pass)?(n-ready)*3*sizeof(void*):0));
+            assert(linkCalls.load()-calls==(extra?1:0));
+            printf("linkBytes=%zu ",extra);
+            printf("N=%u ready=%u pass=%d visits=%zu jobBytes=%zu\n",n,ready,pass,visits,GpuJob::bytes(1,n,n,0,0));
+            CHECK(visits==(pass?0:(n-ready)*(INDEXED?1:n)));
+           }
+          }
+          static void failure(bool fallback){
+           Rig rig;Client a(rig);auto q=a.queue();
+           auto &pg=*Rig::surface(1,Page,{&a.task})->memory->pages;pg.refused=true;
+           auto b=a.import(1);Rig::surface(2,Page,{&a.task});auto c=a.import(2);
+           GpuSurfaceUse x{b.handle,GpuSurfaceRead,0},y{c.handle,GpuSurfaceRead,0};
+           uint64_t out=0;
+           auto ib=a.ib(1);
+           reject=true;CHECK(a.submit(q.handle,{{ib},{x}},&out)==kIOReturnNoMemory);reject=false;
+           CHECK(a.submit(q.handle,{{ib},{x,{0,GpuSurfaceRead,0}}},&out)==kIOReturnBadArgument);
+           failLinks=fallback; a.submit(q.handle,{{ib},{x,y,x,y}});failLinks=false;
+           a.submit(q.handle,{{a.ib(2)},{y,y}});
+           rig.run();
+           CHECK(a.slot(q.value_slot)==2&&a.slot(q.fault_slot)==1&&rig.ran.size()==1&&rig.ran[0]==2);
+           CHECK(rig.lines.size()==1&&rig.lines[0].find("skipped 1 jobs")!=std::string::npos);
+           pg.refused=false;a.submit(q.handle,{{a.ib(3)},{x,x}});rig.run();
+           CHECK(a.slot(q.value_slot)==3&&a.slot(q.fault_slot)==1&&rig.ran.back()==3);
+          }
+          static void cancel(unsigned victim,bool fallback){
+           Rig rig;Client a(rig),b(rig),c(rig);
+           Client* clients[]={&a,&b,&c};
+           Rig::surface(1,Page,{&a.task,&b.task,&c.task});
+           for(auto p:clients){
+            auto v=p->import(1);GpuSurfaceUse use{v.handle,GpuSurfaceRead,0};
+            failLinks=fallback && p==clients[victim];
+            p->submit(p->queue().handle,{{p->ib(5)},{use,use}});
+           }
+           failLinks=false;auto prior=freed;
+           auto p=clients[victim];
+           rig.device.close(p->c);rig.device.forget(p->c);p->c=nullptr;
+           assert(rig.step());rig.device.completed();rig.device.retired();
+           assert(freed==prior+1+(INDEXED&&!fallback));
+           visits=0;rig.run();
+           CHECK(rig.ran.size()==2&&visits==4);
+          }
+          static void mixed(){
+           Rig rig;Client a(rig);auto q=a.queue();
+           Rig::surface(1,Page,{&a.task});auto v=a.import(1);
+           GpuSurfaceUse u{v.handle,GpuSurfaceRead,0};
+           for(int i=0;i<6;i++){
+            failLinks=i%2;a.submit(q.handle,{{a.ib(i+1)},{u,u,u}});
+           }
+           failLinks=false;visits=0;rig.run();
+           CHECK(visits==18&&a.slot(q.value_slot)==6&&rig.ran.size()==6&&!a.slot(q.fault_slot));
+          }
+          static void parallel(){
+           Rig rig;Client a(rig);auto q=a.queue();
+           Rig::surface(1,Page,{&a.task});
+           GpuSurfaceUse u{a.import(1).handle,GpuSurfaceRead,0};
+           auto ib=a.ib(1);
+           rig.asleep=true;visits=0;gate=1;
+           std::thread pin([&]{rig.settle();});
+           while(gate.load()!=2)std::this_thread::yield();
+           std::thread threads[4];
+           for(auto &t:threads)t=std::thread([&]{for(int j=0;j<8;j++)a.submit(q.handle,{{ib},{u,u}});});
+           for(auto &t:threads)t.join();
+           gate=3;pin.join();rig.run();
+           CHECK(a.slot(q.value_slot)==32&&rig.ran.size()==32&&visits==64&&!a.slot(q.fault_slot));
+          }
+          static void racing(){
+           Rig rig;Client a(rig);auto q=a.queue();rig.down=true;
+           Rig::surface(1,Page,{&a.task});
+           GpuSurfaceUse u{a.import(1).handle,GpuSurfaceRead,0};auto ib=a.ib(1);
+           visits=0;gate=1;size_t initial=linkBytes.load();
+           std::thread pin([&]{rig.settle();});
+           while(gate.load()!=2)std::this_thread::yield();
+           a.submit(q.handle,{{ib},{u,u}});
+           std::atomic<int> ready{0};
+           std::thread threads[4];
+           for(auto &t:threads)t=std::thread([&]{
+            ++ready;while(gate.load()==2)std::this_thread::yield();
+            for(int i=0;i<8;++i)a.submit(q.handle,{{ib},{u,u}});
+           });
+           while(ready!=4)std::this_thread::yield();
+           gate=3;pin.join();
+           for(auto &t:threads)t.join();
+           assert(visits>=2&&visits<=66&&visits%2==0);
+           if(INDEXED)assert(linkBytes.load()-initial==visits*3*sizeof(void*));
+           rig.down=false;rig.device.retired();rig.run();
+           CHECK(a.slot(q.value_slot)==33&&rig.ran.size()==33&&!a.slot(q.fault_slot));
+          }
+          static int lost(){
+           {
+            Rig rig;Client a(rig);
+            auto q=a.queue();
+            Rig::surface(1,Page,{&a.task});
+            GpuSurfaceUse u{a.import(1).handle,GpuSurfaceRead,0};
+            a.submit(q.handle,{{a.ib(9)},{u,u}});
+            assert(live.size()==1+INDEXED);
+            rig.device.halt(true);rig.device.lose();rig.settle();
+            assert(a.c->first && !a.c->first->cold && live.size()==1);
+          #if INDEXED
+            assert(!a.c->first->links);
+          #endif
+            printf("lost after worker drain: indexLive=0 retainedJobs=%zu\n",live.size());
+           }
+           HostShutdown();return failures!=0;
+          }
+          int main(int argc,char**){
+           if(argc>1)return lost();
+           setvbuf(stdout,nullptr,_IONBF,0);
+           printf("job=%zu surface=%zu maxJob=%zu\n",sizeof(GpuJob),sizeof(GpuSurface),GpuJob::bytes(0,255,255,0,0));
+           for(unsigned n:{1u,8u,32u,64u,128u,254u})scaling(n,0);
+           for(unsigned ready:{32u,64u,96u,127u,128u})scaling(128,ready);
+           mixed();failure(false);failure(true);puts("fault tests complete");
+           for(unsigned i=0;i<3;i++){cancel(i,false);cancel(i,true);}
+           puts("cancel head/middle/tail complete");
+           for(int i=0;i<16;i++)parallel();
+           for(int i=0;i<32;i++)racing();
+           puts("publication race 32 x 33 complete");
+           HostShutdown();
+           printf("index allocations=%zu bytes=%zu injectedFailures=%zu\n",linkCalls.load(),linkBytes.load(),rejected.load());
+           printf("parallel=16x32 allocated=%zu freed=%zu live=%zu failures=%d\n",allocated,freed,live.size(),failures);
+           return failures||!live.empty()||allocated!=freed;
+          }
+          INPUT
+          echo "1b208ca487d38aa67ed29555ffd0ae4493d7a8311024486030b9d85c6eceb537  stress.cpp" | shasum -a 256 -c -
+          cat >instrument.py <<'INPUT'
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          def change(f,old,new):
+           p=root/'kernel'/f
+           s=p.read_text()
+           assert s.count(old)==1,(old,s.count(old))
+           p.write_text(s.replace(old,new))
+          d='GpuDevice.cpp'
+          r='GpuResidency.cpp'
+          change(d,'#include "GpuDevice.h"','#include "GpuDevice.h"\nextern void *trackedAlloc(size_t);extern void trackedFree(void *,size_t);')
+          change(d,'IOMallocZero(GpuJob::bytes','trackedAlloc(GpuJob::bytes')
+          change(d,'IOFree(job,GpuJob::bytes','trackedFree(job,GpuJob::bytes')
+          change(r,'#include "GpuDevice.h"','#include "GpuDevice.h"\nextern size_t visits;extern void beforePin();')
+          change(r,'IOReturn status=charge(s->memory.bytes(),render_server);','beforePin();IOReturn status=charge(s->memory.bytes(),render_server);')
+          if root.name=='base':
+           change(r,'if(job->surface()[i]==s) {','if((++visits,job->surface()[i]==s)) {')
+          else:
+           change(r,'GpuJob *job=link->job;','++visits;GpuJob *job=link->job;')
+           change(r,'if(job->surface()[i]==s) {','if((++visits,job->surface()[i]==s)) {')
+           change(d,'extern void *trackedAlloc(size_t);','extern void *trackedLinks(size_t);extern void *trackedAlloc(size_t);')
+           change(d,'IOMallocZero(sizeof(GpuColdLink)','trackedLinks(sizeof(GpuColdLink)')
+           change(d,'IOFree(job->links,','trackedFree(job->links,')
+           change(r,'extern size_t visits;', 'extern void trackedFree(void *,size_t);extern size_t visits;')
+           change(r,'IOFree(job->links,','trackedFree(job->links,')
+          INPUT
+          echo "0ca4dae6250a53c48f2e6b784b7f5e430b3fe3accd621285d8c2908402f00fed  instrument.py" | shasum -a 256 -c -
+          python3 instrument.py candidate
+          h=TurnipMetal/tests/kernel
+          k=candidate/kernel
+          clang -std=c11 -O1 -g -fsanitize=thread -I "$k/ArmSmmu4K" -c "$k/ArmSmmu4K/ArmSmmu4KPaged.c" -o candidate/page.o
+          clang++ -DINDEXED=1 -std=c++20 -O1 -g -fsanitize=thread -DGPU_HOST_TEST=1 -I candidate/inc -I "$h/fake" -I "$h" -I "$k" -I "$k/ArmSmmu4K" -I candidate "$k"/GpuDevice.cpp "$k"/GpuResidency.cpp "$k"/GpuScheduler.cpp "$k"/GpuSpace.cpp "$k"/GpuSurfaceCache.cpp "$h/HostSched.cpp" "$k"/GpuMemory.cpp stress.cpp candidate/page.o -pthread -o candidate/rig
+          shasum -a 256 candidate/rig
+          export TSAN_OPTIONS=halt_on_error=1
+          candidate/rig 2>&1 | tee stress.log
+          candidate/rig lost 2>&1 | tee -a stress.log
+          echo TSAN_PASS >>stress.log
+      - name: Full unprelinked XNU build and object verification
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/UniXNU"
+          out=out/yudi/macos-27.3-26C5035r/yudi_macos27_16k
+          test ! -e "$out/tree/build/native-legacy-display/yudi-gpu/turnip/GpuResidency.o"
+          # build-yudi-legacy-display-27.py:1060-1063 uses the Apple 188 headers.
+          ion="bb910e2b458939f6b1f53c0fa6907f258b431ea4"
+          rel="$out/tree/.cache/IONetworkingFamily-188"
+          cache="$HOME/yudi-ci-ws/UniXNU/$rel"
+          mkdir -p "$rel"
+          if test -d "$cache/.git" && git -C "$cache" cat-file -e "$ion^{commit}"; then
+            git -C "$cache" archive "$ion" | tar -xf - -C "$rel"
+            git config --global "url.file://$cache.insteadOf" https://github.com/apple-oss-distributions/IONetworkingFamily.git
+          else
+            curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 -fsSL \
+              "https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/$ion" -o "$WS_ROOT/ion.tar.gz"
+            echo "fc2368de172b6304d72712e868b397b57461101db9d19c818de34fa4150cb3a2  $WS_ROOT/ion.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$WS_ROOT/ion.tar.gz" -C "$rel" --strip-components 1
+          fi
+          test -s "$rel/IONetworkController.h"
+          echo "Prepared IONetworkingFamily-188 at $ion"
+          touch "$WS_ROOT/start"
+          ./unixnu build kernel --os macos-27 --skip-prelink
+          cd "$out"
+          dir=tree/build/native-legacy-display/yudi-gpu/turnip
+          lib=tree/build/native-legacy-display/libNativeLegacyDisplay.late.a
+          kernel=tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+          for f in "$lib" "$kernel" "$dir/GpuDevice.o" "$dir/GpuResidency.o" "$dir/GpuScheduler.o"; do
+            test -s "$f" && test "$f" -nt "$WS_ROOT/start" || exit 1
+          done
+          for o in GpuDevice.o GpuResidency.o GpuScheduler.o; do
+            xcrun ar -p "$lib" "$o" | cmp - "$dir/$o"
+            echo "archive matched $o"
+          done
+          cmp "$kernel" kernel/kernel.macho
+          file "$dir/GpuDevice.o" "$dir/GpuResidency.o" "$dir/GpuScheduler.o" "$kernel"
+          xcrun nm -m "$kernel" >"$WS_ROOT/symbols"
+          for symbol in lineUpLocked letGoLocked work; do grep -E "GpuDevice[0-9]+${symbol}E" "$WS_ROOT/symbols"; done
+          shasum -a 256 "$dir/GpuDevice.o" "$dir/GpuResidency.o" "$dir/GpuScheduler.o" "$lib" "$kernel" kernel/kernel.macho >"$WS_ROOT/sha256.txt"
+          echo GPU001I_BEGIN
+          cat "$WS_ROOT/sha256.txt"
+          echo GPU001I_END
+          shasum -a 256 -c "$WS_ROOT/sha256.txt"
+          cd "$WS_ROOT"
+          echo "candidate=3f35158d9a206d603d67f1982dc5acb9215d9341 workflow=$GITHUB_SHA pin=$(git -C TurnipMetal rev-parse HEAD)"
+          shasum -a 256 yudi-port-lab/scripts/patch_turnipmetal_a730.py yudi-port-lab/tests/test_yudi_turnip_a730.py yudi-device/drivers/TurnipMetal/kernel/{GpuDevice.cpp,GpuResidency.cpp,GpuDevice.h,GpuScheduler.h} stress.cpp instrument.py candidate/rig >sources.txt
+          cat sources.txt
+          shasum -a 256 -c sources.txt
+          tail -6 stress.log
+      - name: Clean only the isolated temporary checkout
+        if: always()
+        run: |
+          case "$WS_ROOT" in "$RUNNER_TEMP"/gpu001i.??????) rm -rf "$WS_ROOT";; esac
