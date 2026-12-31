@@ -67,6 +67,8 @@ constexpr uint32_t kFpFtsMemId  = QTEE_OBJ_NS_BIT | 0x204u;
 constexpr uint32_t kFpFtsCboId  = QTEE_OBJ_NS_BIT | 0x205u;
 constexpr uint32_t kFpFtsMapId  = QTEE_OBJ_NS_BIT | 0x206u;
 constexpr uint32_t kFpCredCboId = QTEE_OBJ_NS_BIT | 0x207u;
+constexpr uint32_t kFpCmdMemId  = QTEE_OBJ_NS_BIT | 0x208u;
+constexpr uint32_t kFpCmdMapId  = QTEE_OBJ_NS_BIT | 0x209u;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
@@ -289,6 +291,7 @@ struct FpRuntime {
     uint64_t bioUnlockedMs;
     uint8_t credCbor[YUDI_FP_CRED_CBOR_BYTES];
     uint8_t credMode;
+    uint32_t cmdMapCalls;
 };
 
 struct FpCtlClient {
@@ -717,6 +720,15 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
                     cb->args[cNib].b.size = sizeof(info);
                     cb->args[cNib + cNob + cNio].o = kFpFtsMapId;
                     res = QTEE_MSG_OK;
+                } else if (memObj == kFpCmdMemId && rt->qseeCmd.pa && rt->qseeCmd.size &&
+                           off <= rt->qseeOut.size &&
+                           sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
+                    qtee_mapping_info info{rt->qseeCmd.pa, rt->qseeCmd.size, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpCmdMapId;
+                    rt->cmdMapCalls++;
+                    res = QTEE_MSG_OK;
                 }
             }
         } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_YIELD) {
@@ -886,18 +898,18 @@ int sendTaCmdLocked(FpRuntime *rt, uint32_t targetId, uint32_t cmdId, uint32_t t
     flushRange(rt->qseeCmd.va, regLen);
 
     const uint32_t is64 = 1u;
-    const uint8_t empty = 0;
+    const uint32_t embOff = 0u;
     const qtee_buf_desc cib[4] = {
         {req, nullptr, sizeof req},
         {rspIn, nullptr, sizeof rspIn},
-        {&empty, nullptr, 0},
+        {&embOff, nullptr, sizeof embOff},
         {&is64, nullptr, sizeof is64},
     };
     const qtee_buf_desc cob[2] = {
         {nullptr, reqOut, sizeof reqOut},
         {nullptr, rspOut, sizeof rspOut},
     };
-    const uint32_t cio[4] = {QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
+    const uint32_t cio[4] = {kFpCmdMemId, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
     uint32_t cobSizes[2] = {0, 0};
     const int rc = qseeInvoke(rt, rt->appController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
                               cio, 4, nullptr, 0);
@@ -1188,12 +1200,13 @@ void probeQseeChannel(FpRuntime *rt) {
     const int32_t logVerRc = gFp.state.ta_ver_rc;
     const int32_t logDetRc = gFp.state.ta_sensor_rc;
     const uint32_t logReady = gFp.state.ta_ready;
+    const uint32_t logMaps = rt->cmdMapCalls;
     char logVer[48];
     strlcpy(logVer, gFp.state.ta_ver[0] ? gFp.state.ta_ver : "none", sizeof logVer);
     if (lock) IOLockUnlock(lock);
-    IOLog("[yudi-fp] QTEE gfyudi init ver_irc=%d ver_rc=%d ver=%s det_irc=%d det_rc=%d hdr=%d rst=%u chip=%u maxf=%u hat=%u sp=%u ta_ready=%u\n",
+    IOLog("[yudi-fp] QTEE gfyudi init ver_irc=%d ver_rc=%d ver=%s det_irc=%d det_rc=%d hdr=%d rst=%u chip=%u maxf=%u hat=%u sp=%u ta_ready=%u maps=%u\n",
           verInvokeRc, logVerRc, logVer, detInvokeRc, logDetRc, detHdrRc,
-          detRstFlag, detChip, detMaxF, detHat, detSp, logReady);
+          detRstFlag, detChip, detMaxF, detHat, detSp, logReady, logMaps);
 }
 
 errno_t fpCtlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {
