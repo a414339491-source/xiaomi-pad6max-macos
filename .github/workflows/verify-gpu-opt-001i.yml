@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CANDIDATE=3f35158d9a206d603d67f1982dc5acb9215d9341
+          CANDIDATE=7699e1b02543c388d857f5bec9433bf90717a583
           echo "Candidate: $CANDIDATE workflow: $GITHUB_SHA"
           WS=$(mktemp -d "$RUNNER_TEMP/gpu001i.XXXXXX")
           echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
@@ -39,7 +39,7 @@ jobs:
             "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$CANDIDATE" -o "$WS/source.tar.gz"
           tar -xzf "$WS/source.tar.gz" -C "$WS/yudi-port-lab" --strip-components 1
           cd "$WS/yudi-port-lab"
-          echo "7f242f6bd205a4ee4a88bfdefa7c1ffbd2450cf8a08e5f44a71adf589b955d28  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
+          echo "2c0b39032a1a270af44e8d8abe058cdecdaae82c0532df07d28c171bd9236564  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
           cd "$WS"
           for repo in UniXNU-sheng TurnipMetal .cache-qcom-camera .cache-qcom-iris linux-ath11k; do
             cp -cR "$CACHE/$repo" "$repo"
@@ -92,7 +92,7 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
           python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$WS_ROOT" --page-size 16k --turnip-dir "$WS_ROOT/TurnipMetal"
           echo "3a6a3c68a739c3b237ab92ed1fecd4eea58dd38fa11d1f797bf278a97367572f  yudi-device/drivers/TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
-          echo "3752247e0d79be59085c579e84aa59837d4581de6e9b332d209a8722dbf71626  yudi-device/drivers/TurnipMetal/kernel/GpuDevice.cpp" | shasum -a 256 -c -
+          echo "1ced82eabfb703c18d9e47de1774bae85d42c966ab18ae76669819a6c6ebd665  yudi-device/drivers/TurnipMetal/kernel/GpuDevice.cpp" | shasum -a 256 -c -
           cmp candidate/kernel/GpuDevice.cpp yudi-device/drivers/TurnipMetal/kernel/GpuDevice.cpp
           echo "3e346cb5a7fef6dd8c1e35d10a83f4cc28a937231f233fd4bc0620b4b7431241  yudi-device/drivers/TurnipMetal/kernel/GpuResidency.cpp" | shasum -a 256 -c -
           cmp candidate/kernel/GpuResidency.cpp yudi-device/drivers/TurnipMetal/kernel/GpuResidency.cpp
@@ -147,6 +147,7 @@ jobs:
           size_t visits;
           static std::atomic<int> gate;
           void beforePin(){
+           int skip=4;if(gate.compare_exchange_strong(skip,1))return;
            int expected=1;
            if(gate.compare_exchange_strong(expected,2))while(gate.load()==2)std::this_thread::yield();
           }
@@ -222,10 +223,11 @@ jobs:
            rig.asleep=true;visits=0;gate=1;
            std::thread pin([&]{rig.settle();});
            while(gate.load()!=2)std::this_thread::yield();
+           std::thread reporter([&]{char out[2048];for(int i=0;i<32;i++)assert(rig.device.describe(out,sizeof out)>0);});
            std::thread threads[4];
            for(auto &t:threads)t=std::thread([&]{for(int j=0;j<8;j++)a.submit(q.handle,{{ib},{u,u}});});
            for(auto &t:threads)t.join();
-           gate=3;pin.join();rig.run();
+           reporter.join();gate=3;pin.join();rig.run();
            CHECK(a.slot(q.value_slot)==32&&rig.ran.size()==32&&visits==64&&!a.slot(q.fault_slot));
           }
           static void racing(){
@@ -250,6 +252,40 @@ jobs:
            rig.down=false;rig.device.retired();rig.run();
            CHECK(a.slot(q.value_slot)==33&&rig.ran.size()==33&&!a.slot(q.fault_slot));
           }
+          bool concurrentPower=false;
+          static void awake(){
+           concurrentPower=true;
+           Rig rig;Client a(rig);auto q=a.queue();
+           Rig::surface(1,Page,{&a.task});GpuSurfaceUse u{a.import(1).handle,GpuSurfaceRead,0};
+           auto ib=a.ib(8);rig.settle();
+           for(unsigned i=0;i<32;i++){
+            std::atomic<unsigned> ready{0};
+            auto push=[&]{++ready;while(ready<2)std::this_thread::yield();a.submit(q.handle,{{ib},{u}});};
+            std::thread x(push),y(push);x.join();y.join();rig.run();
+            assert(a.slot(q.value_slot)==2*(i+1)&&!rig.onRing()&&!a.c->first);
+           }
+           concurrentPower=false;
+          }
+          static void cancelDuringPin(bool fallback){
+           Rig rig;Client a(rig),b(rig);
+           Rig::surface(1,Page,{&a.task});
+           Rig::surface(2,Page,{&a.task,&b.task});
+           GpuSurfaceUse x{a.import(1).handle,GpuSurfaceRead,0},y{a.import(2).handle,GpuSurfaceRead,0};
+           GpuSurfaceUse z{b.import(2).handle,GpuSurfaceRead,0};
+           auto q=b.queue();
+           failLinks=fallback;a.submit(a.queue().handle,{{a.ib(1)},{x,y,y}});failLinks=false;
+           b.submit(q.handle,{{b.ib(2)},{z}});
+           gate=4;
+           std::thread pin([&]{rig.settle();});
+           while(gate.load()!=2)std::this_thread::yield();
+           assert(a.c->first->cold==2);
+           size_t prior=freed;
+           rig.device.close(a.c);rig.device.forget(a.c);a.c=nullptr;
+           assert(rig.step());rig.device.completed();rig.device.retired();
+           assert(freed==prior+1+(INDEXED&&!fallback));
+           gate=3;pin.join();rig.run();
+           CHECK(rig.ran.size()==1&&rig.ran[0]==2&&b.slot(q.value_slot)==1);
+          }
           static int lost(){
            {
             Rig rig;Client a(rig);
@@ -258,7 +294,15 @@ jobs:
             GpuSurfaceUse u{a.import(1).handle,GpuSurfaceRead,0};
             a.submit(q.handle,{{a.ib(9)},{u,u}});
             assert(live.size()==1+INDEXED);
-            rig.device.halt(true);rig.device.lose();rig.settle();
+            rig.device.halt(true);
+            auto ib=a.ib(1);std::atomic<int> ready{0};
+            std::thread stats([&]{++ready;while(ready<3)std::this_thread::yield();char out[2048];for(int i=0;i<64;i++)rig.device.describe(out,sizeof out);});
+            std::thread invalid([&]{++ready;while(ready<3)std::this_thread::yield();uint64_t v;
+             for(int i=0;i<64;i++){auto status=a.submit(0,{{ib}},&v);assert(status==kIOReturnNotResponding||status==kIOReturnBadArgument);}
+            });
+            ++ready;while(ready<3)std::this_thread::yield();rig.device.lose();stats.join();invalid.join();
+            uint64_t result;assert(a.submit(q.handle,{{ib}},&result)==kIOReturnNotResponding);
+            rig.settle();
             assert(a.c->first && !a.c->first->cold && live.size()==1);
           #if INDEXED
             assert(!a.c->first->links);
@@ -276,6 +320,7 @@ jobs:
            mixed();failure(false);failure(true);puts("fault tests complete");
            for(unsigned i=0;i<3;i++){cancel(i,false);cancel(i,true);}
            puts("cancel head/middle/tail complete");
+           awake();cancelDuringPin(false);cancelDuringPin(true);puts("awake refill 32x2 and interrupted pin x2 complete");
            for(int i=0;i<16;i++)parallel();
            for(int i=0;i<32;i++)racing();
            puts("publication race 32 x 33 complete");
@@ -285,7 +330,7 @@ jobs:
            return failures||!live.empty()||allocated!=freed;
           }
           INPUT
-          echo "1b208ca487d38aa67ed29555ffd0ae4493d7a8311024486030b9d85c6eceb537  stress.cpp" | shasum -a 256 -c -
+          echo "adabfbc2df8223f922207ad83357bd6bb4295a9ceeb5a42066678daac2f1f331  stress.cpp" | shasum -a 256 -c -
           cat >instrument.py <<'INPUT'
           import sys
           from pathlib import Path
@@ -312,8 +357,16 @@ jobs:
            change(d,'IOFree(job->links,','trackedFree(job->links,')
            change(r,'extern size_t visits;', 'extern void trackedFree(void *,size_t);extern size_t visits;')
            change(r,'IOFree(job->links,','trackedFree(job->links,')
+          # Replace only the model's unsynchronized fake power accounting in the awake test.
+          change(d,'    config_=config;', '''    config_=config;
+              extern bool concurrentPower;
+              if(concurrentPower) {
+                  config_.power.acquire=[](void *)->IOReturn{return kIOReturnSuccess;};
+                  config_.power.release=[](void *){};
+                  config_.power.placed=[](void *){};
+              }''')
           INPUT
-          echo "0ca4dae6250a53c48f2e6b784b7f5e430b3fe3accd621285d8c2908402f00fed  instrument.py" | shasum -a 256 -c -
+          echo "e9fd8f207e3bbeb638729e0641a9a8ff9b3e89e04d831a1534788c49a35cde36  instrument.py" | shasum -a 256 -c -
           python3 instrument.py candidate
           h=TurnipMetal/tests/kernel
           k=candidate/kernel
@@ -369,7 +422,7 @@ jobs:
           echo GPU001I_END
           shasum -a 256 -c "$WS_ROOT/sha256.txt"
           cd "$WS_ROOT"
-          echo "candidate=3f35158d9a206d603d67f1982dc5acb9215d9341 workflow=$GITHUB_SHA pin=$(git -C TurnipMetal rev-parse HEAD)"
+          echo "candidate=7699e1b02543c388d857f5bec9433bf90717a583 workflow=$GITHUB_SHA pin=$(git -C TurnipMetal rev-parse HEAD)"
           shasum -a 256 yudi-port-lab/scripts/patch_turnipmetal_a730.py yudi-port-lab/tests/test_yudi_turnip_a730.py yudi-device/drivers/TurnipMetal/kernel/{GpuDevice.cpp,GpuResidency.cpp,GpuDevice.h,GpuScheduler.h} stress.cpp instrument.py candidate/rig >sources.txt
           cat sources.txt
           shasum -a 256 -c sources.txt
