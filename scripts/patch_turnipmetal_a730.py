@@ -304,6 +304,14 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
     ],
     "kernel/GpuResidency.cpp": [
         (
+            "    *asked_last_=s;asked_last_=&s->next_asked;\n"
+            "    GpuCallEnter(worker_);",
+            "    // work() drains asked_ under the same mutex. Re-arm on every empty transition.\n"
+            "    const bool first=!asked_;\n"
+            "    *asked_last_=s;asked_last_=&s->next_asked;\n"
+            "    if(first)GpuCallEnter(worker_);",
+        ),
+        (
             "            scheduler_.eachPending([&](GpuJob *job) {\n"
             "                for(unsigned i=0;i<job->surfaces;++i)if(job->surface()[i]==s) {\n"
             "                    --job->cold;\n"

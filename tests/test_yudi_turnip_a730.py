@@ -307,6 +307,19 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 model.write_text(source.replace(main, main + r"""
     {
         Rig rig;
+        Client a(rig);
+        for(unsigned start : {1u,5u}) {
+            for(unsigned id=start;id<start+4;++id) {
+                Rig::surface(id,Page,{&a.task});
+                a.import(id);
+            }
+            rig.settle();
+            for(unsigned id=start;id<start+4;++id)
+                CHECK(Rig::surfaces()[id]->memory->pages->wired);
+        }
+    }
+    {
+        Rig rig;
         Client a(rig), b(rig);
         Rig::surface(1,Page,{&a.task,&b.task});
         GpuSurfaceUse x{a.import(1).handle,GpuSurfaceRead,0};
