@@ -705,6 +705,25 @@ turnip_disarm_new = (
     '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
     '            if(&yudi_turnip_disarm_display_wake)yudi_turnip_disarm_display_wake();'
 )
+# A queued IRQ callback can belong to the previous frame. Disarm the
+# current watch before rechecking the current request, just as on timeout.
+turnip_timeout_old = (
+    '        if(fromIrq) {\n'
+    '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '            fenceWatchArmed=false;\n'
+    '            if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;\n'
+    '        } else if(fenceWatchArmed) {\n'
+    '            fenceWatchArmed=false;\n'
+    + turnip_disarm_old
+)
+turnip_timeout_new = (
+    '        if(fromIrq) {\n'
+    '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '            disarmFenceWatch();\n'
+    '            if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;\n'
+    '        } else if(fenceWatchArmed) {\n'
+    '            disarmFenceWatch();'
+)
 turnip_reg_old = '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
 turnip_reg_new = (
     '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
@@ -721,7 +740,15 @@ turnip_wrote_new = (
     '            OSObject *tSurf=nullptr;\n'
     '            if(slot && slot->surface)tSurf=slot->surface;\n'
     '            else if(request)memcpy(&tSurf,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(tSurf));\n'
-    '            if(!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf)) {\n'
+    '            bool ready=!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf);\n'
+    '            const bool watch=!ready && gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake;\n'
+    '            if(watch) {\n'
+    '                fenceWatchArmed=true;\n'
+    '                yudi_turnip_arm_display_wake();\n'
+    '                // Completion may have raced the first probe before the IRQ watch was armed.\n'
+    '                ready=yudi_turnip_surface_ready(tSurf);\n'
+    '            }\n'
+    '            if(ready) {\n'
     '                disarmFenceWatch();\n'
     '                if(fenceTimer)fenceTimer->cancelTimeout();\n'
     '                traceGpuComplete=true;\n'
@@ -738,9 +765,7 @@ turnip_wrote_new = (
     '                fenceFor=nullptr;return true;\n'
     '            }\n'
     '            if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
-    '            if(gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake) {\n'
-    '                fenceWatchArmed=true;\n'
-    '                yudi_turnip_arm_display_wake();\n'
+    '            if(watch) {\n'
     '                fenceTimer->setTimeoutUS(8000);\n'
     '            } else {\n'
     '                fenceTimer->setTimeoutUS(200);\n'
@@ -749,9 +774,14 @@ turnip_wrote_new = (
     '        }\n'
     '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
 )
+# An older injected block also contains the CPU fallback anchor. Never nest two probes.
+if turnip_wrote_new not in nld_txt:
+    require("yudi_turnip_surface_ready(tSurf)" not in nld_txt,
+            "Stale TurnipMetal display hook: restage NativeLegacyDisplay.cpp from clean sources")
 for old_s, new_s, lbl in (
     (turnip_decl_old, turnip_decl_new, 'TurnipMetal display weak decls'),
     (turnip_disarm_old, turnip_disarm_new, 'TurnipMetal disarmFenceWatch'),
+    (turnip_timeout_old, turnip_timeout_new, 'TurnipMetal fence timeout cleanup'),
     (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
     (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
     (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
