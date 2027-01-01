@@ -226,10 +226,32 @@ def patch_display_watch(submit: Path) -> None:
     submit.write_text(text.replace(end, probe + end), encoding="utf-8")
 
 
+def patch_retire_ring(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    old = "            NativeAdrenoRing *const r=ringOfFence(job.fence);"
+    new = """            // This active job owns the fence. Recovery updates its ring on replay.
+            const unsigned index=preemption()?job.ring:0u;
+            if(index>=ring_count_ || index>=2u) {any_poisoned=true;break;}
+            NativeAdrenoRing *const r=rings_[index];"""
+    if body.count(new) == 1 and old not in body:
+        return
+    if body.count(old) != 1 or new in body:
+        raise RuntimeError(f"Unexpected retirement ring lookup in {submit}")
+    submit.write_text(text[:first] + body.replace(old, new) + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
         patch_display_watch(submit)
+        patch_retire_ring(submit)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
