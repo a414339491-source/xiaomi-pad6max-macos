@@ -32,7 +32,7 @@ jobs:
           </dict>
           </plist>
           PLIST
-          codesign --force --sign - out/YudiStats.app
+          codesign --force --sign - --pagesize 16384 out/YudiStats.app
           ls -lh out/YudiStats.app/Contents/MacOS/YudiStats
       - name: Upload YudiStats v3.0 artifact
         uses: actions/upload-artifact@v4

@@ -76,4 +76,14 @@
 | **平板端 Wi-Fi 下载速度慢或连不上 GitHub** | 在平板 Wi-Fi 界面点开代理输入框，填入局域网电脑的 HTTP 代理（如 `192.168.x.x:7890`）即可加速。 |
 | **升级后想回退或仅内存试玩** | `fastboot boot yudi-installer.img` 全程仅在内存运行，点「重启」不改写任何分区，立刻回到原有系统。 |
 | **连续重启 7 次后偶发回到 Fastboot** | 若设备刷机前运行过 `fastboot set_active` 导致主/备 GPT 槽位字节不一致，安装器会保守跳过自动标位（不影响系统安装）；连电脑执行 `fastboot set_active a && fastboot reboot` 即可恢复。 |
-| **想彻底刷回原厂小米澎湃 OS** | 下载小米平板 6 Max 14 官方线刷包，用小米 MiFlash 选 **「全部删除」**（**切勿选「全部删除并 Lock」**除非你确定要回锁 BL）线刷即可完整恢复，绝不变砖。 |
+| **想彻底刷回原厂小米澎湃 OS** | 双系统用户可在平板安装器里直接选 **「恢复纯澎湃 OS (`restore-android`)」** 一键字节级还原原厂 `boot` 与全盘 `userdata`；单系统用户可用小米官方线刷包 + MiFlash 选 **「全部删除」**（**切勿选「全部删除并 Lock」**）完整恢复，绝不变砖。 |
+
+---
+
+## 双系统分区（5 档预设 + 自定义）与系统内在线 OTA
+
+1. **全版本 HyperOS 1–4 / 第三方 ROM / 已有 WOA/Linux 多系统兼容**：支持 raw / gzip / LZ4-legacy / LZ4-frame / XZ / Zstd 全 6 种 Android 内核与 Boot v2/v3/v4，支持动态 `userdata` 锚定 GPT、已有 WOA/Linux 多系统共存 (`android-macos-coexist`) 或回收重分、跨槽位 `boot`/`vendor_boot` 自动救援、`super` 多段 `dm-linear` 固件提取，以及 ADB Recovery / `fastbootd` 自动切换。
+2. **5 档快捷分区**：平板端安装器自动根据 `256 GB / 512 GB / 1 TB` 可用空间提供 `极简安卓`（24 GB）、`推荐均衡`（64/128/256 GB）、`双系统对半`、`大安卓轻办公`、`自定义`（滑块 + `±1/8/16 GB` + 数字键盘），强制保证安卓 `>= 24 GiB` 且 macOS `>= 48 GiB`。
+2. **系统内 OTA 与一键切系统**：在 macOS 内通过 `YudiStats` → **「软件更新与启动磁盘」** 或 `sudo /private/var/ngpu/sbin/yudi-ota start-ota --yes`（需电量 `>= 30%` 或接通电源）即可重启进入无损 OTA；也可通过 `yudi-ota set-next android --reboot` 一键切回小米澎湃 OS。
+3. **问题反馈**：欢迎加入 **QQ 群：`513350424`**（小米pad6max onMac 交流群，二维码见 `docs/assets/qq_group_513350424_qr.png`）。
+4. **开源致谢**：`UniXNU / UniXNU-sheng`、`yzddmr6/onepluspad-2pro-macos`、`fangjiejiee/xiaomi-pad-6pro-2-macos`、`mccding/RecognizeMe-piano`、`zus12873/unixnu-huanmeng`、`Droid-VM/macOS-DroidVM`、`CrossDarwin`、`Project-Silicium / mu_qcom / EDK2`、`sm8450-mainline`、`Mesa Turnip`、`LVGL`、`Apple APSL-2.0`、`a414339491-source`。

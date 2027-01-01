@@ -15,8 +15,8 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
 mkdir -p /run /tmp /dev/shm /dev/pts /dev/disk/by-partlabel /sys/kernel/config /mnt/modem /mnt/bluetooth /mnt/vendor
-mount -t tmpfs -o size=8G tmpfs /run
-mount -t tmpfs -o size=8G tmpfs /tmp
+mount -t tmpfs -o size=512M tmpfs /run
+mount -t tmpfs -o size=75% tmpfs /tmp
 mount -t tmpfs tmpfs /dev/shm
 mount -t devpts devpts /dev/pts 2>/dev/null || :
 mkdir -p /run/yudi /lib/firmware/qcom/sm8475/Xiaomi/yudi /lib/firmware/ath11k/WCN6855/hw2.0
@@ -99,7 +99,23 @@ else
     echo "WARN: device qca6490 firmware incomplete under $QCA_SRC; keeping linux-firmware fallback"
 fi
 
+# 2c. Stage tablet's own ADSP + battmgr.jsn firmware from /mnt/modem/image for real /sys/class/power_supply battery telemetry
+YUDI_FW_DST=/lib/firmware/qcom/sm8475/Xiaomi/yudi
+if [ -d /mnt/modem/image ]; then
+    for _adsp in /mnt/modem/image/adsp* /mnt/modem/image/battmgr.jsn; do
+        [ -f "$_adsp" ] && cp -f "$_adsp" "$YUDI_FW_DST/" 2>/dev/null || true
+    done
+fi
+
 # 3. Extract NT36532 touch firmware + a730_zap.mbn from tablet's own super/vendor (zero proprietary blobs in installer.img!)
+#    Uses multi-extent dm-linear super LP harvester (/opt/yudi/yudi_super_lp.py) for HyperOS 1-4 & custom ROMs.
+if [ -f /opt/yudi/yudi_super_lp.py ]; then
+    PYTHONPATH=/opt/yudi python3 -B /opt/yudi/yudi_super_lp.py harvest \
+        --super /dev/disk/by-partlabel/super \
+        --slots "$FW_SLOTS" \
+        --fw-dir /lib/firmware/qcom/sm8475/Xiaomi/yudi \
+        --mount-point /mnt/vendor || true
+fi
 python3 - <<'PY' || true
 import os, pathlib, struct, subprocess
 fw_dir = pathlib.Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
@@ -108,11 +124,15 @@ wanted = {
     "novatek_nt36532_m80_fw_csot.bin": fw_dir / "novatek_nt36532_m80_fw_csot.bin",
     "a730_zap.mbn": fw_dir / "a730_zap.mbn",
 }
+if all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values()):
+    raise SystemExit(0)
 
 def mount_ro(dev: str, mp: str) -> bool:
     for argv in (
         ["mount", "-t", "erofs", "-o", "ro", dev, mp],
         ["mount", "-t", "ext4", "-o", "ro", dev, mp],
+        ["mount", "-t", "f2fs", "-o", "ro", dev, mp],
+        ["mount", "-t", "squashfs", "-o", "ro", dev, mp],
         ["mount", "-o", "ro", dev, mp],
     ):
         if subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
@@ -152,46 +172,31 @@ for slot in slots:
         if done:
             raise SystemExit(0)
 
+# Fallback single-extent super LP scan if yudi_super_lp.py was not present
 sup = pathlib.Path("/dev/disk/by-partlabel/super")
 if sup.is_block_device():
     with sup.open("rb") as f:
         f.seek(4096)
         geo = f.read(4096)
         if geo[:4] == b"gDla":
-            meta_max = struct.unpack_from("<I", geo, 12)[0]
+            meta_max = struct.unpack_from("<I", geo, 40)[0]
             f.seek(4096 * 3)
             hdr = f.read(meta_max)
             if hdr[:4] == b"0PLA":
                 t_off = struct.unpack_from("<I", hdr, 8)[0]
                 p_off, p_num, p_es = struct.unpack_from("<III", hdr, 80)
                 e_off, e_num, e_es = struct.unpack_from("<III", hdr, 92)
-                lp_map = {}
                 for idx in range(p_num):
                     rec = hdr[t_off + p_off + idx * p_es : t_off + p_off + (idx + 1) * p_es]
                     pname = rec[:36].split(b"\0", 1)[0].decode("latin1", "ignore")
                     first_e, num_e = struct.unpack_from("<II", rec, 40)
-                    if num_e >= 1:
-                        lp_map[pname] = (first_e, num_e)
-                candidates = [f"{name}_{slot}" for name in ("vendor", "odm") for slot in slots]
-                for loop_idx, pname in enumerate(candidates):
-                    if pname not in lp_map:
-                        continue
-                    first_e, num_e = lp_map[pname]
-                    if num_e > 1:
-                        print(f"WARN: super LP {pname} spans {num_e} extents (multi-extent); skipping single-extent loop mount")
+                    if pname not in {f"{b}_{s}" for b in ("vendor", "odm") for s in slots} or num_e != 1:
                         continue
                     erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
                     num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
-                    off_b, sz_b = target_sec * 512, num_sec * 512
-                    loop_dev = f"/dev/loop{loop_idx}"
-                    print(f"super LP {pname}: off={off_b} sz={sz_b} loop={loop_dev}")
-                    subprocess.run(["umount", "-l", "/mnt/vendor"], stderr=subprocess.DEVNULL)
+                    loop_dev = f"/dev/loop{idx % 8}"
                     subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
-                    rc_l = subprocess.run([
-                        "/bin/losetup", "-r", "-o", str(off_b), "--sizelimit", str(sz_b),
-                        loop_dev, "/dev/disk/by-partlabel/super",
-                    ]).returncode
-                    if rc_l == 0 and mount_ro(loop_dev, "/mnt/vendor"):
+                    if subprocess.run(["/bin/losetup", "-r", "-o", str(target_sec * 512), "--sizelimit", str(num_sec * 512), loop_dev, str(sup)]).returncode == 0 and mount_ro(loop_dev, "/mnt/vendor"):
                         done = harvest(pathlib.Path("/mnt/vendor"))
                         subprocess.run(["umount", "-l", "/mnt/vendor"], stderr=subprocess.DEVNULL)
                         subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
@@ -207,6 +212,9 @@ for _c in michael_mic ccm gcm cmac ctr aes_generic ghash_generic libarc4; do
 done
 modprobe pci-pwrctrl-pwrseq 2>&1 || true
 modprobe qrtr-mhi 2>&1 || true
+modprobe qcom_q6v5_pas 2>&1 || true
+modprobe qcom_battmgr 2>&1 || true
+modprobe ucsi_glink 2>&1 || true
 modprobe yudi_nt36532 2>&1 || true
 sleep 1
 echo 1 > /sys/bus/pci/rescan 2>/dev/null || true

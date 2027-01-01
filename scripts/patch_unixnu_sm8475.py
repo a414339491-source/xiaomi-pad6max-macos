@@ -198,6 +198,127 @@ def patch_native_ufs_and_smmu(unixnu: Path) -> None:
             print(f"Patched {smmu_h}")
 
 
+def patch_sheng_ufs_dualboot_root_layout(unixnu: Path) -> bool:
+    """Idempotently patch ShengUfs/NativeUfs RootLayout.h for dual-boot 'macos' partition discovery.
+
+    When LUN 0 GPT contains a partition named 'macos', selects 'macos' and leaves 'userdata'
+    untouched for Android. When 'macos' is absent, falls back to 'userdata' (single-OS compat).
+    Rejects duplicate 'macos', duplicate 'userdata', out-of-bounds, or overlapping ranges fail-closed.
+    """
+    changed = False
+    for rl_path in sorted(unixnu.rglob("RootLayout.h")):
+        raw = rl_path.read_text(encoding="utf-8")
+        crlf = "\r\n" in raw
+        txt = raw.replace("\r\n", "\n")
+        if 'rootEntryNamed (entry, "macos")' in txt:
+            continue
+        helper_anchor = (
+            "static bool rootEntryUsed (const uint8_t *entry)\n"
+            "{\n"
+            "  uint8_t used = 0;\n"
+            "  for (unsigned i = 0; i < 16; ++i) used |= entry[i];\n"
+            "  return used != 0;\n"
+            "}\n"
+        )
+        helper_new = (
+            helper_anchor
+            + "\n"
+            + 'extern "C" volatile uint32_t yudi_ufs_boot_layout __attribute__((weak)) = 0;\n\n'
+            + "static bool rootEntryNamed (const uint8_t *entry, const char *wanted)\n"
+            + "{\n"
+            + "  for (unsigned c = 0; c < 36; ++c) {\n"
+            + "    if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) return false;\n"
+            + "    if (!wanted[c]) return true;\n"
+            + "  }\n"
+            + "  return false;\n"
+            + "}\n"
+        )
+        old_scan = (
+            '  static const char wanted[] = "userdata";\n'
+            "  bool found = false;\n"
+            "  for (uint32_t index = 0; index < count; index++) {\n"
+            "    const uint8_t *entry = gScratch + index * 128;\n"
+            "    if (!rootEntryUsed (entry)) continue;\n"
+            "    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);\n"
+            "    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {\n"
+            '      *why = "GPT partition bounds";\n'
+            "      return false;\n"
+            "    }\n"
+            "    for (uint32_t prior = 0; prior < index; ++prior) {\n"
+            "      const uint8_t *other = gScratch + prior * 128;\n"
+            "      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {\n"
+            '        *why = "GPT partition overlap";\n'
+            "        return false;\n"
+            "      }\n"
+            "    }\n"
+            "    bool match = true;\n"
+            "    for (unsigned c = 0; c < sizeof (wanted); c++) {\n"
+            "      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {\n"
+            "        match = false;\n"
+            "        break;\n"
+            "      }\n"
+            "    }\n"
+            "    if (match) {\n"
+            "      if (found) {\n"
+            '        *why = "duplicate userdata partition";\n'
+            "        return false;\n"
+            "      }\n"
+            "      layout->userdataFirst = le64 (entry + 32);\n"
+            "      layout->userdataLast = le64 (entry + 40);\n"
+            "      found = true;\n"
+            "    }\n"
+            "  }\n"
+            "  if (!found || layout->userdataLast < layout->userdataFirst) {\n"
+            '    *why = "no userdata partition";\n'
+            "    return false;\n"
+            "  }\n"
+        )
+        new_scan = (
+            '  bool own = false, shared = false;       // "macos", "userdata"\n'
+            "  for (uint32_t index = 0; index < count; index++) {\n"
+            "    const uint8_t *entry = gScratch + index * 128;\n"
+            "    if (!rootEntryUsed (entry)) continue;\n"
+            "    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);\n"
+            "    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {\n"
+            '      *why = "GPT partition bounds";\n'
+            "      return false;\n"
+            "    }\n"
+            "    for (uint32_t prior = 0; prior < index; ++prior) {\n"
+            "      const uint8_t *other = gScratch + prior * 128;\n"
+            "      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {\n"
+            '        *why = "GPT partition overlap";\n'
+            "        return false;\n"
+            "      }\n"
+            "    }\n"
+            '    const bool isOwn = rootEntryNamed (entry, "macos"), isShared = rootEntryNamed (entry, "userdata");\n'
+            "    if (isOwn ? own : isShared && shared) {\n"
+            '      *why = isOwn ? "duplicate macos partition" : "duplicate userdata partition";\n'
+            "      return false;\n"
+            "    }\n"
+            "    if (isOwn || (isShared && !own)) {\n"
+            "      layout->userdataFirst = entryFirst;\n"
+            "      layout->userdataLast = entryLast;\n"
+            "    }\n"
+            "    own |= isOwn;\n"
+            "    shared |= isShared;\n"
+            "  }\n"
+            "  if ((!own && !shared) || layout->userdataLast < layout->userdataFirst) {\n"
+            '    *why = "no userdata partition";\n'
+            "    return false;\n"
+            "  }\n"
+            "  yudi_ufs_boot_layout = own ? 2u : 1u;\n"
+        )
+        if helper_anchor not in txt or old_scan not in txt:
+            continue
+        if "static bool rootEntryNamed (" not in txt:
+            txt = txt.replace(helper_anchor, helper_new, 1)
+        txt = txt.replace(old_scan, new_scan, 1)
+        rl_path.write_text(txt.replace("\n", "\r\n") if crlf else txt, encoding="utf-8")
+        print(f"Patched {rl_path} (dual-boot 'macos' partition preferred over 'userdata')")
+        changed = True
+    return changed
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
@@ -1014,6 +1135,7 @@ def main() -> int:
         patch_armdt_platform_nvram_options(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
+        patch_sheng_ufs_dualboot_root_layout(unixnu)
         patch_adreno_and_gmu(unixnu)
         patch_bootstrap_and_sectalign(unixnu)
         patch_outside_window_cache_sync(unixnu)

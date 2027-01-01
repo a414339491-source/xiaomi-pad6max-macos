@@ -117,3 +117,11 @@ python3 /Users/apple/.gemini/antigravity/scratch/yudi-port-lab/scripts/build_yud
 | **升级新版后不满意 / 想回退旧版** | 想退回升级前的内核版本 | 把 `backup/` 目录里的旧版 `boot-previous.img` 复制进 `update/`，再双击 `02-一键升级更新(保留全部数据)` 即可 15 秒无损回退。 |
 | **想彻底刷回原厂小米澎湃 OS / 安卓** | 不再需要 macOS | 下载小米平板 6 Max 14 官方线刷包，用小米 MiFlash 选「**全部删除**」（**切勿选「全部删除并 Lock」**除非确定要回锁 BL）线刷即可完整恢复，绝不变砖。 |
 | **偶发冷启停在引导阶段退回 Fastboot** | 早期多核初始化偶发竞态（见 `BOOT_RELIABILITY_LOG.md`） | 正常重启一次平板即可进入系统；无需重刷任何分区。 |
+
+---
+
+## 双系统防覆盖保护与系统级 OTA 维护
+
+- **双系统防覆盖门禁**：本地一键刷机包的 `02` 升级脚本在写入单系统 `boot-yudi-macos.img` 前会自动检测 `fastboot getvar partition-size:macos`。若平板已安装双系统，脚本会安全拦截并引导你使用 macOS 内 `YudiStats` 在线 OTA 或 `yudi-installer.img` 更新模式，防止误覆写 `YDSTART1` 双系统菜单与原厂澎湃 OS 备份。
+- **问题反馈与交流**：QQ 群 **`513350424`**（小米pad6max onMac 交流群，二维码 `docs/assets/qq_group_513350424_qr.png`）。
+- **开源致谢**：`UniXNU / UniXNU-sheng`、`yzddmr6/onepluspad-2pro-macos`、`fangjiejiee/xiaomi-pad-6pro-2-macos`、`mccding/RecognizeMe-piano`、`zus12873/unixnu-huanmeng`、`Droid-VM/macOS-DroidVM`、`CrossDarwin`、`Project-Silicium / mu_qcom / EDK2`、`sm8450-mainline`、`Mesa Turnip`、`LVGL`、`Apple APSL-2.0`、`a414339491-source`。

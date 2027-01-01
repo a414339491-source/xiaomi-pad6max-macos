@@ -78,6 +78,15 @@ final class SystemStatsModel: ObservableObject {
     var updateReleaseURL: String = ""
     var isCheckingUpdate: Bool = false
 
+    // System-level OTA & Dual-Boot Startup Disk state
+    var showOtaSection: Bool = true
+    var otaLocalVersion: String = "1.2.0"
+    var otaRemoteVersion: String = ""
+    var otaUpdateAvailable: Bool = false
+    var otaChangelog: String = ""
+    var otaManifestStatus: String = "点击检查在线更新"
+    var selectedStartupTarget: String = "macos"
+
     var diskUsedGB: Double = 0
     var diskTotalGB: Double = 0
     var diskPercent: Int = 0
@@ -177,6 +186,11 @@ final class SystemStatsModel: ObservableObject {
         let scrollDef = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.swipescrolldirection"] as? Bool ?? true
         self.mouseNaturalScroll = scrollDef
         self.trackpadNaturalScroll = scrollDef
+        if let relData = try? Data(contentsOf: URL(fileURLWithPath: "/private/var/ngpu/etc/yudi-release.json")),
+           let obj = try? JSONSerialization.jsonObject(with: relData) as? [String: Any],
+           let v = obj["version"] as? String, !v.isEmpty {
+            self.otaLocalVersion = v.hasPrefix("v") ? String(v.dropFirst()) : v
+        }
 
         refresh(forceFull: true)
         rescheduleTimer()
@@ -563,6 +577,79 @@ final class SystemStatsModel: ObservableObject {
     func toggleLowPowerMode() {
         let next = !lowPowerMode
         runPrivilegedShell("/usr/bin/pmset -a lowpowermode \(next ? 1 : 0)")
+    }
+
+    func checkOtaManifest() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        otaManifestStatus = "正在通过国内加速镜像检查更新…"
+        notifyUI()
+        let baseUrl = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/latest/download/yudi-ota-manifest.json"
+        let mirrors = ["https://ghfast.top/", "https://gh-proxy.org/", ""]
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var foundVersion: String?
+            var foundLog: String = ""
+            for prefix in mirrors {
+                guard let url = URL(string: prefix + baseUrl) else { continue }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 8
+                req.setValue("YudiStats/3.0", forHTTPHeaderField: "User-Agent")
+                let sem = DispatchSemaphore(value: 0)
+                var gotData: Data?
+                URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                        gotData = data
+                    }
+                    sem.signal()
+                }.resume()
+                sem.wait()
+                if let data = gotData,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let schema = obj["schema"] as? String, schema == "yudi-ota-manifest/1",
+                   let ver = obj["version"] as? String {
+                    foundVersion = ver
+                    foundLog = (obj["changelog"] as? String) ?? ""
+                    break
+                }
+            }
+            DispatchQueue.main.async {
+                self.isCheckingUpdate = false
+                if let ver = foundVersion {
+                    self.otaRemoteVersion = ver
+                    self.otaChangelog = foundLog
+                    let newer = ver.compare(self.otaLocalVersion, options: .numeric) == .orderedDescending
+                    self.otaUpdateAvailable = newer
+                    self.otaManifestStatus = newer ? "发现新版本 \(ver)（当前 \(self.otaLocalVersion)）" : "已是最新版本（\(self.otaLocalVersion)）"
+                } else {
+                    self.otaUpdateAvailable = false
+                    self.otaManifestStatus = "检查失败，请检查网络连接或代理"
+                }
+                self.notifyUI()
+            }
+        }
+    }
+
+    func startSystemOta() {
+        if battPercent < 30 && !battCharging && !battExternal {
+            otaManifestStatus = "电量低于 30% 且未接电源，请接通充电器后再更新"
+            notifyUI()
+            return
+        }
+        otaManifestStatus = "正在准备无损 OTA 更新并重启…"
+        notifyUI()
+        runPrivilegedShell("/usr/bin/python3 /private/var/ngpu/sbin/yudi-ota start-ota --yes")
+    }
+
+    func selectStartupTarget(_ target: String) {
+        selectedStartupTarget = target
+        notifyUI()
+    }
+
+    func rebootToTarget(_ target: String) {
+        let allowed = ["macos", "android", "setup", "menu", "fastboot"]
+        guard allowed.contains(target) else { return }
+        runPrivilegedShell("/usr/bin/python3 /private/var/ngpu/sbin/yudi-ota set-next \(target) --reboot")
     }
 
     func checkForUpdates() {
@@ -1348,9 +1435,132 @@ struct DashboardView: View {
                 quickToggle(icon: "hand.point.up.left", title: "触控板", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)
             }
             .padding(.vertical, 4)
+
+            // Row 6: Native macOS System Settings — 软件更新与启动磁盘
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(Color(red: 0.04, green: 0.52, blue: 1.0))
+                    Text("软件更新与启动磁盘")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Text("v\(model.otaLocalVersion)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                // Software Update grouped box
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.otaManifestStatus)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(model.otaUpdateAvailable ? .primary : .secondary)
+                        .lineLimit(2)
+                    if !model.otaChangelog.isEmpty {
+                        Text(model.otaChangelog)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 6) {
+                        Button(action: { model.checkOtaManifest() }) {
+                            Text(model.isCheckingUpdate ? "检查中…" : "检查更新")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isCheckingUpdate)
+
+                        Button(action: { model.startSystemOta() }) {
+                            Text("立即更新")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color(red: 0.04, green: 0.52, blue: 1.0))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.05))
+                .cornerRadius(9)
+
+                // Startup Disk horizontal selector
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("启动磁盘")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 5) {
+                        startupDiskCell(id: "macos", title: "macOS", icon: "internaldrive.fill")
+                        startupDiskCell(id: "android", title: "澎湃 OS", icon: "externaldrive.fill")
+                        startupDiskCell(id: "setup", title: "选项", icon: "gearshape.fill")
+                        startupDiskCell(id: "fastboot", title: "Fastboot", icon: "bolt.horizontal.fill")
+                    }
+                    HStack(spacing: 6) {
+                        Button(action: { model.rebootToTarget("menu") }) {
+                            Text("重启至启动菜单")
+                                .font(.system(size: 10, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: { model.rebootToTarget(model.selectedStartupTarget) }) {
+                            Text("重新启动…")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color(red: 0.04, green: 0.52, blue: 1.0))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.05))
+                .cornerRadius(9)
+
+                Text("QQ 群：513350424 · 致谢 UniXNU / yzddmr6 / fangjiejiee / mccding / zus12873 / Droid-VM / CrossDarwin / a414339491-source")
+                    .font(.system(size: 8.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.04))
+            .cornerRadius(12)
         }
         .padding(12)
         .frame(width: 344)
+    }
+
+    private func startupDiskCell(id: String, title: String, icon: String) -> some View {
+        let active = model.selectedStartupTarget == id
+        return Button(action: {
+            model.selectStartupTarget(id)
+        }) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .foregroundColor(active ? .white : .primary)
+                Text(title)
+                    .font(.system(size: 9, weight: active ? .semibold : .regular))
+                    .foregroundColor(active ? .white : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(active ? Color(red: 0.04, green: 0.52, blue: 1.0) : Color.primary.opacity(0.07))
+            .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
     }
 
     private func chargePill(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {

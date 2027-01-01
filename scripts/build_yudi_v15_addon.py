@@ -14,10 +14,15 @@ Layers on top of CI-built `desktop-addon.bin` (NativeMetal + A730 2 MiB GMEM UI 
 from __future__ import annotations
 
 import argparse
+import json
 import plistlib
 import struct
 import zlib
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+YUDI_OTA_SRC = REPO_ROOT / "tools" / "yudi-ota.py"
+DEFAULT_RELEASE_VERSION = "1.2.0"
 
 # Exact stock macOS 27.3 DisplayProductID-a00e scale-resolutions for 2880x1800 Retina panels:
 #   3840x2400 -> 1920x1200 @ 2x HiDPI (Most Space)
@@ -129,7 +134,14 @@ def assemble(
             0o644,
             build_hidpi_override_xml(),
         ),
+        (
+            "etc/yudi-release.json",
+            0o644,
+            json.dumps({"version": DEFAULT_RELEASE_VERSION, "device": "yudi", "channel": "stable"}, indent=2).encode("utf-8") + b"\n",
+        ),
     ]
+    if YUDI_OTA_SRC.is_file():
+        new_entries.append(("sbin/yudi-ota", 0o755, YUDI_OTA_SRC.read_bytes()))
     if biometricd is not None:
         if not biometricd.is_file():
             raise SystemExit(f"Missing yudi-biometricd binary: {biometricd}")

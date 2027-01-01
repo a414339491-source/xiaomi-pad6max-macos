@@ -35,18 +35,31 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/yudi")
 sys.path.insert(0, "/opt/yudi/scripts")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(_REPO_ROOT / "scripts"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 import boot_slot  # noqa: E402
+import yudi_disk  # noqa: E402
+import yudi_ota_common  # noqa: E402
+import yudi_start_image  # noqa: E402
 from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
 RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0"
 RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
-GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.org/")
+GITHUB_MIRRORS = yudi_ota_common.CN_MIRRORS
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
 PART_DIR = Path("/dev/disk/by-partlabel")
 FW_DIR = Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
 UNIXNU_DIR = Path("/opt/yudi/UniXNU")
 LOCAL_PREBUILTS = Path("/opt/yudi/prebuilts")
+START_STAGE_BIN = Path("/opt/yudi/start.bin")
+SETUP_PONGFAT_PATH = Path("/opt/yudi/setup.pongfat1")
+BUNDLED_SETUP_IMG = Path("/opt/yudi/yudi-installer.img")
+BUNDLED_OTA_CLI = Path("/opt/yudi/yudi-ota.py")
+BUNDLED_VERSION = "1.2.0"
 
 # Exact verified 26C5035r IPSW member paths & SHA-256 digests
 IPSW_SMALL = {
@@ -419,15 +432,13 @@ def current_slot() -> str:
     return slot
 
 
-def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
-    """Extract yudi's own legal stock CapeP SM8475 DTB directly from /dev/disk/by-partlabel/vendor_boot_<slot>."""
-    vb = PART_DIR / f"vendor_boot_{slot}"
+def _extract_dtb_from_single_vendor_boot(vb: Path) -> bytes:
     if not vb.exists():
-        raise RuntimeError(f"Missing vendor_boot_{slot} partition on tablet")
+        raise RuntimeError(f"Missing {vb.name} partition on tablet")
     with vb.open("rb") as f:
         hdr = f.read(4096)
         if hdr[:8] != b"VNDRBOOT":
-            raise RuntimeError("vendor_boot header magic != VNDRBOOT")
+            raise RuntimeError(f"{vb.name} header magic != VNDRBOOT")
         page_sz, _, _, vrd_sz = struct.unpack_from("<4I", hdr, 12)
         dtb_sz = struct.unpack_from("<I", hdr, 2100)[0]
         page_sz = page_sz or 4096
@@ -456,21 +467,132 @@ def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
         pos += sz
     if len(best) < 300000 or best[:4] != b"\xd0\x0d\xfe\xed":
         raise RuntimeError(f"Failed to locate valid SM8475 DTB inside {vb}")
-    out_dtb.write_bytes(best)
-    return out_dtb
+    return best
+
+
+def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
+    """Extract yudi's own legal stock CapeP SM8475 DTB from vendor_boot_<slot>, with cross-slot rescue."""
+    other = "b" if slot == "a" else "a"
+    errors: list[str] = []
+    for cand_slot in (slot, other):
+        vb = PART_DIR / f"vendor_boot_{cand_slot}"
+        try:
+            best = _extract_dtb_from_single_vendor_boot(vb)
+            if cand_slot != slot:
+                print(f"[dtb] rescued stock SM8475 DTB from inactive vendor_boot_{cand_slot}", flush=True)
+            out_dtb.write_bytes(best)
+            return out_dtb
+        except Exception as err:
+            errors.append(f"vendor_boot_{cand_slot}: {err}")
+    raise RuntimeError("Failed to locate valid SM8475 DTB: " + "; ".join(errors))
+
+
+def _extract_valid_android_boot(raw: bytes) -> bytes | None:
+    """Return raw stock Android boot bytes if `raw` is a genuine Android boot or YDSTART1 carrying one."""
+    if not raw:
+        return None
+    info = yudi_start_image.inspect_boot_image(raw)
+    kind = info.get("kind")
+    if kind == "android":
+        return raw
+    if kind == "ydstart1" and info.get("has_android"):
+        try:
+            return yudi_start_image.android_boot(raw)
+        except Exception:
+            return None
+    return None
+
+
+def discover_android_boot(
+    active_slot: str,
+    *,
+    part_dir: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> dict:
+    """4-tier Android boot discovery: active slot -> staged backup -> inactive slot rescue -> none."""
+    pdir = Path(part_dir) if part_dir is not None else PART_DIR
+    other_slot = "b" if active_slot == "a" else "a"
+    active_dev = pdir / f"boot_{active_slot}"
+    active_raw = active_dev.read_bytes() if active_dev.exists() else b""
+    active_kind = yudi_start_image.inspect_boot_image(active_raw).get("kind", "unknown") if active_raw else "missing"
+
+    # Tier 1: active slot
+    got = _extract_valid_android_boot(active_raw)
+    if got is not None:
+        return {
+            "bytes": got,
+            "source": f"active_slot:boot_{active_slot}",
+            "cross_slot_warning": None,
+            "active_kind": active_kind,
+        }
+
+    # Tier 2: staged backup files
+    staged_candidates: list[Path] = [
+        WORK / "stock-android-boot.img",
+        Path("/opt/yudi/stock-android-boot.img"),
+    ]
+    if extra_paths:
+        staged_candidates.extend(extra_paths)
+    for cand in staged_candidates:
+        try:
+            if cand.is_file():
+                raw = cand.read_bytes()
+                got = _extract_valid_android_boot(raw)
+                if got is not None:
+                    return {
+                        "bytes": got,
+                        "source": f"staged_backup:{cand}",
+                        "cross_slot_warning": None,
+                        "active_kind": active_kind,
+                    }
+        except OSError:
+            continue
+
+    # Tier 3: inactive slot rescue (strictly rejects uefi_foreign / pongfat1)
+    other_dev = pdir / f"boot_{other_slot}"
+    if other_dev.exists():
+        try:
+            other_raw = other_dev.read_bytes()
+            got = _extract_valid_android_boot(other_raw)
+            if got is not None:
+                return {
+                    "bytes": got,
+                    "source": f"inactive_slot:boot_{other_slot}",
+                    "cross_slot_warning": (
+                        f"Active boot_{active_slot} ({active_kind}) did not contain Android; "
+                        f"rescued stock Android boot from inactive boot_{other_slot}"
+                    ),
+                    "active_kind": active_kind,
+                }
+        except OSError:
+            pass
+
+    # Tier 4: none found
+    return {
+        "bytes": None,
+        "source": "none",
+        "cross_slot_warning": None,
+        "active_kind": active_kind,
+    }
 
 
 def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
-    """Extract existing PONGFAT1 Payloads/* files from current boot_<slot> for lossless update."""
+    """Extract existing PONGFAT1 Payloads/* files from current boot_<slot> (supports both YDSTART1 and PONGFAT1)."""
+    import gzip
     boot_dev = PART_DIR / f"boot_{slot}"
     raw = boot_dev.read_bytes()
-    idx = raw.find(b"PONGFAT1")
+    yd_parts = yudi_start_image.read(raw)
+    if yd_parts is not None and "macos" in yd_parts:
+        pong_blob = gzip.decompress(yd_parts["macos"])
+    else:
+        pong_blob = raw
+    idx = pong_blob.find(b"PONGFAT1")
     if idx < 0:
         raise RuntimeError(f"boot_{slot} does not contain an existing UniXNU PONGFAT1 payload; use full install")
-    _, _, hdr_len, fat_len, _ = struct.unpack_from("<8sIIQI", raw, idx)
+    _, _, hdr_len, fat_len, _ = struct.unpack_from("<8sIIQI", pong_blob, idx)
     out_dir.mkdir(parents=True, exist_ok=True)
     fat_img = out_dir / "existing-payload.fat"
-    fat_img.write_bytes(raw[idx + hdr_len : idx + hdr_len + fat_len])
+    fat_img.write_bytes(pong_blob[idx + hdr_len : idx + hdr_len + fat_len])
     ext_dir = out_dir / "existing-payloads"
     shutil.rmtree(ext_dir, ignore_errors=True)
     ext_dir.mkdir(parents=True, exist_ok=True)
@@ -479,6 +601,7 @@ def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
         ["mcopy", "-i", str(fat_img), "-s", "-o", "::/EFI/UniXNU/Payloads/*", str(ext_dir)],
         env=env, stdin=subprocess.DEVNULL, check=True,
     )
+    fat_img.unlink(missing_ok=True)
     return {p.name: p for p in ext_dir.iterdir() if p.is_file()}
 
 
@@ -543,58 +666,135 @@ def _parse_sha256sums(path: Path) -> dict[str, str]:
     return sums
 
 
-def fetch_github_prebuilts(work: Path, need_userland: bool = True, report=None, cancel_evt=None) -> dict[str, Path]:
+def _local_prebuilts_version() -> str:
+    ver_file = LOCAL_PREBUILTS / "VERSION"
+    if ver_file.is_file():
+        return ver_file.read_text(encoding="utf-8", errors="ignore").strip() or "0.0.0"
     local_sums = LOCAL_PREBUILTS / "PREBUILT-SHA256SUMS"
-    base = RELEASE_BASE
     if local_sums.is_file():
-        sums = _parse_sha256sums(local_sums)
+        for name in _parse_sha256sums(local_sums):
+            m = re.search(r"v(\d+\.\d+\.\d+)", name)
+            if m:
+                return m.group(1)
+    return "0.0.0"
+
+
+def fetch_github_prebuilts(
+    work: Path,
+    need_userland: bool = True,
+    report=None,
+    cancel_evt=None,
+    *,
+    manifest: dict | None = None,
+    prefer_online: bool = False,
+    custom_mirror: str | None = None,
+) -> dict[str, Path]:
+    """Fetch verified kernel/boot/userland prebuilts.
+
+    Fixes stale LOCAL_PREBUILTS pin: when `manifest` (or online yudi-ota-manifest.json in
+    prefer_online/update mode) reports a newer semantic version than bundled LOCAL_PREBUILTS,
+    downloads the newer verified archives via CN mirror failover instead of reusing older local files.
+    """
+    local_ver = _local_prebuilts_version()
+    if manifest is None and prefer_online:
+        try:
+            manifest = yudi_ota_common.fetch_ota_manifest(custom_mirror=custom_mirror)
+        except Exception as e:
+            print(f"[prebuilt] online manifest unavailable ({e}); falling back to bundled/release sums", flush=True)
+
+    key_map = {
+        "kernel": ("prebuilt_kernel", "yudi-prebuilt-kernel.tar.zst"),
+        "boot": ("prebuilt_boot", "yudi-prebuilt-boot.tar.gz"),
+        "userland": ("prebuilt_userland", "yudi-prebuilt-userland.tar.gz"),
+    }
+    wanted_keys = ("kernel", "boot", "userland") if need_userland else ("kernel", "boot")
+
+    use_manifest = False
+    if manifest is not None:
+        manifest = yudi_ota_common.validate_ota_manifest(manifest)
+        remote_ver = str(manifest.get("version") or "")
+        manifest_assets = manifest.get("assets") or {}
+        has_all_prebuilts = all(key_map[role][0] in manifest_assets for role in wanted_keys)
+        if has_all_prebuilts and (prefer_online or yudi_ota_common.is_newer_version(remote_ver, local_ver)):
+            use_manifest = True
+
+    out: dict[str, Path] = {}
+    if use_manifest and manifest is not None:
+        assets = manifest["assets"]
+        for role in wanted_keys:
+            asset_key, fallback_fname = key_map[role]
+            info = assets.get(asset_key)
+            if not info:
+                raise RuntimeError(f"OTA manifest missing required asset {asset_key!r}")
+            fname = Path(urllib.parse.urlsplit(info["url"]).path).name or fallback_fname
+            dest = work / fname
+            out[role] = yudi_ota_common.download_verified(
+                info["url"],
+                dest,
+                expected_sha256=info["sha256"],
+                expected_size=info["size"],
+                custom_mirror=custom_mirror,
+                cancel_evt=cancel_evt,
+                on_progress=(
+                    (lambda d, t, r, eta: report("download", 12, d, t, r, eta)) if report is not None else None
+                ),
+            )
+        k_pkg, b_pkg, u_pkg = out["kernel"], out["boot"], out.get("userland")
     else:
-        try:
-            sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
-        except Exception:
-            base = RELEASE_FALLBACK
-            sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
-        sums = _parse_sha256sums(sums_path)
+        local_sums = LOCAL_PREBUILTS / "PREBUILT-SHA256SUMS"
+        base = RELEASE_BASE
+        if local_sums.is_file():
+            sums = _parse_sha256sums(local_sums)
+        else:
+            try:
+                sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
+            except Exception:
+                base = RELEASE_FALLBACK
+                sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
+            sums = _parse_sha256sums(sums_path)
 
-    def pick_name(prefix: str, ext: str) -> str:
-        for k in sorted(sums.keys(), reverse=True):
-            if k.startswith(prefix) and k.endswith(ext):
-                return k
-        return f"{prefix}-v1.0.1{ext}"
+        def pick_name(prefix: str, ext: str) -> str:
+            for k in sorted(sums.keys(), reverse=True):
+                if k.startswith(prefix) and k.endswith(ext):
+                    return k
+            return f"{prefix}-v1.0.1{ext}"
 
-    k_name = pick_name("yudi-prebuilt-kernel", ".tar.zst")
-    b_name = pick_name("yudi-prebuilt-boot", ".tar.gz")
-    u_name = pick_name("yudi-prebuilt-userland", ".tar.gz")
-    want = (k_name, b_name, u_name) if need_userland else (k_name, b_name)
-    out = {}
-    for name in want:
-        expected = sums.get(name)
-        local_pkg = LOCAL_PREBUILTS / name
-        if local_pkg.is_file() and (not expected or _file_sha256(local_pkg) == expected):
-            print(f"[prebuilt] using bundled verified {local_pkg}", flush=True)
-            out[name] = local_pkg
-            continue
-        try:
-            out[name] = download_url(f"{base}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
-        except Exception:
-            if base != RELEASE_FALLBACK and "-v1.0.1." in name:
-                out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
-            else:
-                raise
+        k_name = pick_name("yudi-prebuilt-kernel", ".tar.zst")
+        b_name = pick_name("yudi-prebuilt-boot", ".tar.gz")
+        u_name = pick_name("yudi-prebuilt-userland", ".tar.gz")
+        want = (k_name, b_name, u_name) if need_userland else (k_name, b_name)
+        for name in want:
+            expected = sums.get(name)
+            local_pkg = LOCAL_PREBUILTS / name
+            if local_pkg.is_file() and (not expected or _file_sha256(local_pkg) == expected):
+                print(f"[prebuilt] using bundled verified {local_pkg}", flush=True)
+                out[name] = local_pkg
+                continue
+            try:
+                out[name] = download_url(f"{base}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
+            except Exception:
+                if base != RELEASE_FALLBACK and "-v1.0.1." in name:
+                    out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
+                else:
+                    raise
+        k_pkg, b_pkg, u_pkg = out[k_name], out[b_name], out.get(u_name)
 
-    # Unpack prebuilt kernel, boot, and (if needed) userland
+    # Unpack prebuilt kernel, boot, and (if needed) userland; unlink downloaded archives in work/ for 8 GB RAM safety
     k_dir = work / "prebuilt-kernel"
     b_dir = work / "prebuilt-boot"
     u_dir = work / "prebuilt-userland"
     for d in (k_dir, b_dir, u_dir):
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["sh", "-c", f"zstd -dc '{out[k_name]}' | tar -xf - -C '{k_dir}'"], check=True)
-    with tarfile.open(out[b_name], "r:gz") as tf:
+    subprocess.run(["sh", "-c", f"zstd -dc '{k_pkg}' | tar -xf - -C '{k_dir}'"], check=True)
+    with tarfile.open(b_pkg, "r:gz") as tf:
         tf.extractall(b_dir)
-    if need_userland:
-        with tarfile.open(out[u_name], "r:gz") as tf:
+    if need_userland and u_pkg is not None:
+        with tarfile.open(u_pkg, "r:gz") as tf:
             tf.extractall(u_dir)
+    for pkg in (k_pkg, b_pkg, u_pkg):
+        if pkg is not None and pkg.parent == work:
+            pkg.unlink(missing_ok=True)
     uefi_fd = (
         next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd"), None)
         or next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"))
@@ -935,14 +1135,18 @@ def build_root_policies_and_shngroot(
 
     Returns `(root_policies_bin, trusted_key_bin, owner_pub_pem)`.
     """
-    ud = PART_DIR / "userdata"
+    ud = yudi_disk.resolve_macos_partition(PART_DIR)
     if not ud.exists():
-        raise RuntimeError("Missing /dev/disk/by-partlabel/userdata")
-    subprocess.run(["blockdev", "--setrw", str(ud)], check=False)
-    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
-    scratch_off = ud_bytes - (16 << 30)  # Use upper 16 GiB tail of userdata as AEA staging buffer!
+        raise RuntimeError(f"Missing target macOS partition {ud}")
+    if ud.is_block_device() and shutil.which("blockdev"):
+        subprocess.run(["blockdev", "--setrw", str(ud)], check=False)
+    if ud.is_block_device():
+        ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    else:
+        ud_bytes = ud.stat().st_size
+    scratch_off = ud_bytes - (16 << 30)  # Use upper 16 GiB tail of macOS partition as AEA staging buffer!
     if scratch_off < 32 << 30:
-        raise RuntimeError(f"userdata too small ({ud_bytes} B) for in-place AEA staging")
+        raise RuntimeError(f"macOS partition {ud.name} too small ({ud_bytes} B) for in-place AEA staging (need >= 48 GiB)")
 
     # Generate fresh local ephemeral owner RSA-3072 key (always unlinked in finally!)
     priv = work / "owner.pem"
@@ -1111,48 +1315,197 @@ def prelink_kernel_on_tablet(
     return out_macho
 
 
-def verify_boot_image_before_flash(boot_img: Path) -> None:
-    """Hard pre-flash gate verifying Android boot v4 header, 192 MiB ceiling, and PONGFAT1 CRC32."""
+def _verify_pongfat_blob(rd: bytes) -> None:
     import zlib
-    raw = boot_img.read_bytes()
-    if len(raw) > BOOT_PARTITION_MAX_BYTES:
-        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B > {BOOT_PARTITION_MAX_BYTES} B)")
-    if len(raw) < 8192 or raw[:8] != b"ANDROID!":
-        raise RuntimeError("Refusing boot image with invalid ANDROID! header")
-    ksz, rsz, _osv, hsz = struct.unpack_from("<4I", raw, 8)
-    hver = struct.unpack_from("<I", raw, 40)[0]
-    sigsz = struct.unpack_from("<I", raw, 1580)[0]
-    if hver != 4 or hsz != 1584 or sigsz != 4096:
-        raise RuntimeError(f"Invalid Android boot v4 fields (ver={hver}, hsz={hsz}, sigsz={sigsz})")
-    roff = 4096 + ((ksz + 4095) // 4096) * 4096
-    rd = raw[roff : roff + rsz]
     if len(rd) < 4096 or rd[:8] != b"PONGFAT1":
-        raise RuntimeError("Boot image ramdisk missing PONGFAT1 header")
+        raise RuntimeError("Boot image payload missing PONGFAT1 header")
     _, pver, phdr, flen, fcrc = struct.unpack_from("<8sIIQI", rd, 0)
     fat = rd[phdr : phdr + flen]
     if pver != 1 or len(fat) != flen or (zlib.crc32(fat) & 0xFFFFFFFF) != fcrc:
         raise RuntimeError("Boot image PONGFAT1 CRC32 verification failed")
 
 
-def write_boot_partition(boot_img: Path, slot: str) -> None:
-    verify_boot_image_before_flash(boot_img)
+def verify_boot_image_before_flash(boot_img: Path, *, allow_stock_android: bool = False) -> None:
+    """Hard pre-flash gate verifying Android boot v4/v3 header, 192 MiB ceiling, and YDSTART1/PONGFAT1 CRC32."""
+    import gzip
+    raw = boot_img.read_bytes()
+    if len(raw) > BOOT_PARTITION_MAX_BYTES:
+        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B > {BOOT_PARTITION_MAX_BYTES} B)")
+    if len(raw) < 8192 or raw[:8] != b"ANDROID!":
+        raise RuntimeError("Refusing boot image with invalid ANDROID! header")
+    yd = yudi_start_image.read(raw)
+    if yd is not None:
+        if "macos" not in yd or "uefi" not in yd:
+            raise RuntimeError("YDSTART1 image missing macOS or UEFI payload")
+        _verify_pongfat_blob(gzip.decompress(yd["macos"]))
+        if "setup" in yd:
+            _verify_pongfat_blob(gzip.decompress(yd["setup"]))
+        return
+    if allow_stock_android:
+        info = yudi_start_image.inspect_boot_image(raw)
+        if info.get("kind") == "android":
+            return
+        raise RuntimeError(f"Expected stock Android boot image, got {info.get('kind')!r}")
+    ksz, rsz, _osv, hsz = struct.unpack_from("<4I", raw, 8)
+    hver = struct.unpack_from("<I", raw, 40)[0]
+    sigsz = struct.unpack_from("<I", raw, 1580)[0]
+    if hver != 4 or hsz != 1584 or sigsz != 4096:
+        raise RuntimeError(f"Invalid Android boot v4 fields (ver={hver}, hsz={hsz}, sigsz={sigsz})")
+    roff = 4096 + ((ksz + 4095) // 4096) * 4096
+    _verify_pongfat_blob(raw[roff : roff + rsz])
+
+
+def write_boot_partition(boot_img: Path, slot: str, *, allow_stock_android: bool = False) -> None:
+    """Flash boot_<slot> with full readback verification and automatic pre-flash rollback on mismatch."""
+    verify_boot_image_before_flash(boot_img, allow_stock_android=allow_stock_android)
     target = PART_DIR / f"boot_{slot}"
     if not target.exists():
         raise RuntimeError(f"Missing target partition {target}")
     raw = boot_img.read_bytes()
-    subprocess.run(["blockdev", "--setrw", str(target)], check=False)
-    with target.open("r+b", buffering=0) as f:
-        write_all(f, raw)
-        f.flush()
-        os.fsync(f.fileno())
+    if target.is_block_device() and shutil.which("blockdev"):
+        subprocess.run(["blockdev", "--setrw", str(target)], check=False)
+    with target.open("rb") as f:
+        backup = f.read(len(raw))
+    try:
+        with target.open("r+b", buffering=0) as f:
+            write_all(f, raw)
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(0)
+            readback = f.read(len(raw))
+        if readback != raw:
+            raise RuntimeError(f"boot_{slot} full readback verification mismatch ({len(readback)} B)")
+    except Exception:
+        if backup:
+            try:
+                with target.open("r+b", buffering=0) as f:
+                    write_all(f, backup)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception:
+                pass
+        raise
+    os.sync()
 
 
-def run_update(report, cancel_evt) -> bool:
-    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata.
+def _resolve_stage_bin(stage_bin: Path | None = None) -> Path | None:
+    candidates = [
+        stage_bin,
+        START_STAGE_BIN,
+        _REPO_ROOT / "firmware" / "StartStage" / "prebuilt" / "start.bin",
+    ]
+    for p in candidates:
+        if p is not None and p.is_file():
+            return p
+    return None
 
-    Preserves the tablet's existing VROOTKEY trust anchor (so per-device freshly-installed tablets
-    never break VROOTB01 authentication on update) and upgrades GPU/userland addon + trustcache
-    to TurnipMetal A730 while keeping NativeAdrenoMetal as fallback.
+
+def pack_dualboot_image(
+    macos_boot_img: Path,
+    slot: str,
+    work: Path,
+    *,
+    default_system: str = "macos",
+    timeout_s: int = 5,
+    layout: str = "android-macos",
+    version: str = BUNDLED_VERSION,
+    stage_bin: Path | None = None,
+    setup_img: Path | None = None,
+    android_boot_bytes: bytes | None = None,
+) -> Path:
+    """Wrap a single-OS macOS boot image into YDSTART1 preserving stock Android boot & harvested touch FW."""
+    stage_p = _resolve_stage_bin(stage_bin)
+    if stage_p is None:
+        return macos_boot_img
+    boot_dev = PART_DIR / f"boot_{slot}"
+    cur_raw = boot_dev.read_bytes() if boot_dev.exists() else b""
+    existing_yd = yudi_start_image.read(cur_raw) if cur_raw else None
+
+    android_arg = None
+    if layout != "macos":
+        if android_boot_bytes is not None:
+            # Verify caller-supplied bytes are genuine Android/Linux (reject uefi_foreign!)
+            if isinstance(android_boot_bytes, bytes):
+                valid_ab = _extract_valid_android_boot(android_boot_bytes)
+                if valid_ab is None:
+                    raise RuntimeError("Supplied Android boot image is invalid or foreign UEFI; refusing dual-boot pack")
+                android_arg = valid_ab
+            else:
+                android_arg = android_boot_bytes
+        elif existing_yd is not None and "keep" in existing_yd and "android" in existing_yd:
+            android_arg = {
+                "android": existing_yd["android"],
+                "ramdisk": existing_yd["ramdisk"],
+                "page": existing_yd["page"],
+                "keep": existing_yd["keep"],
+            }
+        else:
+            disc = discover_android_boot(slot, part_dir=PART_DIR)
+            if disc["bytes"] is not None:
+                android_arg = disc["bytes"]
+        if android_arg is None and layout in ("android-macos", "android-macos-coexist"):
+            raise RuntimeError(
+                "No valid Linux/Android boot image found in active or inactive boot slot; "
+                "cannot assemble dual-boot YDSTART1"
+            )
+
+    setup_bytes = None
+    if setup_img is not None and setup_img.is_file():
+        setup_bytes = setup_img.read_bytes()
+    elif SETUP_PONGFAT_PATH.is_file():
+        setup_bytes = SETUP_PONGFAT_PATH.read_bytes()
+    elif BUNDLED_SETUP_IMG.is_file():
+        setup_bytes = BUNDLED_SETUP_IMG.read_bytes()
+    elif existing_yd is not None and "setup" in existing_yd:
+        import gzip
+        setup_bytes = gzip.decompress(existing_yd["setup"])
+    if setup_bytes is not None:
+        setup_pf = yudi_start_image._extract_pongfat(setup_bytes)
+        if b"yudi.wish=" not in setup_pf:
+            raise RuntimeError("Embedded setup PONGFAT1 payload is missing fixed-width 'yudi.wish=' OTA slot")
+        setup_bytes = setup_pf
+
+    touch_fw_bytes = None
+    tfw_path = FW_DIR / "novatek_nt36532_m80_fw_csot.bin"
+    if tfw_path.is_file() and tfw_path.stat().st_size >= 4096:
+        touch_fw_bytes = tfw_path.read_bytes()
+    elif existing_yd is not None and "touch_fw" in existing_yd:
+        touch_fw_bytes = existing_yd["touch_fw"]
+
+    if android_arg is None and layout == "macos" and setup_bytes is None:
+        return macos_boot_img
+
+    macos_raw = macos_boot_img.read_bytes()
+    yd_out = yudi_start_image.make(
+        stage=stage_p.read_bytes(),
+        uefi=macos_raw,
+        macos_fat=macos_raw,
+        android=android_arg,
+        setup_fat=setup_bytes,
+        touch_fw=touch_fw_bytes,
+        about={"version": version, "layout": "android-macos" if android_arg is not None else layout},
+        default_system=default_system,
+        timeout_s=timeout_s,
+    )
+    out_path = work / "boot-out" / "boot-yudi-ydstart1.img"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(yd_out)
+    return out_path
+
+
+def run_update(
+    report,
+    cancel_evt,
+    *,
+    manifest: dict | None = None,
+    custom_mirror: str | None = None,
+    default_system: str | None = None,
+    stage_bin: Path | None = None,
+) -> bool:
+    """Lossless on-tablet OTA update: rebuilds & flashes ONLY boot_<slot> without touching userdata/macos/metadata/SHNGDATA.
+
+    Preserves the tablet's existing VROOTKEY trust anchor, stock Android boot (if dual-boot YDSTART1),
+    and bypasses stale LOCAL_PREBUILTS when a newer yudi-ota-manifest.json is available.
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
     import merge_addon_trustcache as mtc
@@ -1162,6 +1515,8 @@ def run_update(report, cancel_evt) -> bool:
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
+    boot_dev = PART_DIR / f"boot_{slot}"
+    cur_boot_info = yudi_start_image.inspect_boot_image(boot_dev.read_bytes()) if boot_dev.exists() else {}
     existing = extract_existing_boot_payload(slot, WORK)
     if "kernel.macho" not in existing or "kernel.macho.vroot" not in existing:
         raise RuntimeError("Existing boot payload missing kernel.macho or kernel.macho.vroot; use full install")
@@ -1170,7 +1525,15 @@ def run_update(report, cancel_evt) -> bool:
     verify_kernel_vroot_binding(existing["kernel.macho"], existing["kernel.macho.vroot"], existing_vroot_key)
     report("check", 10)
 
-    pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
+    pre = fetch_github_prebuilts(
+        WORK,
+        need_userland=True,
+        report=report,
+        cancel_evt=cancel_evt,
+        manifest=manifest,
+        prefer_online=True,
+        custom_mirror=custom_mirror,
+    )
     kc_total = 32_709_948
     report("download", 12, 0, kc_total, None, 10)
     rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
@@ -1208,11 +1571,14 @@ def run_update(report, cancel_evt) -> bool:
         if "kernel.macho.gpuaddon" in existing
         else []
     )
-    new_entries, new_cdhashes = collect_userland_addon_entries(pre["userland_dir"], include_modem_bt=True)
+    target_ver = str((manifest or {}).get("version") or BUNDLED_VERSION)
+    new_entries, new_cdhashes = collect_userland_addon_entries(
+        pre["userland_dir"], include_modem_bt=True, release_version=target_ver
+    )
     # If updating an older install whose addon lacked on-tablet Type0-patched bluetoothd, extract & patch it now.
     have_bt_daemon = any(e[0] == "sbin/bluetoothd" for e in existing_entries) or any(e[0] == "sbin/bluetoothd" for e in new_entries)
     if not have_bt_daemon:
-        ud = PART_DIR / "userdata"
+        ud = yudi_disk.resolve_macos_partition(PART_DIR)
         if ud.exists():
             import yudi_bt_patcher
             subprocess.run(["modprobe", "apfs"], check=False)
@@ -1272,10 +1638,30 @@ def run_update(report, cancel_evt) -> bool:
     report("boot", 96)
     if cancel_evt and cancel_evt.is_set():
         raise RuntimeError("用户取消了更新")
-    write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    raw_boot = WORK / "boot-out/boot-yudi-macos-26C5035r.img"
+    final_boot = raw_boot
+    def_sys = default_system or cur_boot_info.get("default_system", "macos")
+    target_ver = str((manifest or {}).get("version") or BUNDLED_VERSION)
+    # Wrap/upgrade into YDSTART1 for BOTH dual-boot AND single-OS whenever start.bin + setup are available
+    if cur_boot_info.get("kind") == "ydstart1" or (PART_DIR / "macos").exists() or (
+        _resolve_stage_bin(stage_bin) is not None and (SETUP_PONGFAT_PATH.is_file() or BUNDLED_SETUP_IMG.is_file())
+    ):
+        final_boot = pack_dualboot_image(
+            raw_boot,
+            slot,
+            WORK,
+            default_system=def_sys,
+            layout=cur_boot_info.get("layout", "android-macos" if (PART_DIR / "macos").exists() else "macos"),
+            version=target_ver,
+            stage_bin=stage_bin,
+        )
+    write_boot_partition(final_boot, slot)
+    if final_boot != raw_boot:
+        raw_boot.unlink(missing_ok=True)
     report("boot", 98)
     marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
     print(f"[boot_slot] {mark_msg}", flush=True)
+    os.sync()
     report("boot", 100)
     return not marked_ok
 
@@ -1429,7 +1815,12 @@ def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     return struct.pack("<I16sI", 2, uid.bytes, len(uniq)) + b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
 
 
-def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -> tuple[list[tuple[str, int, bytes]], list[bytes]]:
+def collect_userland_addon_entries(
+    u_dir: Path,
+    include_modem_bt: bool = True,
+    *,
+    release_version: str = BUNDLED_VERSION,
+) -> tuple[list[tuple[str, int, bytes]], list[bytes]]:
     """Collect verified 16K open-source userland addon entries + all Mach-O CDHashes for trustcache."""
     addon_entries: list[tuple[str, int, bytes]] = []
     owner_cdhashes: list[bytes] = []
@@ -1447,7 +1838,7 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
         cdh = extract_macho_cdhash(body)
         if cdh:
             owner_cdhashes.append(cdh)
-        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in (
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "etc/", "lib/", "sbin/")) or rstr in (
             "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
@@ -1455,6 +1846,20 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
                 seen_names.add(rstr)
+    # Ensure in-macOS OTA CLI & release metadata are always present & stamped with target release_version
+    if "sbin/yudi-ota" not in seen_names:
+        ota_src = BUNDLED_OTA_CLI if BUNDLED_OTA_CLI.is_file() else (_REPO_ROOT / "tools" / "yudi-ota.py")
+        if ota_src.is_file():
+            addon_entries.append(("sbin/yudi-ota", 0o755, ota_src.read_bytes()))
+            seen_names.add("sbin/yudi-ota")
+    rel_ver_clean = str(release_version or BUNDLED_VERSION).lstrip("v")
+    rel_blob = json.dumps(
+        {"version": rel_ver_clean, "device": "yudi", "channel": "stable"},
+        indent=2,
+    ).encode("utf-8") + b"\n"
+    addon_entries = [e for e in addon_entries if e[0] != "etc/yudi-release.json"]
+    addon_entries.append(("etc/yudi-release.json", 0o644, rel_blob))
+    seen_names.add("etc/yudi-release.json")
     hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
     if hidpi_rel not in seen_names:
         addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
@@ -1484,9 +1889,25 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
     return addon_entries, owner_cdhashes
 
 
-def run_install(report, cancel_evt) -> bool:
-    """Full clean on-tablet install: fetches Apple 26C5035r + prebuilts, writes SHNGROOT v2 + boot_<slot>.
+def run_install(
+    report,
+    cancel_evt,
+    *,
+    layout: str = "android-macos",
+    android_gib: int | None = None,
+    default_system: str = "macos",
+    disk_path: str | Path | None = None,
+    manifest: dict | None = None,
+    custom_mirror: str | None = None,
+    reinstall_only: bool = False,
+    stage_bin: Path | None = None,
+) -> bool:
+    """Full clean on-tablet install (dual-boot or single-OS) or macOS-only reinstall.
 
+    - layout == 'android-macos' (and not reinstall_only): splits LUN 0 GPT via yudi_disk.Storage.shared(android_gib)
+      and wipes first 16 MiB of userdata & metadata so HyperOS boots cleanly after shrinking userdata.
+    - reinstall_only == True: flashes ONLY the 'macos' partition and repacks YDSTART1 preserving
+      stock Android boot, Android userdata, and metadata 100% untouched!
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
     import merge_addon_trustcache as mtc
@@ -1495,10 +1916,53 @@ def run_install(report, cancel_evt) -> bool:
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
+
+    # Backup stock Android boot to disk under WORK (never hold 192 MiB in RAM across 8 GB SKU install!)
+    # Only backup when keeping Android (dual-boot/coexist or reinstall-macos); single-OS 'macos' wipes userdata.
+    is_dual = layout in ("android-macos", "android-macos-coexist")
+    stock_android_boot_path = WORK / "stock-android-boot.img"
+    stock_android_boot_path.unlink(missing_ok=True)
+    if is_dual or reinstall_only:
+        disc = discover_android_boot(slot, part_dir=PART_DIR)
+        if disc["bytes"] is not None:
+            stock_android_boot_path.write_bytes(disc["bytes"])
+            if disc.get("cross_slot_warning"):
+                print(f"[boot] {disc['cross_slot_warning']}", flush=True)
+        elif is_dual:
+            raise RuntimeError("No valid Android boot image found on boot_a/boot_b for dual-boot installation")
+        del disc
+
+    blk = Path(disk_path) if disk_path else Path("/dev/sda")
+    if not reinstall_only and blk.exists():
+        if layout == "android-macos-coexist":
+            storage = yudi_disk.Storage(blk)
+            entries, ud_resized = storage.coexist_macos(int(android_gib) if android_gib is not None else None)
+            storage.apply(entries)
+            if ud_resized:
+                yudi_disk.wipe_android_metadata(PART_DIR)
+        elif layout == "android-macos" and android_gib is not None:
+            storage = yudi_disk.Storage(blk)
+            entries = storage.shared(int(android_gib), reclaim_foreign=True)
+            storage.apply(entries)
+            yudi_disk.wipe_android_metadata(PART_DIR)
+        elif layout == "macos":
+            storage = yudi_disk.Storage(blk)
+            if storage.macos is not None or storage.foreign_parts:
+                entries = storage.whole(reclaim_foreign=True)
+                storage.apply(entries)
+
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
 
     report("download", 10, 0, 13_950_000_000, None, 900)
-    pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
+    pre = fetch_github_prebuilts(
+        WORK,
+        need_userland=True,
+        report=report,
+        cancel_evt=cancel_evt,
+        manifest=manifest,
+        prefer_online=False,
+        custom_mirror=custom_mirror,
+    )
     rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
     with zipfile.ZipFile(rf) as zf:
         small = {}
@@ -1557,8 +2021,11 @@ def run_install(report, cancel_evt) -> bool:
     import yudi_bt_patcher
     import yudi_data_seed
     u_dir = pre["userland_dir"]
-    ud = PART_DIR / "userdata"
-    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    ud = yudi_disk.resolve_macos_partition(PART_DIR)
+    if ud.is_block_device():
+        ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    else:
+        ud_bytes = ud.stat().st_size
     apple_bt_orig = WORK / "apple-bluetoothd-orig"
     apple_bt_orig.unlink(missing_ok=True)
     seed_out = yudi_data_seed.build_data_seed_from_os_window(
@@ -1577,7 +2044,10 @@ def run_install(report, cancel_evt) -> bool:
 
     # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own BT firmware
     # + on-tablet Type0-patched & 16K-signed Apple bluetoothd (zero Apple binaries shipped in installer!).
-    addon_entries, owner_cdhashes = collect_userland_addon_entries(u_dir, include_modem_bt=True)
+    target_ver = str((manifest or {}).get("version") or BUNDLED_VERSION)
+    addon_entries, owner_cdhashes = collect_userland_addon_entries(
+        u_dir, include_modem_bt=True, release_version=target_ver
+    )
     if apple_bt_orig.is_file():
         bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(apple_bt_orig, WORK / "bt-patch", page_size=16384)
         addon_entries = [e for e in addon_entries if e[0] != "sbin/bluetoothd"]
@@ -1625,9 +2095,182 @@ def run_install(report, cancel_evt) -> bool:
     report("boot", 96)
     if cancel_evt and cancel_evt.is_set():
         raise RuntimeError("用户取消了安装")
-    write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    raw_boot = WORK / "boot-out/boot-yudi-macos-26C5035r.img"
+    final_boot = raw_boot
+    if layout in ("android-macos", "android-macos-coexist") or reinstall_only or (PART_DIR / "macos").exists() or (
+        _resolve_stage_bin(stage_bin) is not None and (SETUP_PONGFAT_PATH.is_file() or BUNDLED_SETUP_IMG.is_file())
+    ):
+        target_ver = str((manifest or {}).get("version") or BUNDLED_VERSION)
+        keep_android = (layout in ("android-macos", "android-macos-coexist") or reinstall_only)
+        stock_android_bytes = (
+            stock_android_boot_path.read_bytes() if (keep_android and stock_android_boot_path.is_file()) else None
+        )
+        eff_layout = layout if keep_android else "macos"
+        eff_default = "macos" if eff_layout == "macos" else default_system
+        final_boot = pack_dualboot_image(
+            raw_boot,
+            slot,
+            WORK,
+            default_system=eff_default,
+            layout=eff_layout,
+            version=target_ver,
+            stage_bin=stage_bin,
+            android_boot_bytes=stock_android_bytes,
+        )
+        stock_android_boot_path.unlink(missing_ok=True)
+    write_boot_partition(final_boot, slot)
+    if final_boot != raw_boot:
+        raw_boot.unlink(missing_ok=True)
     report("boot", 98)
     marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
     print(f"[boot_slot] {mark_msg}", flush=True)
+    os.sync()
+    report("boot", 100)
+    return not marked_ok
+
+
+def run_reinstall_macos(
+    report,
+    cancel_evt,
+    *,
+    default_system: str = "macos",
+    manifest: dict | None = None,
+    custom_mirror: str | None = None,
+    stage_bin: Path | None = None,
+) -> bool:
+    """Reinstall macOS onto the existing 'macos' partition ONLY; Android userdata & metadata are untouched."""
+    if not (PART_DIR / "macos").exists():
+        raise RuntimeError("Dual-boot 'macos' partition not found; use full install instead")
+    return run_install(
+        report,
+        cancel_evt,
+        layout="android-macos",
+        android_gib=None,
+        default_system=default_system,
+        manifest=manifest,
+        custom_mirror=custom_mirror,
+        reinstall_only=True,
+        stage_bin=stage_bin,
+    )
+
+
+def run_restore_android(report, cancel_evt, *, disk_path: str | Path | None = None) -> bool:
+    """Restore byte-exact stock Android boot_<slot>, merge macos back into userdata, and wipe 16 MiB userdata/metadata."""
+    report = MonotonicReporter(report)
+    slot = current_slot()
+    WORK.mkdir(parents=True, exist_ok=True)
+    report("check", 10)
+    boot_dev = PART_DIR / f"boot_{slot}"
+    if not boot_dev.exists():
+        raise RuntimeError(f"Missing {boot_dev}")
+    cur_raw = boot_dev.read_bytes()
+    restored_boot = yudi_start_image.android_boot(cur_raw)
+    if cancel_evt and cancel_evt.is_set():
+        raise RuntimeError("用户取消了还原")
+    report("boot", 45)
+    out_boot = WORK / f"restored-android-boot-{slot}.img"
+    out_boot.write_bytes(restored_boot)
+    write_boot_partition(out_boot, slot, allow_stock_android=True)
+    out_boot.unlink(missing_ok=True)
+
+    report("assemble", 70)
+    blk = Path(disk_path) if disk_path else Path("/dev/sda")
+    if blk.exists():
+        storage = yudi_disk.Storage(blk)
+        if storage.macos is not None:
+            storage.apply(storage.whole())
+    yudi_disk.wipe_android_metadata(PART_DIR)
+
+    report("boot", 92)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
+    os.sync()
+    report("boot", 100)
+    return not marked_ok
+
+
+def run_update_installer(
+    report,
+    cancel_evt,
+    *,
+    manifest: dict | None = None,
+    custom_mirror: str | None = None,
+) -> bool:
+    """Download & SHA-256 verify newer setup PONGFAT1 / yudi-installer.img and persistently update
+    ONLY the `setup` slot inside boot_<slot>'s YDSTART1 image (preserving macOS, Android, touch_fw, default_system).
+
+    Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
+    """
+    import gzip
+    report = MonotonicReporter(report)
+    slot = current_slot()
+    WORK.mkdir(parents=True, exist_ok=True)
+    report("check", 10)
+    boot_dev = PART_DIR / f"boot_{slot}"
+    if not boot_dev.exists():
+        raise RuntimeError(f"Missing {boot_dev}")
+    cur_raw = boot_dev.read_bytes()
+    cur_yd = yudi_start_image.read(cur_raw)
+    if cur_yd is None:
+        raise RuntimeError(
+            f"boot_{slot} is not a YDSTART1 image; cannot persistently update embedded installer. "
+            "Run macOS 'update' first to upgrade boot_<slot> to YDSTART1."
+        )
+    if manifest is None:
+        manifest = yudi_ota_common.fetch_ota_manifest(custom_mirror=custom_mirror)
+    manifest = yudi_ota_common.validate_ota_manifest(manifest)
+    asset = manifest["assets"].get("setup_pongfat1") or manifest["assets"].get("installer")
+    if not asset:
+        raise RuntimeError("OTA manifest does not include a 'setup_pongfat1' or 'installer' asset")
+    dest = WORK / "yudi-installer-new.img"
+    report("download", 20, 0, asset["size"], None, None)
+    yudi_ota_common.download_verified(
+        asset["url"],
+        dest,
+        expected_sha256=asset["sha256"],
+        expected_size=asset["size"],
+        custom_mirror=custom_mirror,
+        cancel_evt=cancel_evt,
+        on_progress=lambda d, t, r, eta: report("download", 20 + int(50 * d / max(1, t)), d, t, r, eta),
+    )
+
+    report("assemble", 75)
+    setup_pf = yudi_start_image._extract_pongfat(dest.read_bytes())
+    dest.unlink(missing_ok=True)
+    if b"yudi.wish=" not in setup_pf:
+        raise RuntimeError("Downloaded installer PONGFAT1 is missing fixed-width 'yudi.wish=' OTA slot")
+
+    android_arg = None
+    if "keep" in cur_yd and "android" in cur_yd:
+        android_arg = {
+            "android": cur_yd["android"],
+            "ramdisk": cur_yd["ramdisk"],
+            "page": cur_yd["page"],
+            "keep": cur_yd["keep"],
+        }
+    about = dict(cur_yd.get("about") or {})
+    about["installer_version"] = str(manifest["version"])
+    updated_yd = yudi_start_image.make(
+        stage=cur_yd["stage"],
+        uefi=cur_yd["uefi"],
+        macos_fat=gzip.decompress(cur_yd["macos"]),
+        android=android_arg,
+        setup_fat=setup_pf,
+        touch_fw=cur_yd.get("touch_fw"),
+        about=about,
+        default_system=cur_yd["default_system"],
+        timeout_s=cur_yd["timeout_ms"] // 1000,
+        cmdline=cur_yd.get("cmdline", ""),
+        page=cur_yd["page"],
+        tail=cur_yd["tail"],
+    )
+    out_boot = WORK / f"boot-installer-upd-{slot}.img"
+    out_boot.write_bytes(updated_yd)
+    report("boot", 88)
+    write_boot_partition(out_boot, slot)
+    out_boot.unlink(missing_ok=True)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
+    os.sync()
     report("boot", 100)
     return not marked_ok

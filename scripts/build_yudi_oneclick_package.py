@@ -352,6 +352,13 @@ def wait_for_fastboot(fb: str, adb: str) -> str:
                 sent_auto_reboot = True
                 time.sleep(3)
                 continue
+            for ln in pa.stdout.splitlines()[1:]:
+                if "\tunauthorized" in ln:
+                    print(color("1;33", "[ADB] 平板未授权 USB 调试，请在平板屏幕点击「允许 USB 调试」..."))
+                    break
+                if "\tsideload" in ln:
+                    print(color("1;33", "[ADB] 平板处于 ADB Sideload 模式，请长按【音量减+电源键】进入 FASTBOOT..."))
+                    break
 
         # 3. Check yudi macOS USB-CDC Port 0 -> auto reboot to Fastboot (handy for zero-touch upgrades!)
         if not sent_auto_reboot and try_reboot_from_yudi_macos_cdc():
@@ -385,8 +392,19 @@ def getvar(fb: str, serial: str, key: str) -> str:
 def hardware_safety_gate(fb: str, serial: str, boot_bytes: int, userdata_bytes: int | None) -> str:
     print()
     print(color("1;36", ">>> 正在执行防变砖硬件安全门禁检查 <<<"))
+    for attempt in range(1, 4):
+        if getvar(fb, serial, "is-userspace").lower() != "yes":
+            break
+        print(color("1;33", f"[Fastbootd] 检测到用户态 fastbootd（第 {attempt}/3 次），正在切换至底层 Bootloader..."))
+        subprocess.run([fb, "-s", serial, "reboot", "bootloader"], check=False)
+        time.sleep(3)
+    else:
+        if getvar(fb, serial, "is-userspace").lower() == "yes":
+            print(color("1;31", "[安全拦截] 平板连续 3 次仍处于用户态 fastbootd，请手动按【音量减+电源键】进入橙色 FASTBOOT！"))
+            raise SystemExit(1)
+
     product = getvar(fb, serial, "product")
-    if product != "yudi":
+    if not re.match(r"^yudi([_-].*)?$", product.lower()):
         print(color("1;31", f"[安全拦截] 机型不匹配！当前设备代号为 '{product or '未知'}'，本刷机包仅限小米平板 6 Max 14 (yudi)！"))
         raise SystemExit(1)
 
@@ -518,9 +536,34 @@ def do_check_update(manifest: dict) -> Path | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Xiaomi Pad 6 Max 14 (yudi) macOS 27.3 One-Click Flasher")
-    ap.add_argument("mode", choices=("full", "upgrade", "ram-boot", "check-update", "check-device"))
+    ap.add_argument("mode", choices=("dualboot", "full", "upgrade", "ram-boot", "check-update", "check-device"))
     ap.add_argument("--yes", action="store_true", help="Skip 5-second countdown")
     args = ap.parse_args()
+
+    def print_credits_and_qq() -> None:
+        print()
+        print("-" * 68)
+        print("  问题反馈 QQ 群：513350424（小米pad6max onMac 交流群）")
+        print("  群二维码图片：  extras/qq_group_513350424_qr.png")
+        print("  开源致谢：UniXNU / UniXNU-sheng · yzddmr6/onepluspad-2pro-macos ·")
+        print("            fangjiejiee/xiaomi-pad-6pro-2-macos · mccding/RecognizeMe-piano ·")
+        print("            zus12873/unixnu-huanmeng · Droid-VM/macOS-DroidVM · CrossDarwin ·")
+        print("            Project-Silicium / mu_qcom / EDK2 · sm8450-mainline · Mesa Turnip ·")
+        print("            LVGL · Apple Open Source (APSL-2.0) · 维护者: a414339491-source")
+        print("-" * 68)
+
+    if args.mode == "dualboot":
+        inst_img = IMAGES_DIR / "yudi-installer.img"
+        if not inst_img.is_file():
+            raise SystemExit("ABORT: 缺少 images/yudi-installer.img，请先放入在线安装器镜像或使用 GitHub 启动脚本！")
+        fb, adb = find_tools()
+        serial = wait_for_fastboot(fb, adb)
+        hardware_safety_gate(fb, serial, inst_img.stat().st_size, None)
+        print(color("1;36", ">>> 正在引导本地双系统安装器 yudi-installer.img 进入平板内存（约 5 秒）... <<<"))
+        subprocess.run([fb, "-s", serial, "boot", str(inst_img)], check=True)
+        print(color("1;32", "✅ 启动成功！请在平板 2880x1800 触控屏上选择 5 档/自定义双系统分区并完成安装。"))
+        print_credits_and_qq()
+        return 0
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")) if MANIFEST_PATH.is_file() else {}
     ver = manifest.get("version", "v1.0.1")
@@ -600,6 +643,16 @@ def main() -> int:
         step_boot = "[步骤 2/3]"
         step_reboot = "[步骤 3/3]"
     else:
+        # Dual-Boot Overwrite Guard: refuse flashing raw single-OS boot.img onto a YDSTART1 dual-boot tablet!
+        macos_sz = getvar(fb, serial, "partition-size:macos")
+        if macos_sz and macos_sz not in ("0x0", "0"):
+            raw_hdr = boot_img.read_bytes()[:4096]
+            if b"YDSTART1" not in raw_hdr and b"YDSTART1" not in boot_img.read_bytes()[:65536]:
+                print(color("1;31", "[双系统防覆盖拦截] 检测到平板已安装双系统（存在 macos 分区）！"))
+                print("直接刷入单系统 boot-yudi-macos.img 会覆盖 YDSTART1 双系统启动菜单与原厂澎湃 OS 引导备份！")
+                print("请使用 macOS 内「YudiStats → 软件更新」或通过 yudi-installer.img 更新模式进行无损双系统 OTA！")
+                print_credits_and_qq()
+                return 1
         if boot_img.parent == UPDATE_DIR:
             backup_current_boot()
         step_boot = "[步骤 1/2]"
@@ -632,6 +685,7 @@ def main() -> int:
         print(color("1;32", "  🎉 恭喜！macOS 27.3 无损升级全部完成（数据 100% 保留）！"))
         print("  - 平板正在自动重启进入新版系统，约 35 秒进入桌面。")
     print(color("1;32", "=" * 68))
+    print_credits_and_qq()
     return 0
 
 
@@ -767,6 +821,18 @@ echo ====================================================================
         backup_cmd = ""
         if mode == "upgrade":
             backup_cmd = """
+echo [双系统防覆盖门禁] 正在检查平板是否处于双系统共存模式...
+set "MACOS_PART="
+for /f "tokens=3 delims=:" %%M in ('^""%FB%" getvar partition-size:macos 2^>^&1 ^| findstr /i "partition-size:macos:"^"') do set "MACOS_PART=%%M"
+if defined MACOS_PART set "MACOS_PART=!MACOS_PART: =!"
+if defined MACOS_PART if not "!MACOS_PART!"=="" if /i not "!MACOS_PART!"=="0x0" if not "!MACOS_PART!"=="0" (
+    echo [安全拦截] 检测到平板已安装双系统（存在 macos 分区，大小 !MACOS_PART!）！
+    echo 直接刷写单系统 boot-yudi-macos.img 会覆盖 YDSTART1 启动菜单与原厂澎湃 OS 备份！
+    echo 请改用 macOS 内 YudiStats 软件更新，或引导 images\\yudi-installer.img 进入双系统更新模式。
+    echo 问题反馈 QQ 群：513350424（小米pad6max onMac 交流群，extras\\qq_group_513350424_qr.png）
+    pause
+    exit /b 1
+)
 if defined USE_UPDATE_IMG (
     if not exist "%ROOT%backup" mkdir "%ROOT%backup"
     if exist "%ROOT%images\\boot-yudi-macos.img" copy /y "%ROOT%images\\boot-yudi-macos.img" "%ROOT%backup\\boot-previous.img" >nul
@@ -785,9 +851,13 @@ if defined USE_UPDATE_IMG (
             "echo  - 平板正在自动重启，首次初始化约需 40~60 秒，请耐心等待。\n"
             "echo  - 现在可以安全拔线，以后开机无需电脑直接进入 macOS！\n"
             "echo  - 后期系统更新：双击【02-Windows一键升级更新】即可保留数据升级！\n"
+            "echo  - 问题反馈 QQ 群：513350424（小米pad6max onMac 交流群，extras\\qq_group_513350424_qr.png）\n"
+            "echo  - 开源致谢：UniXNU / yzddmr6 / fangjiejiee / mccding / zus12873 / Droid-VM / CrossDarwin / a414339491-source\n"
             if mode == "full"
             else "echo  恭喜！macOS 27.3 无损升级全部完成（所有数据 100%% 保留）！\n"
             "echo  - 平板正在自动重启，约 35 秒进入新版 macOS 桌面。\n"
+            "echo  - 问题反馈 QQ 群：513350424（小米pad6max onMac 交流群，extras\\qq_group_513350424_qr.png）\n"
+            "echo  - 开源致谢：UniXNU / yzddmr6 / fangjiejiee / mccding / zus12873 / Droid-VM / CrossDarwin / a414339491-source\n"
         )
         flash_action = f"""{backup_cmd}
 echo.
@@ -937,7 +1007,24 @@ echo [已连接] 发现 Fastboot 设备: !FB_FOUND!
 echo.
 echo ^>^>^> 正在执行防变砖硬件安全门禁检查 ^<^<^<
 
-"%FB%" getvar product 2>&1 | findstr /r /i /c:"product: *yudi" >nul
+set "FB_US_TRIES=0"
+:CHECK_USERSPACE
+set "IS_US="
+for /f "tokens=2 delims=: " %%U in ('^""%FB%" getvar is-userspace 2^>^&1 ^| findstr /i "is-userspace:"^"') do set "IS_US=%%U"
+if /i "!IS_US!"=="yes" (
+    set /a FB_US_TRIES+=1
+    if !FB_US_TRIES! GTR 3 (
+        echo [安全拦截] 平板连续 3 次仍处于用户态 fastbootd，请手动按【音量减+电源键】进入橙色 FASTBOOT！
+        pause
+        exit /b 1
+    )
+    echo [Fastbootd] 检测到用户态 fastbootd（第 !FB_US_TRIES!/3 次），正在切换至底层 Bootloader...
+    "%FB%" reboot bootloader >nul 2>&1
+    timeout /t 3 /nobreak >nul
+    goto CHECK_USERSPACE
+)
+
+"%FB%" getvar product 2>&1 | findstr /r /i /c:"product: *yudi$" /c:"product: *yudi[_-]" >nul
 if errorlevel 1 (
     echo.
     echo [安全拦截] 机型不匹配！本刷机包仅限【小米平板 6 Max 14 (代号 yudi)】！
@@ -1117,21 +1204,25 @@ while true; do
   echo "===================================================================="
   echo "  * 纯净无个人信息 | 内置防变砖机型/BL锁门禁 | 绝不回锁 Bootloader"
   echo "--------------------------------------------------------------------"
+  echo "  [1] 双系统共存与 5 档/自定义分区安装（本地镜像引导，保留澎湃 OS + 支持后期系统内 OTA）"
 {opt1_echo}
   echo "  [2] 老用户 15 秒无损升级（只更新内核，100% 保留应用/文件/设置）"
   echo "  [3] 仅临时试玩 macOS（内存启动，不改写原厂分区，重启恢复）"
   echo "  [4] 检查在线更新并自动无损升级"
   echo "  [5] 只读检测平板连接 / 机型 / BL 解锁状态（安全自检，不写数据）"
+  echo "  [6] 首次单系统全盘刷入（清空安卓）"
   echo "  [0] 退出"
+  echo "  问题反馈 QQ 群：513350424（extras/qq_group_513350424_qr.png）"
   echo "===================================================================="
   echo ""
-  read -r -p "请输入数字编号后按回车 [1-5 / 0]: " CH
+  read -r -p "请输入数字编号后按回车 [1-6 / 0]: " CH
   case "$CH" in
-    1) {opt1_cmd} ;;
+    1) if [ -f "./images/yudi-installer.img" ]; then python3 "./bin/yudi_flasher.py" dualboot; else {opt1_cmd}; fi ;;
     2) python3 "./bin/yudi_flasher.py" upgrade ;;
     3) python3 "./bin/yudi_flasher.py" ram-boot ;;
     4) python3 "./bin/yudi_flasher.py" check-update ;;
     5) python3 "./bin/yudi_flasher.py" check-device ;;
+    6) {opt1_cmd} ;;
     0) exit 0 ;;
     *) echo "无效选项，请重新输入" ;;
   esac
@@ -1342,6 +1433,8 @@ def build_package(
     manifest_url: str,
     boot_download_url: str,
     size_mib: int,
+    installer_img: Path | None = None,
+    prebuilt_assets: dict | None = None,
 ) -> Path:
     boot_src: Path | None = None
     boot_info: dict | None = None
@@ -1400,14 +1493,19 @@ def build_package(
     if not (mac_dst / "fastboot").is_file():
         raise SystemExit(f"ABORT: missing macOS fastboot under {mac_tools_dir}")
 
-    # 3. Optional extras (16K-signed YudiStats.app & ShengAudio.driver from latest CI build)
+    # 3. Optional extras (16K-signed YudiStats.app & ShengAudio.driver) + cropped QQ group QR PNG
+    extras_dst = out_dir / "extras"
+    extras_dst.mkdir(exist_ok=True)
     if extras_source_dir and extras_source_dir.is_dir():
-        extras_dst = out_dir / "extras"
-        extras_dst.mkdir(exist_ok=True)
         for sub in ("YudiStats.app", "audio-hal"):
             src = extras_source_dir / sub
             if src.is_dir():
                 shutil.copytree(src, extras_dst / sub, dirs_exist_ok=True)
+    qr_png = Path(__file__).resolve().parents[1] / "docs" / "assets" / "qq_group_513350424_qr.png"
+    if qr_png.is_file():
+        copy_fast(qr_png, extras_dst / "qq_group_513350424_qr.png")
+    if installer_img is not None and installer_img.is_file():
+        copy_fast(installer_img, out_dir / "images" / "yudi-installer.img")
 
     # 4. Unified cross-platform core script (macOS / Linux)
     write_exec(out_dir / "bin" / "yudi_flasher.py", render_yudi_flasher_py())
@@ -1452,6 +1550,43 @@ def build_package(
         }
     manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     (out_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
+
+    # Emit yudi-ota-manifest/1 metadata for CN-mirror OTA verification
+    ota_assets: dict = {}
+    if boot_info:
+        ota_assets["boot"] = {
+            "url": boot_download_url or f"https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/{version}/boot-yudi-macos.img",
+            "sha256": boot_info["sha256"],
+            "size": boot_info["bytes"],
+        }
+    if installer_img is not None and installer_img.is_file():
+        ota_assets["installer"] = {
+            "url": f"https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/{version}/yudi-installer.img",
+            "sha256": sha256_file(installer_img),
+            "size": installer_img.stat().st_size,
+        }
+    if prebuilt_assets:
+        for role in ("prebuilt_kernel", "prebuilt_boot", "prebuilt_userland"):
+            item = prebuilt_assets.get(role)
+            if isinstance(item, Path) and item.is_file():
+                ota_assets[role] = {
+                    "url": f"https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/{version}/{item.name}",
+                    "sha256": sha256_file(item),
+                    "size": item.stat().st_size,
+                }
+            elif isinstance(item, dict) and item.get("url") and item.get("sha256"):
+                ota_assets[role] = item
+    if ota_assets:
+        ota_manifest = {
+            "schema": "yudi-ota-manifest/1",
+            "version": version.lstrip("v"),
+            "device": "yudi",
+            "mirrors": ["https://ghfast.top/", "https://gh-proxy.org/", ""],
+            "assets": ota_assets,
+        }
+        (out_dir / "yudi-ota-manifest.json").write_text(
+            json.dumps(ota_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     # 6. Beginner zero-operation entry scripts (Unified 00 Wizard + Windows .bat + macOS .command + Linux .sh)
     boot_b = boot_info["bytes"] if boot_info else 0
@@ -1534,8 +1669,20 @@ def main() -> int:
     ap.add_argument("--manifest-url", default="", help="Optional remote manifest JSON URL for online updates")
     ap.add_argument("--boot-download-url", default="", help="Optional remote direct download URL for boot image")
     ap.add_argument("--size-mib", type=int, default=184, help="FAT32 payload MiB if auto-repacking (must keep boot.img <= 192 MiB)")
+    ap.add_argument("--installer-img", type=Path, default=None, help="Optional yudi-installer.img to bundle for local dual-boot install")
+    ap.add_argument("--prebuilt-kernel", type=Path, default=None, help="Optional yudi-prebuilt-kernel tarball to index in yudi-ota-manifest.json")
+    ap.add_argument("--prebuilt-boot", type=Path, default=None, help="Optional yudi-prebuilt-boot tarball to index in yudi-ota-manifest.json")
+    ap.add_argument("--prebuilt-userland", type=Path, default=None, help="Optional yudi-prebuilt-userland tarball to index in yudi-ota-manifest.json")
     ap.add_argument("--zip-upgrade", action="store_true", help="Also compress the lightweight upgrade or flasher package into a ready-to-share .zip")
     args = ap.parse_args()
+
+    prebuilt_assets = {}
+    if args.prebuilt_kernel:
+        prebuilt_assets["prebuilt_kernel"] = args.prebuilt_kernel
+    if args.prebuilt_boot:
+        prebuilt_assets["prebuilt_boot"] = args.prebuilt_boot
+    if args.prebuilt_userland:
+        prebuilt_assets["prebuilt_userland"] = args.prebuilt_userland
 
     modes = ("full", "upgrade") if args.mode == "both" else (args.mode,)
     for m in modes:
@@ -1553,6 +1700,8 @@ def main() -> int:
             manifest_url=args.manifest_url,
             boot_download_url=args.boot_download_url,
             size_mib=args.size_mib,
+            installer_img=args.installer_img,
+            prebuilt_assets=prebuilt_assets or None,
         )
         if m in ("upgrade", "flasher") and args.zip_upgrade:
             zip_base = args.out_root / built.name

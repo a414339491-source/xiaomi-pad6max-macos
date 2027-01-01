@@ -165,4 +165,44 @@ python3 -m unittest discover -s tests -t . -v
 
 ## 许可证
 
+---
+
+## 双系统共存（macOS + 小米澎湃 OS）与系统级在线 OTA
+
+- **原生 Apple Silicon 风格启动切换器（`YudiStartStage` / `YDSTART1`）**：原生 `2880×1800` 横屏 `120 Hz` 纯黑 `#000000` 界面，居中呈现拉丝铝合金 `macOS` 磁盘、拉丝铝合金 `小米澎湃 OS` 磁盘与银色精密齿轮 `选项`（安装与在线更新），配备白色胶囊 `继续` 按钮、5 秒自动启动白条与防循环重启 `PMK8350 SDAM NextStart` 保护。
+- **5 档快捷分区 + 自由自定义**：平板端 LVGL 安装器自动识别 `8 GB / 12 GB / 16 GB` 内存与 `256 GB / 512 GB / 1 TB` 存储，提供 `极简安卓`、`推荐均衡`、`双系统对半`、`大安卓轻办公`、`自定义` 5 档分区方案（安卓 `>= 24 GiB`，macOS `>= 48 GiB`，4 MiB 对齐，备份 GPT 优先原子写入与自动回滚）。
+- **系统级无损 OTA 更新**：在 macOS 内打开菜单栏 `YudiStats` → **「软件更新与启动磁盘」** 或终端运行 `sudo /private/var/ngpu/sbin/yudi-ota start-ota --yes`，自动通过国内加速镜像（`ghfast.top` / `gh-proxy.org` / GitHub 直连）检测 `yudi-ota-manifest.json`，在电量 `>= 30%` 或接通电源门禁通过后一键重启进入无损更新，100% 保留 `userdata`（澎湃 OS）、`macos` 数据与原厂引导备份。
+- **全程无键盘开箱 & 触控反馈说明**：首次开机自动登录并呼出触控键盘，无需外接键鼠；马达触控反馈（`haptics_pulse`）为可选硬件增强，若当前内核未挂载 `/sys/class/leds/vibrator` 则自动静默降级为无操作。
+- **全版本 HyperOS 1–4 / 第三方 Root ROM / 已有双或多系统通用兼容**：
+  - 完整支持 raw ARM64、gzip、LZ4-legacy、LZ4-frame（含 64 KiB 关联块）、XZ/LZMA、RFC 8878 Zstandard 全部 6 种 Android 内核压缩格式及 Boot Header v2/v3/v4（含 Magisk/KernelSU/APatch 与 `init_boot` 布局），自动识别并拒绝将第三方 WOA/EDK2 UEFI 误当作 Android 内核；
+  - LUN 0 GPT 采用动态 `userdata` 锚定（自动适配 HyperOS 3–4 新增前置分区并强制保护 `persist/super/modemst` 等出厂分区不可改写），支持已有 WOA/Linux 多系统「保留共存 (`android-macos-coexist`)」或「整盘回收重分」；
+  - 跨槽位自动救援（`boot_a`/`boot_b`、`vendor_boot_a`/`vendor_boot_b`）与多段 `super` LP (`dm-linear`) 固件提取；电脑端启动器自动处理 ADB `device`/`recovery`（TWRP/OrangeFox）、`fastbootd`（`is-userspace: yes` 自动退回 Bootloader）及 `yudi_*` 区域代号。
+
+### 实机双系统验收清单（Tier 3 Real-Hardware Checklist）
+1. `fastboot boot yudi-installer.img` 进入原生 macOS 系统设置侧边栏风格 LVGL 安装界面，核验 RAM (`8/12/16 GB`)、UFS 容量、实时电量与 `5G` Wi-Fi 频段标识。
+2. 选择 5 档预设或自定义分区完成双系统安装，重启验证 `YudiStartStage`（2880×1800 纯黑 120Hz）可自由切入 `macOS` 与 `小米澎湃 OS`（KeyMint FBE 解密正常）。
+3. 在 macOS 内通过 `YudiStats` / `yudi-ota set-next android --reboot` 验证一键切澎湃 OS、以及 `start-ota --yes` 验证无损 OTA（数据与双系统引导 100% 保留）。
+4. 验证 `restore-android` 可字节级还原原厂 `boot_<slot>` 并合并全盘 `userdata` 回到纯澎湃 OS。
+
+### 问题反馈与社区交流
+
+- **QQ 交流反馈群**：**`513350424`**（小米pad6max onMac 交流群）
+
+<p align="left">
+  <img src="docs/assets/qq_group_513350424_qr.png" alt="小米pad6max onMac 交流群 513350424" width="220" />
+</p>
+
+### 开源致谢（Open-Source Credits）
+
+本项目站在以下优秀开源项目与社区开发者的肩膀上，特此诚挚致谢：
+- **UniXNU** (`UniXNU/UniXNU`) & **UniXNU-sheng** (`UniXNU/UniXNU-sheng`)
+- **yzddmr6** (`yzddmr6/onepluspad-2pro-macos`)
+- **fangjiejiee** (`fangjiejiee/xiaomi-pad-6pro-2-macos`)
+- **mccding** (`mccding/RecognizeMe-piano` & `Snapdragon8Elite-Hackintosh`)
+- **zus12873** (`zus12873/unixnu-huanmeng`)
+- **Droid-VM** (`Droid-VM/macOS-DroidVM`)
+- **CrossDarwin** (`CrossDarwin`)
+- **Project-Silicium / mu_qcom / TianoCore EDK2**、**sm8450-mainline**、**Mesa 3D / Freedreno Turnip**、**LVGL**、**Apple Open Source (APSL-2.0)**
+- 本项目维护者：**a414339491-source** (`a414339491-source/xiaomi-pad6max-macos`)
+
 本仓原创脚本、工具、配置与文档采用 [MIT 许可证](LICENSE)；内核驱动与 UEFI 衍生代码采用 `BSD-2-Clause-Patent`，完整第三方归属见 [NOTICE](NOTICE)。

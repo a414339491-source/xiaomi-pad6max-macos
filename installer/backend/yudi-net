@@ -111,12 +111,27 @@ def bars(dbm):
     return 0 if dbm <= -90 else 1 if dbm <= -80 else 2 if dbm <= -70 else 3 if dbm <= -60 else 4
 
 
+def disable_wifi_powersave(ifname, wpa=None):
+    """Disable Wi-Fi power-save best-effort so 5 GHz IPSW/OTA downloads stay at full throughput."""
+    try:
+        subprocess.run(['iw', 'dev', ifname, 'set', 'power_save', 'off'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    except OSError:
+        pass
+    if wpa is not None:
+        try:
+            wpa.request('SET ps 0')
+        except Exception:
+            pass
+
+
 def heard(wpa):
     """Paginate every BSS from wpa_supplicant (SCAN_RESULTS truncates silently at 4096 B,
-    dropping 5 GHz APs in dense environments; ported from liuqin installer/tablet/net.py)."""
+    dropping 5 GHz APs in dense environments; ported from liuqin installer/tablet/net.py).
+    MASK=0x21885 includes id, freq, level, flags, and ssid."""
     first = 0
     while True:
-        reply = wpa.request(f'BSS RANGE={first}- MASK=0x21881')
+        reply = wpa.request(f'BSS RANGE={first}- MASK=0x21885')
         entries = [
             dict(line.split('=', 1) for line in entry.splitlines() if '=' in line)
             for entry in re.split(r'^(?:====|####)$', reply, flags=re.M)[:-1]
@@ -127,7 +142,36 @@ def heard(wpa):
         first = int(entries[-1]['id']) + 1
 
 
+def classify_band(freq_mhz):
+    return '5G' if int(freq_mhz or 0) >= 4900 else '2.4G'
+
+
+def format_scan_entries(entries):
+    """Deduplicate BSS entries by SSID, preferring 5 GHz strong APs first."""
+    best = {}
+    for one in entries:
+        ssid = unescape(one.get('ssid', ''))
+        if not ssid.strip('\0 ') or 'level' not in one:
+            continue
+        level = int(one['level'])
+        freq = int(one.get('freq', 0) or 0)
+        band = classify_band(freq)
+        flags = one.get('flags', '')
+        secure = any(k in flags for k in ('WPA', 'WEP', 'SAE', 'RSN'))
+        is_5g = 1 if band == '5G' else 0
+        # Prefer 5 GHz when usable (>= -78 dBm) or higher signal overall
+        score = (1 if (is_5g and level >= -78) else 0, level, is_5g)
+        if ssid not in best or score > best[ssid][0]:
+            best[ssid] = (score, level, secure, band, freq)
+    ordered = sorted(best.items(), key=lambda item: item[1][0], reverse=True)
+    return [
+        dict(ssid=ssid, signal=bars(level), secure=secure, band=band, freq=freq)
+        for ssid, (_score, level, secure, band, freq) in ordered
+    ]
+
+
 def scan(wpa):
+    disable_wifi_powersave(wpa.ifname, wpa)
     wpa.request('ATTACH')
     if wpa.request('SCAN') not in ('OK', 'FAIL-BUSY'):
         sys.exit('timeout: scan refused')
@@ -136,19 +180,12 @@ def scan(wpa):
         event = wpa.event()
         if event and event.startswith('CTRL-EVENT-SCAN-RESULTS'):
             break
-    best = {}
-    for one in heard(wpa):
-        ssid = unescape(one.get('ssid', ''))
-        if not ssid.strip('\0 ') or 'level' not in one:
-            continue
-        level, flags = int(one['level']), one.get('flags', '')
-        if ssid not in best or level > best[ssid][0]:
-            best[ssid] = (level, any(k in flags for k in ('WPA', 'WEP', 'SAE', 'RSN')))
-    for ssid, (level, secure) in sorted(best.items(), key=lambda item: -item[1][0]):
-        print(json.dumps(dict(ssid=ssid, signal=bars(level), secure=secure), ensure_ascii=False))
+    for item in format_scan_entries(heard(wpa)):
+        print(json.dumps(item, ensure_ascii=False))
 
 
 def connect(wpa, ssid, psk):
+    disable_wifi_powersave(wpa.ifname, wpa)
     wpa.request('REMOVE_NETWORK all')
     network = wpa.request('ADD_NETWORK')
     settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
