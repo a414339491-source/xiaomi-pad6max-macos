@@ -5,6 +5,8 @@ and scripts/yudi_start_image.py (YDSTART1 packing, LZ4-legacy, byte-exact androi
 from __future__ import annotations
 
 import gzip
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -17,6 +19,64 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import yudi_start_image  # noqa: E402
+
+
+def _resolve_tool(env_name: str, defaults: tuple[str, ...], env: dict[str, str] | None = None) -> str | None:
+    environ = os.environ if env is None else env
+    path_val = environ.get("PATH", "")
+    cands = (environ[env_name],) if env_name in environ else defaults
+    for cand in cands:
+        if not cand:
+            continue
+        if "/" in cand:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        else:
+            found = shutil.which(cand, path=path_val)
+            if found:
+                return found
+    return None
+
+
+def _has_start_stage_elf_linker(env: dict[str, str] | None = None) -> bool:
+    scratch_root = ROOT.parent
+    zig = _resolve_tool(
+        "ZIG",
+        (
+            str(scratch_root / "tools/zig-macos-aarch64-0.13.0/zig"),
+            str(scratch_root / "tools/zig-macos-x86_64-0.13.0/zig"),
+            "zig",
+        ),
+        env=env,
+    )
+    if zig:
+        return True
+    clang = _resolve_tool(
+        "CLANG",
+        ("/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "clang"),
+        env=env,
+    )
+    lld = _resolve_tool(
+        "LLD",
+        (
+            "ld.lld",
+            "/opt/homebrew/opt/lld/bin/ld.lld",
+            "/opt/homebrew/opt/llvm/bin/ld.lld",
+            "/usr/local/opt/lld/bin/ld.lld",
+            "/usr/local/opt/llvm/bin/ld.lld",
+        ),
+        env=env,
+    )
+    objcopy = _resolve_tool(
+        "OBJCOPY",
+        (
+            "llvm-objcopy",
+            "/opt/homebrew/opt/llvm/bin/llvm-objcopy",
+            "/usr/local/opt/llvm/bin/llvm-objcopy",
+        ),
+        env=env,
+    )
+    return bool(clang and lld and objcopy)
 
 
 def make_minimal_arm64_image(size: int = 65536, marker: bytes = b"YUDIKRNL") -> bytes:
@@ -82,18 +142,79 @@ def lz4_legacy_compress_literals(raw: bytes) -> bytes:
 
 class TestYudiStartStage(unittest.TestCase):
     def test_build_arm64_start_bin(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="yudi-stage-build-") as td:
-            out_bin = Path(td) / "start.bin"
-            r = subprocess.run(
-                ["sh", str(ROOT / "scripts" / "build_yudi_start_stage.sh"), str(out_bin)],
-                capture_output=True,
-                text=True,
+        # Always verify checked-in prebuilt/start.bin regardless of host ELF linker availability
+        prebuilt = ROOT / "firmware" / "StartStage" / "prebuilt" / "start.bin"
+        self.assertTrue(prebuilt.is_file(), f"Missing prebuilt StartStage: {prebuilt}")
+        pre_data = prebuilt.read_bytes()
+        self.assertGreaterEqual(len(pre_data), 4096)
+        self.assertEqual(len(pre_data) % 4096, 0)
+        self.assertEqual(pre_data[56:60], b"ARM\x64")
+
+        require_build = os.environ.get("YUDI_REQUIRE_START_STAGE_BUILD") == "1"
+        if _has_start_stage_elf_linker() or require_build:
+            with tempfile.TemporaryDirectory(prefix="yudi-stage-build-") as td:
+                out_bin = Path(td) / "start.bin"
+                r = subprocess.run(
+                    ["sh", str(ROOT / "scripts" / "build_yudi_start_stage.sh"), str(out_bin)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("ARM\\x64 magic verified", r.stdout)
+                data = out_bin.read_bytes()
+                self.assertEqual(len(data) % 4096, 0)
+                self.assertEqual(data[56:60], b"ARM\x64")
+            return
+
+        # Bare macOS host without freestanding ELF linker: still compile-check head.S + start.c with -Werror
+        clang = _resolve_tool(
+            "CLANG",
+            ("/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "clang"),
+        )
+        self.assertIsNotNone(clang, "clang required to syntax/compile-check StartStage sources")
+        assert clang is not None
+        here = ROOT / "firmware" / "StartStage"
+        common_flags = [
+            "--target=aarch64-none-elf",
+            "-Os", "-ffreestanding", "-fPIE", "-fvisibility=hidden",
+            "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
+            "-mgeneral-regs-only", "-mstrict-align", "-mbranch-protection=none",
+            "-Wall", "-Wextra", "-Werror",
+        ]
+        with tempfile.TemporaryDirectory(prefix="yudi-stage-cc-") as td:
+            subprocess.run(
+                [clang, *common_flags, "-c", str(here / "head.S"), "-o", str(Path(td) / "head.o")],
                 check=True,
             )
-            self.assertIn("ARM\\x64 magic verified", r.stdout)
-            data = out_bin.read_bytes()
-            self.assertEqual(len(data) % 4096, 0)
-            self.assertEqual(data[56:60], b"ARM\x64")
+            subprocess.run(
+                [
+                    clang, *common_flags, "-std=gnu11",
+                    "-I", str(here / "freestanding"),
+                    "-c", str(here / "start.c"), "-o", str(Path(td) / "start.o"),
+                ],
+                check=True,
+            )
+        self.skipTest(
+            "no freestanding aarch64 ELF linker (zig or ld.lld+llvm-objcopy) installed; "
+            "verified prebuilt/start.bin + clang -Werror compile"
+        )
+
+    def test_start_stage_script_fail_closed_and_require_env(self) -> None:
+        env = dict(os.environ)
+        env["ZIG"] = "/nonexistent"
+        env["LLD"] = "/nonexistent"
+        env["OBJCOPY"] = "/nonexistent"
+        self.assertFalse(_has_start_stage_elf_linker(env=env))
+        with tempfile.TemporaryDirectory(prefix="yudi-stage-fail-") as td:
+            missing = Path(td) / "missing.bin"
+            r = subprocess.run(
+                ["sh", str(ROOT / "scripts" / "build_yudi_start_stage.sh"), str(missing)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 127, r.stdout + r.stderr)
+            self.assertFalse(missing.exists(), "build_yudi_start_stage.sh must not create output on toolchain failure")
 
     def test_host_c_nextstart_menu_inflate_handoff(self) -> None:
         """Compile & run production C headers with Apple clang -Wall -Wextra -Werror."""

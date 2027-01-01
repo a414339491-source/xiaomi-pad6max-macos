@@ -6,25 +6,86 @@
 set -eu
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+scratch_root=$(dirname "$repo_root")
 here="$repo_root/firmware/StartStage"
 out="${1:-$here/prebuilt/start.bin}"
 if [ "$#" -gt 0 ]; then
   shift
 fi
 
+resolve_bin() {
+  for cand in "$@"; do
+    if [ -z "$cand" ]; then
+      continue
+    fi
+    case "$cand" in
+      */*)
+        if [ -x "$cand" ]; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+        ;;
+      *)
+        found=$(command -v "$cand" 2>/dev/null || true)
+        if [ -n "$found" ] && [ -x "$found" ]; then
+          printf '%s\n' "$found"
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+ZIG_BIN=""
+if [ -n "${ZIG+x}" ]; then
+  ZIG_BIN=$(resolve_bin "$ZIG" || true)
+else
+  ZIG_BIN=$(resolve_bin \
+    "$scratch_root/tools/zig-macos-aarch64-0.13.0/zig" \
+    "$scratch_root/tools/zig-macos-x86_64-0.13.0/zig" \
+    zig || true)
+fi
+
+CLANG_BIN=""
+LLD_BIN=""
+OBJCOPY_BIN=""
+if [ -z "$ZIG_BIN" ]; then
+  if [ -n "${CLANG+x}" ]; then
+    CLANG_BIN=$(resolve_bin "$CLANG" || true)
+  else
+    CLANG_BIN=$(resolve_bin \
+      /opt/homebrew/opt/llvm/bin/clang \
+      /usr/local/opt/llvm/bin/clang \
+      clang || true)
+  fi
+  if [ -n "${LLD+x}" ]; then
+    LLD_BIN=$(resolve_bin "$LLD" || true)
+  else
+    LLD_BIN=$(resolve_bin \
+      ld.lld \
+      /opt/homebrew/opt/lld/bin/ld.lld \
+      /opt/homebrew/opt/llvm/bin/ld.lld \
+      /usr/local/opt/lld/bin/ld.lld \
+      /usr/local/opt/llvm/bin/ld.lld || true)
+  fi
+  if [ -n "${OBJCOPY+x}" ]; then
+    OBJCOPY_BIN=$(resolve_bin "$OBJCOPY" || true)
+  else
+    OBJCOPY_BIN=$(resolve_bin \
+      llvm-objcopy \
+      /opt/homebrew/opt/llvm/bin/llvm-objcopy \
+      /usr/local/opt/llvm/bin/llvm-objcopy || true)
+  fi
+  if [ -z "$CLANG_BIN" ] || [ -z "$LLD_BIN" ] || [ -z "$OBJCOPY_BIN" ]; then
+    echo "ERROR: no freestanding aarch64 ELF toolchain found (need zig, or clang + ld.lld + llvm-objcopy)" >&2
+    exit 127
+  fi
+fi
+
 mkdir -p "$(dirname "$out")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-ZIG_DEFAULT="/Users/apple/.gemini/antigravity/scratch/tools/zig-macos-x86_64-0.13.0/zig"
-ZIG_BIN="${ZIG:-}"
-if [ -z "$ZIG_BIN" ]; then
-  if [ -x "$ZIG_DEFAULT" ]; then
-    ZIG_BIN="$ZIG_DEFAULT"
-  elif command -v zig >/dev/null 2>&1; then
-    ZIG_BIN=$(command -v zig)
-  fi
-fi
 
 common_flags="-Os -ffreestanding -fPIE -fvisibility=hidden -fno-stack-protector -fno-asynchronous-unwind-tables -mgeneral-regs-only -mstrict-align -mbranch-protection=none -Wall -Wextra -Werror"
 
@@ -34,10 +95,10 @@ if [ -n "$ZIG_BIN" ]; then
   "$ZIG_BIN" ld.lld -pie --no-dynamic-linker -z notext -z norelro -T "$here/stage.ld" "$work/head.o" "$work/start.o" -o "$work/stage.elf"
   "$ZIG_BIN" objcopy -O binary "$work/stage.elf" "$out"
 else
-  "${CLANG:-clang}" --target=aarch64-none-elf $common_flags -c "$here/head.S" -o "$work/head.o"
-  "${CLANG:-clang}" --target=aarch64-none-elf $common_flags -std=gnu11 -I "$here/freestanding" "$@" -c "$here/start.c" -o "$work/start.o"
-  "${LLD:-ld.lld}" -pie --no-dynamic-linker -z notext -z norelro -T "$here/stage.ld" "$work/head.o" "$work/start.o" -o "$work/stage.elf"
-  "${OBJCOPY:-llvm-objcopy}" -O binary "$work/stage.elf" "$out"
+  "$CLANG_BIN" --target=aarch64-none-elf $common_flags -c "$here/head.S" -o "$work/head.o"
+  "$CLANG_BIN" --target=aarch64-none-elf $common_flags -std=gnu11 -I "$here/freestanding" "$@" -c "$here/start.c" -o "$work/start.o"
+  "$LLD_BIN" -pie --no-dynamic-linker -z notext -z norelro -T "$here/stage.ld" "$work/head.o" "$work/start.o" -o "$work/stage.elf"
+  "$OBJCOPY_BIN" -O binary "$work/stage.elf" "$out"
 fi
 
 # Verify ARM\x64 Image magic at +56 and 4 KiB page alignment
