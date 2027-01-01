@@ -146,15 +146,36 @@ jobs:
           pin .cache-qcom-iris 3944d59
           pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
           echo "f7c5640aaee77b7c723e0f1de98d61ab812c4e926162fb1d4e72ff27bb5c1a96  TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+      - name: Fetch pinned public driver sources via GitHub API
+        env:
+          API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
           mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
           for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
-            curl --retry 4 -fsSL "https://raw.githubusercontent.com/torvalds/linux/d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd/drivers/media/platform/qcom/iris/$f" -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f"
+            if [ ! -s ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" ]; then
+              curl -fsSL --max-time 30 --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer $API_TOKEN" \
+                -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" \
+                "https://api.github.com/repos/torvalds/linux/contents/drivers/media/platform/qcom/iris/$f?ref=d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
+            fi
           done
-          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+          test -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+          # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via api.github.com (verified working on runner)
           mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
           for f in btqca.c btqca.h; do
-            curl --retry 4 -fsSL "https://raw.githubusercontent.com/ianchb/sm8550-mainline/1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c/drivers/bluetooth/$f" -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f"
+            if [ ! -s "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" ]; then
+              curl -fsSL --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer $API_TOKEN" \
+                -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" \
+                "https://api.github.com/repos/ianchb/sm8550-mainline/contents/drivers/bluetooth/$f?ref=1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c"
+            fi
           done
+          unset API_TOKEN
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
       - name: Verify the exact candidate and prepare the isolated host models
         run: |
           set -euo pipefail
