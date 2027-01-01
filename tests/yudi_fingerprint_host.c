@@ -879,6 +879,73 @@ static void test_t7_qtee_gpfile_7000_and_fs_000a(void)
     free(st);
 }
 
+static void test_t10_auth_finish_and_error_classifiers(void)
+{
+    assert(YUDI_GF_CMD_AUTHENTICATE_FINISH == 1086u);
+    assert(YUDI_GF_CMD_GET_FW_VER == YUDI_GF_CMD_AUTHENTICATE_FINISH);
+    assert(YUDI_GF_LEN_AUTHENTICATE_FINISH == 128u);
+
+    uint8_t fin[YUDI_GF_LEN_AUTHENTICATE_FINISH];
+    assert(yudi_gf_pack_authenticate_finish(NULL, sizeof(fin), 1u, 42u) == 0u);
+    assert(yudi_gf_pack_authenticate_finish(fin, sizeof(fin) - 1u, 1u, 42u) == 0u);
+    memset(fin, 0xee, sizeof(fin));
+    assert(yudi_gf_pack_authenticate_finish(fin, sizeof(fin), 1u, 42u) == YUDI_GF_LEN_AUTHENTICATE_FINISH);
+    assert(yudi_fp_get_le32(fin + YUDI_GF_AUTH_FIN_OFF_GROUP_ID) == 1u);
+    assert(yudi_fp_get_le32(fin + YUDI_GF_AUTH_FIN_OFF_FINGER_ID) == 42u);
+    assert(fin[0] == 0u && fin[YUDI_GF_AUTH_FIN_OFF_SAVE_FLAG] == 0u);
+
+    assert(yudi_gf_auth_finish_save_flag(NULL, sizeof(fin)) == 0u);
+    assert(yudi_gf_auth_finish_save_flag(fin, sizeof(fin) - 1u) == 0u);
+    assert(yudi_gf_auth_finish_save_flag(fin, sizeof(fin)) == 0u);
+    fin[YUDI_GF_AUTH_FIN_OFF_SAVE_FLAG] = 1u;
+    assert(yudi_gf_auth_finish_save_flag(fin, sizeof(fin)) == 1u);
+
+    /* Retryable auth errors */
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_MATCH_FAIL_AND_RETRY) == 1);
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_PREPROCESS_FAIL_AND_RETRY) == 1);
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_CRC_FAIL_AND_RETRY) == 1);
+    assert(yudi_gf_err_is_retryable(0) == 0);
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_NOT_MATCH) == 0);
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_ACQUIRED_PARTIAL) == 0);
+    assert(yudi_gf_err_is_retryable(YUDI_GF_ERR_SENSOR_IS_BROKEN) == 0);
+
+    /* Auth capture noise */
+    assert(yudi_gf_err_is_auth_capture_noise(0, 1u, 0u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(0, 0u, 1u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_ACQUIRED_PARTIAL, 0u, 0u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_INVALID_FINGER_PRESS, 0u, 0u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_TOO_FAST, 0u, 0u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_ALGO_PALM_DETECT, 0u, 0u) == 1);
+    assert(yudi_gf_err_is_auth_capture_noise(0, 0u, 0u) == 0);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_NOT_MATCH, 0u, 0u) == 0);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_MATCH_FAIL_AND_RETRY, 0u, 0u) == 0);
+    assert(yudi_gf_err_is_auth_capture_noise(YUDI_GF_ERR_ALGO_FAKE, 0u, 0u) == 0);
+
+    /* Auth genuine miss */
+    assert(yudi_gf_err_is_auth_miss(YUDI_GF_ERR_NOT_MATCH) == 1);
+    assert(yudi_gf_err_is_auth_miss(YUDI_GF_ERR_ALGO_FAKE) == 1);
+    assert(yudi_gf_err_is_auth_miss(0) == 0);
+    assert(yudi_gf_err_is_auth_miss(YUDI_GF_ERR_MATCH_FAIL_AND_RETRY) == 0);
+    assert(yudi_gf_err_is_auth_miss(YUDI_GF_ERR_TOO_FAST) == 0);
+
+    /* Enroll error -> BiometricKit coaching status */
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_TOO_FAST, 0u, 0u) == -16);
+    assert(yudi_gf_enroll_err_to_bk_status(0, 1u, 0u) == -16);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_INVALID_FINGER_PRESS, 0u, 0u) == -2);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_INVALID_PRESS_TOO_MUCH, 0u, 0u) == -2);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_ALGO_PALM_DETECT, 0u, 0u) == -2);
+    assert(yudi_gf_enroll_err_to_bk_status(0, 0u, 1u) == -2);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_ACQUIRED_PARTIAL, 0u, 0u) == -1);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_DUPLICATE_FINGER, 0u, 0u) == -1);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_DUPLICATE_AREA, 0u, 0u) == -1);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_PREPROCESS_FAIL_AND_RETRY, 0u, 0u) == -1);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_CRC_FAIL_AND_RETRY, 0u, 0u) == -1);
+    assert(yudi_gf_enroll_err_to_bk_status(0, 0u, 0u) == 0);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_SENSOR_IS_BROKEN, 0u, 0u) == -99);
+    assert(yudi_gf_enroll_err_to_bk_status(YUDI_GF_ERR_SENSOR_NOT_AVAILABLE, 0u, 0u) == -99);
+    assert(yudi_gf_enroll_err_to_bk_status(-1, 0u, 0u) == -99);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -1016,6 +1083,7 @@ int main(void) {
     test_t6_low_cmd_dma_dxe_carveout();
     test_tz_log_parser_and_16k_span();
     test_t7_qtee_gpfile_7000_and_fs_000a();
+    test_t10_auth_finish_and_error_classifiers();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

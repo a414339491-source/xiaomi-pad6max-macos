@@ -208,7 +208,8 @@
 #define YUDI_GF_CMD_SCREEN_ON        1017u
 #define YUDI_GF_CMD_SCREEN_OFF       1018u
 #define YUDI_GF_CMD_TEST_SET_CONFIG  1058u /* target=3; 0x1607c memcpy(g_config, buf+96, 440) */
-#define YUDI_GF_CMD_GET_FW_VER       1086u
+#define YUDI_GF_CMD_AUTHENTICATE_FINISH 1086u
+#define YUDI_GF_CMD_GET_FW_VER       YUDI_GF_CMD_AUTHENTICATE_FINISH
 #define YUDI_GF_CMD_GET_DEV_INFO     1089u
 
 /* Disassembly-verified payload sizes for gfyudi commands. */
@@ -224,9 +225,32 @@
 #define YUDI_GF_LEN_POST_ENROLL      112u
 #define YUDI_GF_LEN_CANCEL           128u
 #define YUDI_GF_LEN_AUTHENTICATE     128u
+#define YUDI_GF_LEN_AUTHENTICATE_FINISH 128u
 #define YUDI_GF_LEN_SAVE             128u
 #define YUDI_GF_LEN_REMOVE           256u
 #define YUDI_GF_LEN_IRQ              0x50000u /* 327,680 B */
+
+/* Disassembly-verified GF_CMD_AUTHENTICATE_FINISH (1086, 128 B) field offsets. */
+#define YUDI_GF_AUTH_FIN_OFF_GROUP_ID   108u
+#define YUDI_GF_AUTH_FIN_OFF_FINGER_ID  112u
+#define YUDI_GF_AUTH_FIN_OFF_SAVE_FLAG  116u
+#define YUDI_GF_AUTH_FIN_OFF_STUDY_OUT2 117u
+
+/* Disassembly-verified gfyudi.mbn TA error codes. */
+#define YUDI_GF_ERR_NOT_MATCH                 1006
+#define YUDI_GF_ERR_ACQUIRED_PARTIAL          1011
+#define YUDI_GF_ERR_DUPLICATE_FINGER          1013
+#define YUDI_GF_ERR_DUPLICATE_AREA            1045
+#define YUDI_GF_ERR_INVALID_FINGER_PRESS      1052
+#define YUDI_GF_ERR_SENSOR_IS_BROKEN          1061
+#define YUDI_GF_ERR_SENSOR_NOT_AVAILABLE      1062
+#define YUDI_GF_ERR_MATCH_FAIL_AND_RETRY      1064
+#define YUDI_GF_ERR_TOO_FAST                  1094
+#define YUDI_GF_ERR_INVALID_PRESS_TOO_MUCH    1099
+#define YUDI_GF_ERR_PREPROCESS_FAIL_AND_RETRY 1102
+#define YUDI_GF_ERR_CRC_FAIL_AND_RETRY        1103
+#define YUDI_GF_ERR_ALGO_PALM_DETECT          1110
+#define YUDI_GF_ERR_ALGO_FAKE                 1119
 
 /* Disassembly-verified g_config (440 B at buf[96..535]) offsets. */
 #define YUDI_GF_CFG_OFFSET           96u
@@ -1372,6 +1396,59 @@ static inline uint32_t yudi_gf_pack_authenticate(uint8_t *buf, size_t cap, uint3
     yudi_fp_put_le64(buf + 104, operation_id);
     yudi_fp_put_le32(buf + 112, (uint32_t)screen_on_flag);
     return YUDI_GF_LEN_AUTHENTICATE;
+}
+
+static inline uint32_t yudi_gf_pack_authenticate_finish(uint8_t *buf, size_t cap,
+                                                        uint32_t group_id, uint32_t finger_id)
+{
+    if (!buf || cap < YUDI_GF_LEN_AUTHENTICATE_FINISH) return 0u;
+    memset(buf, 0, YUDI_GF_LEN_AUTHENTICATE_FINISH);
+    yudi_fp_put_le32(buf + YUDI_GF_AUTH_FIN_OFF_GROUP_ID, group_id);
+    yudi_fp_put_le32(buf + YUDI_GF_AUTH_FIN_OFF_FINGER_ID, finger_id);
+    return YUDI_GF_LEN_AUTHENTICATE_FINISH;
+}
+
+static inline uint8_t yudi_gf_auth_finish_save_flag(const uint8_t *buf, size_t len)
+{
+    return (buf && len >= YUDI_GF_LEN_AUTHENTICATE_FINISH)
+        ? buf[YUDI_GF_AUTH_FIN_OFF_SAVE_FLAG] : 0u;
+}
+
+static inline int yudi_gf_err_is_retryable(int32_t rc)
+{
+    return (rc == YUDI_GF_ERR_MATCH_FAIL_AND_RETRY ||
+            rc == YUDI_GF_ERR_PREPROCESS_FAIL_AND_RETRY ||
+            rc == YUDI_GF_ERR_CRC_FAIL_AND_RETRY) ? 1 : 0;
+}
+
+static inline int yudi_gf_err_is_auth_capture_noise(int32_t rc, uint8_t too_fast, uint8_t mistake)
+{
+    if (too_fast || mistake) return 1;
+    return (rc == YUDI_GF_ERR_ACQUIRED_PARTIAL ||
+            rc == YUDI_GF_ERR_INVALID_FINGER_PRESS ||
+            rc == YUDI_GF_ERR_TOO_FAST ||
+            rc == YUDI_GF_ERR_ALGO_PALM_DETECT) ? 1 : 0;
+}
+
+static inline int yudi_gf_err_is_auth_miss(int32_t rc)
+{
+    return (rc == YUDI_GF_ERR_NOT_MATCH || rc == YUDI_GF_ERR_ALGO_FAKE) ? 1 : 0;
+}
+
+static inline int32_t yudi_gf_enroll_err_to_bk_status(int32_t rc, uint8_t too_fast, uint8_t mistake)
+{
+    if (rc == YUDI_GF_ERR_TOO_FAST || too_fast != 0u) return -16;
+    if (rc == YUDI_GF_ERR_INVALID_FINGER_PRESS ||
+        rc == YUDI_GF_ERR_INVALID_PRESS_TOO_MUCH ||
+        rc == YUDI_GF_ERR_ALGO_PALM_DETECT ||
+        mistake != 0u) return -2;
+    if (rc == YUDI_GF_ERR_ACQUIRED_PARTIAL ||
+        rc == YUDI_GF_ERR_DUPLICATE_FINGER ||
+        rc == YUDI_GF_ERR_DUPLICATE_AREA ||
+        rc == YUDI_GF_ERR_PREPROCESS_FAIL_AND_RETRY ||
+        rc == YUDI_GF_ERR_CRC_FAIL_AND_RETRY) return -1;
+    if (rc == 0) return 0;
+    return -99;
 }
 
 static inline uint32_t yudi_gf_pack_save(uint8_t *buf, size_t cap, uint32_t group_id,
