@@ -6,23 +6,23 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: yudi-selfhosted-xnu
+  group: gpu001i3-hosted-9eb8385
   cancel-in-progress: false
 jobs:
   verify:
     if: github.repository == 'a414339491-source/xiaomi-pad6max-macos' && github.run_attempt == 1
-    runs-on: self-hosted
+    runs-on: macos-26
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
-      UNIXNU_IPSW_JOBS: '16'
+      UNIXNU_IPSW_JOBS: '6'
       UNIXNU_XNU_TARGET: macosx
       YUDI_PLACEHOLDER_FW: '1'
       LC_ALL: C
       LANG: C
       TZ: UTC
     steps:
-      - name: Check candidate and isolate the existing runner source cache
+      - name: Prepare clean hosted toolchain and pinned sources
         shell: bash
         run: |
           set -euo pipefail
@@ -32,8 +32,82 @@ jobs:
           echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
           echo "GIT_CONFIG_GLOBAL=$WS/gitconfig" >> "$GITHUB_ENV"
           export GIT_CONFIG_GLOBAL="$WS/gitconfig"
-          CACHE="$HOME/yudi-ci-ws"
-          test -d "$CACHE/UniXNU/out/feeds"
+          # Auto-detect Xcode
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              XCODE_DEV=$(xcode-select -p)
+            fi
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          # Bootstrap build tools: use /opt/homebrew if present, otherwise install zero-sudo prebuilt ARM64 tools in ~/yudi-tools
+          TOOLS="$HOME/yudi-tools"
+          mkdir -p "$TOOLS/bin"
+          export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+          echo "Host: $(uname -m) | $(sw_vers -productVersion) ($(sw_vers -buildVersion)) | CPUs=$(sysctl -n hw.ncpu) | RAM=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun clang --version | head -n 2
+
+          if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+            echo "Using system Homebrew: $(command -v brew)"
+            NEED_BREW=""
+            for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd python@3.12; do
+              brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+            done
+            if [ -n "$NEED_BREW" ]; then
+              brew install $NEED_BREW
+            fi
+            # Symlink ONLY keg-only LLVM binutils / LLD / bison / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
+            BREW_LLVM="$(brew --prefix llvm)"
+            BREW_LLD="$(brew --prefix lld 2>/dev/null || printf '%s' "$BREW_LLVM")"
+            for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as; do
+              [ -x "$BREW_LLVM/bin/$t" ] && ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+            done
+            for t in ld.lld lld-link; do
+              if [ -x "$BREW_LLD/bin/$t" ]; then
+                ln -sf "$BREW_LLD/bin/$t" "$TOOLS/bin/$t"
+              elif [ -x "$BREW_LLVM/bin/$t" ]; then
+                ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+              fi
+            done
+            BREW_BISON="$(brew --prefix bison 2>/dev/null || true)"
+            if [ -n "$BREW_BISON" ] && [ -x "$BREW_BISON/bin/bison" ]; then
+              ln -sf "$BREW_BISON/bin/bison" "$TOOLS/bin/bison"
+            fi
+            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+              BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
+              if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
+              elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
+              fi
+            fi
+          else
+            exit 1
+          fi
+          test "$(uname -m)" = arm64
+          retry() {
+            for count in 1 2 3; do
+              if "$@"; then return 0; fi
+              sleep 5
+            done
+            return 1
+          }
           mkdir "$WS/yudi-port-lab"
           curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 -fsSL \
             "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$CANDIDATE" -o "$WS/source.tar.gz"
@@ -41,15 +115,15 @@ jobs:
           cd "$WS/yudi-port-lab"
           echo "a772a5fab41f3a4566a55cf528cb706b8882c8e5d67077ee4bafd35de08824c2  scripts/patch_turnipmetal_a730.py" | shasum -a 256 -c -
           cd "$WS"
-          for repo in UniXNU-sheng TurnipMetal .cache-qcom-camera .cache-qcom-iris linux-ath11k; do
-            cp -cR "$CACHE/$repo" "$repo"
-          done
-          mkdir -p UniXNU/out
-          for src in "$CACHE"/UniXNU/* "$CACHE"/UniXNU/.[!.]*; do
-            case "${src##*/}" in out|build|.cache) continue;; esac
-            cp -cR "$src" UniXNU/
-          done
-          cp -cR "$CACHE/UniXNU/out/feeds" UniXNU/out/
+          git clone https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout --detach 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          retry git -C UniXNU submodule update --init --recursive --jobs 4
+          git clone https://github.com/UniXNU/UniXNU-sheng.git UniXNU-sheng
+          git clone https://github.com/UniXNU/QcomCamera.git .cache-qcom-camera
+          git clone https://github.com/UniXNU/QcomIris.git .cache-qcom-iris
+          git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal
+          git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
+          git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
           pin() {
             git -C "$1" checkout -f --detach "$2"
             git -C "$1" rev-parse HEAD
@@ -72,13 +146,15 @@ jobs:
           pin .cache-qcom-iris 3944d59
           pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
           echo "f7c5640aaee77b7c723e0f1de98d61ab812c4e926162fb1d4e72ff27bb5c1a96  TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
-          echo "$HOME/yudi-tools/bin" >> "$GITHUB_PATH"
-          echo /opt/homebrew/opt/bison/bin >> "$GITHUB_PATH"
-          echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          echo /usr/local/bin >> "$GITHUB_PATH"
-          if test -d /Applications/Xcode_26.6.app/Contents/Developer; then
-            echo DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer >> "$GITHUB_ENV"
-          fi
+          mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
+          for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
+            curl --retry 4 -fsSL "https://raw.githubusercontent.com/torvalds/linux/d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd/drivers/media/platform/qcom/iris/$f" -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f"
+          done
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+          mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
+          for f in btqca.c btqca.h; do
+            curl --retry 4 -fsSL "https://raw.githubusercontent.com/ianchb/sm8550-mainline/1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c/drivers/bluetooth/$f" -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f"
+          done
       - name: Verify the exact candidate and prepare the isolated host models
         run: |
           set -euo pipefail
@@ -112,6 +188,9 @@ jobs:
           cd UniXNU
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
           ./unixnu defconfig yudi_macos27_16k_defconfig -D ../yudi-device --os macos-27
+          mkdir -p out/feeds
+          git clone --depth 1 --branch xnu-12377.121.6 https://github.com/apple-oss-distributions/xnu.git out/feeds/xnu-3199e8bc
+          test "$(git -C out/feeds/xnu-3199e8bc rev-parse HEAD)" = ac9718fb1af618d5ce8678d0dc6e8a58f252216f
           ./unixnu fetch --os macos-27 xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
       - name: Test host concurrency and allocation fallback with ThreadSanitizer
