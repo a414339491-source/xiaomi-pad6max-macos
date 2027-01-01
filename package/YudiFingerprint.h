@@ -1728,6 +1728,17 @@ static inline int yudi_fp_format_status(const YudiFpState *st, char *buf, size_t
 #define SHENG_FP_KM_MAX_CMD_BYTES  (64u * 1024u)
 #define SHENG_FP_ACM_MAX_CTX       256u
 
+/* AppleCredentialManager (com.apple.driver.AppleCredentialManager) BIOMETRY_MATCHED constants. */
+#define YUDI_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED 3u
+#define YUDI_FP_ACM_BIO_FLAG_TOUCHID           0x04u
+#define YUDI_FP_ACM_SCOPE_CONTEXT              1u
+#define YUDI_FP_ACM_PROP_KEYBAG_UUID           0x0064u
+#define YUDI_FP_ACM_PROP_BIO_FLAGS             0x0065u
+#define YUDI_FP_ACM_PROP_BIO_IDENTITY_UUID     0x012Cu
+#define YUDI_FP_ACM_PROP_BIO_DB_HASH           0x012Du
+#define YUDI_FP_ACM_PROP_BIO_CATACOMB_UUID     0x012Eu
+#define YUDI_FP_ACM_PROP_BIO_USER_ID           0x0131u
+
 typedef YudiFpCtlStatus ShengFpCtlStatus;
 
 static inline void sheng_fp_put_le32(uint8_t *dst, uint32_t v) { yudi_fp_put_le32(dst, v); }

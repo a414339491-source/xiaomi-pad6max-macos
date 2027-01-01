@@ -31,6 +31,10 @@
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/errno.h>
+#include <libkern/OSKextLibPrivate.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <string.h>
 #include "AppsSmmuLock.h"
 #define YUDI_STANDBY_WITH_BOOTARG 1
@@ -50,6 +54,8 @@ int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, vo
 extern "C" {
 volatile int32_t native_fp_stats[8];
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t yudi_aks_screen_locked __attribute__((weak_import));
+int native_aks_bio_unlocked(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -276,6 +282,17 @@ struct FpAcmWireReq {
     uint8_t acm_context[SHENG_FP_ACM_MAX_CTX];
 };
 
+struct FpAcmApi {
+    uintptr_t contextCreateWithExternalForm;
+    uintptr_t contextDelete;
+    uintptr_t contextAddCredentialWithScope;
+    uintptr_t credentialCreate;
+    uintptr_t credentialDelete;
+    uintptr_t credentialSetProperty;
+    uintptr_t processRawCommand;
+    uintptr_t envSetVariable;
+};
+
 /* Heap-allocated runtime state (keeps static .data + .bss < 512 B). */
 struct FpRuntime {
     DmaBuf qseeIn;
@@ -299,6 +316,7 @@ struct FpRuntime {
     uint32_t cmdToken;
     YudiFpFtsStore fts;
     AcmMatchSlot acm;
+    FpAcmApi acmApi;
     uint32_t bioUnlocked;
     uint64_t bioUnlockedMs;
     uint8_t credCbor[YUDI_FP_CRED_CBOR_BYTES];
@@ -1336,6 +1354,200 @@ void probeQseeChannel(FpRuntime *rt) {
     if (!logReady) fpDumpTzLogOnFailure();
 }
 
+/* ---- 26C5035r com.apple.driver.AppleCredentialManager BIOMETRY_MATCHED injection ---- */
+constexpr uint64_t kAcmContextCreateWithExternalFormOff = 0x7b340;
+constexpr uint64_t kAcmContextDeleteOff = 0x7b420;
+constexpr uint64_t kAcmCredentialCreateOff = 0x7bc68;
+constexpr uint64_t kAcmCredentialDeleteOff = 0x7bd20;
+constexpr uint64_t kAcmCredentialSetPropertyOff = 0x74680;
+constexpr uint64_t kAcmLibCallAddCredentialWithScopeOff = 0x73110;
+constexpr uint64_t kAcmProcessRawCommandOff = 0xd280;
+constexpr uint64_t kAcmEnvSetVariableOff = 0x374f0;
+
+uint64_t yudi_fp_call4(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     : "r"(x16)
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+uint64_t yudi_fp_call5(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
+                     : "r"(x16)
+                     : "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+typedef int (*YudiFpAcmTransport)(void *transportCtx, uint8_t opcode, void *reserved,
+                                  const void *inData, size_t inLen, void *outData, size_t *ioOutLen);
+
+int yudi_fp_acm_transport(void *transportCtx, uint8_t opcode, void *reserved,
+                          const void *inData, size_t inLen, void *outData, size_t *ioOutLen) {
+    (void)reserved;
+    auto *api = static_cast<const FpAcmApi *>(transportCtx);
+    if (!api || !api->processRawCommand) return -1;
+    if (inLen > 4096u) return -3;
+    const size_t total = 8u + inLen;
+    uint8_t *cmd = static_cast<uint8_t *>(IOMallocData(total));
+    if (!cmd) return -5;
+    const uint32_t magic = 0x53435244u;
+    memcpy(cmd, &magic, 4u);
+    cmd[4] = opcode;
+    cmd[5] = 0u;
+    cmd[6] = 0u;
+    cmd[7] = 0x02u;
+    if (inData && inLen > 0u) memcpy(cmd + 8u, inData, inLen);
+    uint32_t outLen32 = ioOutLen ? static_cast<uint32_t>(*ioOutLen) : 0u;
+    const int rc = static_cast<int>(yudi_fp_call5(api->processRawCommand,
+                                                  reinterpret_cast<uintptr_t>(cmd), total,
+                                                  reinterpret_cast<uintptr_t>(outData),
+                                                  reinterpret_cast<uintptr_t>(&outLen32),
+                                                  0xFFFFFFFFFFFFFFFFull));
+    if (ioOutLen) *ioOutLen = outLen32;
+    IOFreeData(cmd, total);
+    return rc;
+}
+
+uint64_t yudi_fp_acm_transport_bits(void) {
+#if __has_feature(ptrauth_calls)
+    void *transport = ptrauth_strip(reinterpret_cast<void *>(&yudi_fp_acm_transport),
+                                    ptrauth_key_function_pointer);
+    transport = ptrauth_sign_unauthenticated(transport, ptrauth_key_function_pointer, 0xc82);
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#else
+    YudiFpAcmTransport transport = &yudi_fp_acm_transport;
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#endif
+}
+
+bool yudi_fp_resolve_acm_api(FpRuntime *rt) {
+    if (!rt) return false;
+    if (rt->acmApi.contextCreateWithExternalForm) return true;
+    OSKextLoadedKextSummaryHeader *summaries = gLoadedKextSummaries;
+    if (!summaries) {
+        IOLog("[yudi-fp] ACM kext summaries unavailable\n");
+        return false;
+    }
+    uintptr_t textExec = 0;
+    size_t textExecSize = 0;
+    for (uint32_t i = 0; i < summaries->numSummaries; ++i) {
+        OSKextLoadedKextSummary *summary = &summaries->summaries[i];
+        if (strncmp(summary->name, "com.apple.driver.AppleCredentialManager", sizeof(summary->name)) == 0) {
+            textExec = static_cast<uintptr_t>(summary->text_exec_address);
+            textExecSize = static_cast<size_t>(summary->text_exec_size);
+            break;
+        }
+    }
+    if (!textExec) {
+        IOLog("[yudi-fp] AppleCredentialManager kext not found\n");
+        return false;
+    }
+    struct Entry { uintptr_t *slot; uint64_t offset; };
+    FpAcmApi api{};
+    const Entry entries[] = {
+        {&api.contextCreateWithExternalForm, kAcmContextCreateWithExternalFormOff},
+        {&api.contextDelete, kAcmContextDeleteOff},
+        {&api.contextAddCredentialWithScope, kAcmLibCallAddCredentialWithScopeOff},
+        {&api.credentialCreate, kAcmCredentialCreateOff},
+        {&api.credentialDelete, kAcmCredentialDeleteOff},
+        {&api.credentialSetProperty, kAcmCredentialSetPropertyOff},
+        {&api.processRawCommand, kAcmProcessRawCommandOff},
+        {&api.envSetVariable, kAcmEnvSetVariableOff},
+    };
+    for (const Entry &entry : entries) {
+        if (entry.offset >= textExecSize) {
+            IOLog("[yudi-fp] ACM symbol offset 0x%llx outside kext\n", entry.offset);
+            return false;
+        }
+        const uintptr_t addr = textExec + static_cast<uintptr_t>(entry.offset);
+        if (*reinterpret_cast<volatile uint32_t *>(addr) != 0xd503245fu) {
+            IOLog("[yudi-fp] ACM symbol offset 0x%llx failed bti c check at %p\n",
+                  entry.offset, reinterpret_cast<void *>(addr));
+            return false;
+        }
+        *entry.slot = addr;
+    }
+    rt->acmApi = api;
+    return true;
+}
+
+int yudi_fp_acm_add_match(FpRuntime *rt, const FpAcmWireReq *in) {
+    if (!rt || !in || in->acm_context_len == 0u || in->acm_context_len > sizeof(in->acm_context))
+        return EINVAL;
+    if (!yudi_fp_resolve_acm_api(rt)) return ENOTSUP;
+    const FpAcmApi &api = rt->acmApi;
+    void *ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(
+        yudi_fp_call4(api.contextCreateWithExternalForm,
+                      reinterpret_cast<uintptr_t>(in->acm_context), in->acm_context_len, 0, 0)));
+    if (!ctx) {
+        IOLog("[yudi-fp] ACM context external form rejected len=%u\n", in->acm_context_len);
+        return EINVAL;
+    }
+    void *cred = nullptr;
+    int rc = static_cast<int>(yudi_fp_call4(api.credentialCreate,
+                                            YUDI_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED,
+                                            reinterpret_cast<uintptr_t>(&cred), 0, 0));
+    if (rc != 0 || !cred) {
+        if (cred) (void)yudi_fp_call4(api.credentialDelete, reinterpret_cast<uintptr_t>(cred), 0, 0, 0);
+        (void)yudi_fp_call4(api.contextDelete, reinterpret_cast<uintptr_t>(ctx), false, 0, 0);
+        return rc ? rc : ENOMEM;
+    }
+    uint32_t bioFlags = YUDI_FP_ACM_BIO_FLAG_TOUCHID;
+    uint32_t uid = in->user_id;
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_FLAGS, reinterpret_cast<uintptr_t>(&bioFlags), sizeof(bioFlags)));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_IDENTITY_UUID, reinterpret_cast<uintptr_t>(in->identity_uuid), 16u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_CATACOMB_UUID, reinterpret_cast<uintptr_t>(in->catacomb_uuid), 16u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_DB_HASH, reinterpret_cast<uintptr_t>(in->db_hash), 32u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_USER_ID, reinterpret_cast<uintptr_t>(&uid), sizeof(uid)));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_KEYBAG_UUID, reinterpret_cast<uintptr_t>(in->keybag_uuid), 16u));
+    if (rc == 0) {
+        uint8_t biometryMask = 1u;
+        const int envRc = static_cast<int>(yudi_fp_call4(api.envSetVariable, 0x10000000000ull, 6u,
+                                                         reinterpret_cast<uintptr_t>(&biometryMask), sizeof(biometryMask)));
+        if (envRc != 0) IOLog("[yudi-fp] ACM biometry availability set failed rc=%d\n", envRc);
+    }
+    if (rc == 0) {
+        rc = static_cast<int>(yudi_fp_call5(api.contextAddCredentialWithScope,
+                                            yudi_fp_acm_transport_bits(),
+                                            reinterpret_cast<uintptr_t>(&rt->acmApi),
+                                            reinterpret_cast<uintptr_t>(ctx),
+                                            reinterpret_cast<uintptr_t>(cred),
+                                            YUDI_FP_ACM_SCOPE_CONTEXT));
+    }
+    (void)yudi_fp_call4(api.credentialDelete, reinterpret_cast<uintptr_t>(cred), 0, 0, 0);
+    (void)yudi_fp_call4(api.contextDelete, reinterpret_cast<uintptr_t>(ctx), false, 0, 0);
+    if (rc != 0) {
+        IOLog("[yudi-fp] ACM biometry credential add failed rc=%d uid=%u len=%u\n",
+              rc, uid, in->acm_context_len);
+    }
+    return rc;
+}
+
 errno_t fpCtlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {
     if (unitinfo) *unitinfo = nullptr;
     auto *c = static_cast<FpCtlClient *>(IOMallocData(sizeof(FpCtlClient)));
@@ -1555,6 +1767,12 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         gFp.rt->bioUnlocked = 1u;
         gFp.rt->bioUnlockedMs = nowMs();
         IOLockUnlock(lock);
+        /* Call AKS BioUnlock outside gFp.cmdLock (prevents lock inversion). */
+        if (!&native_aks_bio_unlocked) return ENOTSUP;
+        if (native_aks_bio_unlocked() != 0) return EPERM;
+        if (&yudi_aks_screen_locked) {
+            __atomic_store_n(&yudi_aks_screen_locked, 0u, __ATOMIC_RELEASE);
+        }
         return 0;
     }
     if (opt == YUDI_FP_CTL_ACM_MATCH) {
@@ -1565,16 +1783,26 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (!lock) return ENXIO;
         IOLockLock(lock);
-        if (!gFp.rt || !gFp.state.ta_ready) {
+        FpRuntime *rt = gFp.rt;
+        if (!rt || !gFp.state.ta_ready) {
             IOLockUnlock(lock);
             return ENODEV;
         }
-        gFp.rt->acm.valid = 1u;
-        gFp.rt->acm.user_id = req.user_id;
-        gFp.rt->acm.timestamp_ms = nowMs();
-        gFp.rt->acm.acm_context_len = req.acm_context_len;
-        memcpy(gFp.rt->acm.acm_context, req.acm_context, req.acm_context_len);
+        rt->acm.valid = 1u;
+        rt->acm.user_id = req.user_id;
+        rt->acm.timestamp_ms = nowMs();
+        rt->acm.acm_context_len = req.acm_context_len;
+        memcpy(rt->acm.acm_context, req.acm_context, req.acm_context_len);
         IOLockUnlock(lock);
+        /* Inject BIOMETRY_MATCHED credential into AppleCredentialManager outside gFp.cmdLock. */
+        if (yudi_fp_acm_add_match(rt, &req) != 0) {
+            IOLockLock(lock);
+            rt->acm.valid = 0u;
+            rt->acm.acm_context_len = 0u;
+            memset(rt->acm.acm_context, 0, sizeof(rt->acm.acm_context));
+            IOLockUnlock(lock);
+            return EIO;
+        }
         return 0;
     }
     if (opt == YUDI_FP_CTL_SELECT_TA) {
@@ -1640,6 +1868,11 @@ errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, 
                 memset(static_cast<uint8_t *>(rt->qseeCmd.va) + payloadLen, 0, regLen - payloadLen);
             }
             const int rc = sendTaCmdLocked(rt, targetId, cmdId, token, payloadLen, taStatus);
+            uint32_t postLvl = 0;
+            if (gFp.state.stage == YudiFpStageReady && hwIrqRead(&gFp, &postLvl) == 0) {
+                (void)yudi_fp_observe_irq(&gFp.state, postLvl, nowMs());
+                syncStats();
+            }
             if (rc == 0) {
                 memcpy(rspBuf + YUDI_FP_CTL_RSP_HDR_BYTES, rt->qseeCmd.va, payloadLen);
             } else {

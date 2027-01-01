@@ -137,6 +137,12 @@ enum {
 - (int)updateIdentity:(BiometricKitIdentity *)identity
            withOptions:(NSDictionary *)options
             withClient:(id)client;
+- (int)removeIdentity:(BiometricKitIdentity *)identity
+          withOptions:(NSDictionary *)options
+           withClient:(id)client;
+- (int)removeAllIdentitiesForUser:(uint32_t)userID
+                      withOptions:(NSDictionary *)options
+                       withClient:(id)client;
 - (BKCatacomb *)catacomb;
 - (NSRecursiveLock *)catacombLock;
 - (int)readCatacombState;

@@ -778,6 +778,7 @@ jobs:
           cd "$WS_ROOT/yudi-port-lab"
           python3 -m unittest -v test_memory
           python3 -m unittest discover -s tests -t . -v
+          python3 tests/run_yudi_video_host.py "$WS_ROOT/.cache-qcom-iris"
           UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 scripts/build-yudi-fingerprint-app.py /tmp/yudi-biometricd-ci
           rm -rf /tmp/yudi-biometricd-ci
           python3 - <<'PY'

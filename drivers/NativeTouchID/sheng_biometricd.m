@@ -993,10 +993,34 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     return nil;
 }
 
+- (void)preemptActiveOperationForCatalogMutation
+{
+    atomic_fetch_add(&_activeSeq, 1);
+    sheng_display_broadcast_waiters();
+    (void)sheng_fpc_cancel(&gFpc);
+}
+
+- (int)removeIdentity:(BiometricKitIdentity *)identity
+          withOptions:(NSDictionary *)options
+           withClient:(id)client
+{
+    [self preemptActiveOperationForCatalogMutation];
+    return [super removeIdentity:identity withOptions:options withClient:client];
+}
+
+- (int)removeAllIdentitiesForUser:(uint32_t)userID
+                      withOptions:(NSDictionary *)options
+                       withClient:(id)client
+{
+    [self preemptActiveOperationForCatalogMutation];
+    return [super removeAllIdentitiesForUser:userID withOptions:options withClient:client];
+}
+
 - (int)performRemoveIdentityCommand:(const struct sheng_sep_ident *)ident
 {
     uint32_t uid = [self shengUserID];
     if (ident == NULL || ident->uid != uid) return EINVAL;
+    [self preemptActiveOperationForCatalogMutation];
     NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:ident->uuid];
     NSRecursiveLock *lock = [self catacombLock];
     [lock lock];
@@ -1022,6 +1046,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 - (int)performRemoveUserDataCommand:(uint32_t)uid
 {
     if (uid != [self shengUserID]) return EINVAL;
+    [self preemptActiveOperationForCatalogMutation];
     NSRecursiveLock *lock = [self catacombLock];
     [lock lock];
     int lock_rc = fpc_session_begin();
@@ -1445,38 +1470,47 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         uint32_t fid = 0;
                         int32_t end_st = -1;
                         int erc = sheng_fpc_end_enroll(&gFpc, &fid, &end_st);
-                        dispatch_sync(cmdQ, ^{
-                            if (atomic_load(&_activeSeq) != seq) {
-                                if (erc == 0 && fid != 0) (void)[self rollbackFid:fid];
-                                return;
-                            }
-                            if (self->_currentOp == op) self->_currentOp = nil;
-                            BiometricKitIdentity *ident = nil;
-                            if (erc == 0 && end_st == 0) {
-                                ident = [BiometricKitIdentity biometricKitIdentity];
-                                if (!ident) ident = [[BiometricKitIdentity alloc] init];
-                                ident.uuid = uuid;
-                                ident.userID = uid;
-                                ident.type = 1;
-                                ident.attribute = 0;
-                                ident.entity = (int)fid;
-                                ident.creationTime = [NSDate date];
-                                int rc = [self publishEnrolledIdentity:ident];
-                                if (rc) {
-                                    TERR("enroll catalog publish failed rc=%d fid=%u", rc, fid);
-                                    (void)[self rollbackFid:fid];
-                                    ident = nil;
+                        __block BOOL needRollback = NO;
+                        if (atomic_load(&_activeSeq) != seq) {
+                            needRollback = (erc == 0 && fid != 0);
+                        } else {
+                            dispatch_sync(cmdQ, ^{
+                                if (atomic_load(&_activeSeq) != seq) {
+                                    if (erc == 0 && fid != 0) needRollback = YES;
+                                    return;
                                 }
-                            } else {
-                                TERR("enroll end failed erc=%d ta=%d", erc, end_st);
-                            }
-                            if (ident) {
-                                [self sendStatusMessage:(SHENG_BK_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
-                            }
-                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
-                            [client enrollResult:ident details:nil];
-                            [self switchToNextBioOperation:YES];
-                        });
+                                if (self->_currentOp == op) self->_currentOp = nil;
+                                BiometricKitIdentity *ident = nil;
+                                if (erc == 0 && end_st == 0) {
+                                    ident = [BiometricKitIdentity biometricKitIdentity];
+                                    if (!ident) ident = [[BiometricKitIdentity alloc] init];
+                                    ident.uuid = uuid;
+                                    ident.userID = uid;
+                                    ident.type = 1;
+                                    ident.attribute = 0;
+                                    ident.entity = (int)fid;
+                                    ident.creationTime = [NSDate date];
+                                    int rc = [self publishEnrolledIdentity:ident];
+                                    if (rc) {
+                                        TERR("enroll catalog publish failed rc=%d fid=%u", rc, fid);
+                                        needRollback = YES;
+                                        ident = nil;
+                                    }
+                                } else {
+                                    TERR("enroll end failed erc=%d ta=%d", erc, end_st);
+                                }
+                                if (ident) {
+                                    [self sendStatusMessage:(SHENG_BK_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
+                                }
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                                [client enrollResult:ident details:nil];
+                                [self switchToNextBioOperation:YES];
+                            });
+                        }
+                        if (needRollback && erc == 0 && fid != 0) {
+                            int32_t rb_st = -1;
+                            (void)sheng_fpc_delete(&gFpc, fid, &rb_st);
+                        }
                         finished = YES;
                         break;
                     }
@@ -1705,6 +1739,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
              * templates (a finger enrolled twice can yield matched=2); accept any
              * non-zero match and resolve the returned FID in the identity catalog. */
             if (irc == 0 && st == 0 && matched != 0) {
+                if (atomic_load(&_activeSeq) != seq) break;
                 __block BOOL shouldStop = stopOnSuccess;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
@@ -1784,6 +1819,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 });
                 if (shouldStop) break;
             } else {
+                if (atomic_load(&_activeSeq) != seq) break;
                 __block BOOL lockedNow = NO;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { lockedNow = YES; return; }

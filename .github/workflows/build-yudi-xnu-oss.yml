@@ -190,6 +190,7 @@ jobs:
           done
           python3 .cache-qcom-iris/tools/fetch-sources.py --offline
           test -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+          python3 yudi-port-lab/tests/run_yudi_video_host.py "$PWD/.cache-qcom-iris"
 
           # Linux v7.0 ath11k + mhi + qcom + include sparse checkout
           if [ ! -d linux-ath11k/.git ]; then
@@ -376,6 +377,10 @@ jobs:
           assert b"('options')" in kb, "FATAL: ArmDTPlatform::excludeList() missing ('options') in unprelinked kernel"
           assert b"GPFILE listener (0x7000) registered" in kb, "Missing GPFILE 0x7000 listener in unprelinked kernel"
           assert b"FILE_SERVICE listener (0x000A) registered" in kb, "Missing FILE_SERVICE 0x000A listener in unprelinked kernel"
+          assert b"AppleCredentialManager" in kb, "Missing AppleCredentialManager in unprelinked kernel"
+          assert b"[YUDI-NEXTSTART]" in kb, "Missing [YUDI-NEXTSTART] in unprelinked kernel"
+          assert b"[YUDI-VID] SM8475 Venus/Iris2 VPU 2.0 ready" in kb, "Missing [YUDI-VID] SM8475 Venus/Iris2 VPU 2.0 ready in unprelinked kernel"
+          assert b"wifi-awdl: started awdl0" in kb, "Missing wifi-awdl: started awdl0 in unprelinked kernel"
           PYDATA
           fi
 

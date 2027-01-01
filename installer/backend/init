@@ -124,7 +124,10 @@ wanted = {
     "novatek_nt36532_m80_fw_csot.bin": fw_dir / "novatek_nt36532_m80_fw_csot.bin",
     "a730_zap.mbn": fw_dir / "a730_zap.mbn",
 }
-if all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values()):
+optional = {
+    "vpu20_4v.mbn": fw_dir / "vpu20_4v.mbn",
+}
+if all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())):
     raise SystemExit(0)
 
 def mount_ro(dev: str, mp: str) -> bool:
@@ -140,7 +143,7 @@ def mount_ro(dev: str, mp: str) -> bool:
     return False
 
 def harvest(root: pathlib.Path) -> bool:
-    for fname, dst in wanted.items():
+    for fname, dst in {**wanted, **optional}.items():
         if dst.is_file() and dst.stat().st_size > 4096:
             continue
         direct = [root / "firmware" / fname, root / "etc/firmware" / fname, root / "image" / fname, root / fname]
@@ -158,7 +161,7 @@ def harvest(root: pathlib.Path) -> bool:
         if found is not None:
             dst.write_bytes(found.read_bytes())
             print(f"Extracted {fname} from {found} ({dst.stat().st_size} B)")
-    return all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values())
+    return all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values()))
 
 if harvest(pathlib.Path("/mnt/modem")):
     raise SystemExit(0)

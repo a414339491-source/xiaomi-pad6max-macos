@@ -300,8 +300,15 @@ def _mount_ro(dev: str, mp: str) -> bool:
     return False
 
 
-def _harvest_from_root(root: Path, wanted: dict[str, Path]) -> bool:
-    for fname, dst in wanted.items():
+def _harvest_from_root(
+    root: Path,
+    wanted: dict[str, Path],
+    optional: dict[str, Path] | None = None,
+) -> bool:
+    targets = dict(wanted)
+    if optional:
+        targets.update(optional)
+    for fname, dst in targets.items():
         if dst.is_file() and dst.stat().st_size > 4096:
             continue
         direct = [root / "firmware" / fname, root / "etc/firmware" / fname, root / "image" / fname, root / fname]
@@ -335,7 +342,10 @@ def harvest_firmware_from_super(
         "novatek_nt36532_m80_fw_csot.bin": fw_dir / "novatek_nt36532_m80_fw_csot.bin",
         "a730_zap.mbn": fw_dir / "a730_zap.mbn",
     }
-    if all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values()):
+    optional = {
+        "vpu20_4v.mbn": fw_dir / "vpu20_4v.mbn",
+    }
+    if all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())):
         return True
 
     lp_map = parse_super_partitions(super_path)
@@ -368,9 +378,9 @@ def harvest_firmware_from_super(
                 dev_to_mount = create_dm_linear_device(dm_name, part, str(super_path))
 
             if dev_to_mount and _mount_ro(dev_to_mount, mount_point):
-                done = _harvest_from_root(mp, wanted)
+                _harvest_from_root(mp, wanted, optional)
                 subprocess.run(["umount", "-l", mount_point], stderr=subprocess.DEVNULL)
-                if done:
+                if all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())):
                     return True
         except Exception as err:
             print(f"[super_lp] skip {pname}: {err}", flush=True)

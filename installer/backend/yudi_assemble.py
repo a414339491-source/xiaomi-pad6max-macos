@@ -1820,6 +1820,7 @@ def collect_userland_addon_entries(
     include_modem_bt: bool = True,
     *,
     release_version: str = BUNDLED_VERSION,
+    fw_dir: Path = FW_DIR,
 ) -> tuple[list[tuple[str, int, bytes]], list[bytes]]:
     """Collect verified 16K open-source userland addon entries + all Mach-O CDHashes for trustcache."""
     addon_entries: list[tuple[str, int, bytes]] = []
@@ -1838,7 +1839,7 @@ def collect_userland_addon_entries(
         cdh = extract_macho_cdhash(body)
         if cdh:
             owner_cdhashes.append(cdh)
-        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "etc/", "lib/", "sbin/")) or rstr in (
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "etc/", "lib/", "libexec/", "sbin/")) or rstr in (
             "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
@@ -1884,6 +1885,21 @@ def collect_userland_addon_entries(
             print(
                 f"[bluetooth] WARN: hpbtfw21.tlv missing under {[str(p) for p in searched]} (collected={len(bt_added)}); "
                 "Bluetooth controller firmware may fail to load until bluetooth_<slot> is accessible",
+                flush=True,
+            )
+    vpu_rel = "firmware/qcom/sm8475/yudi/vpu20_4v.mbn"
+    if vpu_rel not in seen_names:
+        vpu_candidates = (fw_dir / "vpu20_4v.mbn", Path("/mnt/modem/image/vpu20_4v.mbn"))
+        vpu_src = next((p for p in vpu_candidates if p.is_file() and p.stat().st_size > 4096), None)
+        if vpu_src is not None:
+            vpu_blob = vpu_src.read_bytes()
+            addon_entries.append((vpu_rel, 0o644, vpu_blob))
+            seen_names.add(vpu_rel)
+            print(f"[video] packed {vpu_rel} from {vpu_src} ({len(vpu_blob)} B)", flush=True)
+        else:
+            print(
+                f"[video] WARN: vpu20_4v.mbn not found under {[str(p) for p in vpu_candidates]}; "
+                "VPU 2.0 video acceleration firmware omitted (non-fatal)",
                 flush=True,
             )
     return addon_entries, owner_cdhashes

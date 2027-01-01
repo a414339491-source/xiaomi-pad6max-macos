@@ -77,14 +77,42 @@ typedef struct {
     uint8_t *irq_buf;
 } yudi_gf_ctx;
 
+#ifdef YUDI_GF_BRIDGE_MOCK_IO
+#define BLOG(fmt, ...) ((void)0)
+#else
+#include <os/log.h>
+static os_log_t g_gf_oslog;
+static pthread_once_t g_gf_oslog_once = PTHREAD_ONCE_INIT;
+static void yudi_gf_oslog_init(void)
+{
+    g_gf_oslog = os_log_create("org.unixnu.sheng.touchid", "bridge");
+}
+static os_log_t yudi_gf_log(void)
+{
+    pthread_once(&g_gf_oslog_once, yudi_gf_oslog_init);
+    return g_gf_oslog;
+}
+#define BLOG(fmt, ...) os_log(yudi_gf_log(), fmt, ##__VA_ARGS__)
+#endif
+
 static yudi_gf_ctx g_gf;
 static pthread_mutex_t g_gf_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t yudi_fp_monotonic_ms(void)
+#ifdef YUDI_GF_BRIDGE_MOCK_CLOCK
+extern uint64_t yudi_gf_mock_now_ms(void);
+static uint64_t yudi_gf_now_ms(void) { return yudi_gf_mock_now_ms(); }
+#else
+static uint64_t yudi_gf_now_ms(void)
 {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+#endif
+
+static uint64_t yudi_fp_monotonic_ms(void)
+{
+    return yudi_gf_now_ms();
 }
 
 static int yudi_fp_get_status(int fd, YudiFpCtlStatus *st)
@@ -160,6 +188,7 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
 
     /* Honor Goodix TA reset_flag (buf[0] == 1) by issuing GPIO 41 reset & forcing re-init. */
     if (target_id == YUDI_GF_TARGET_MAIN && yudi_gf_hdr_reset_flag(payload, payload_len) == 1u) {
+        BLOG("goodix reset_flag=1 on cmd=%u active_op=%u", cmd_id, g_gf.active_op);
         (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_RESET, NULL, 0);
         g_gf.initialized = 0;
         g_gf.finger_down = 0u;
@@ -461,17 +490,19 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     }
     pthread_mutex_unlock(&g_gf_cmd_mu);
     c->ready = 1;
+    BLOG("goodix bootstrap ready min_tmpl=%u sp_irq=%u edges=%u", min_tmpl, sp_irq, init_edges);
     return 0;
 }
 
-/* Execute Goodix multi-step GF_CMD_IRQ (0x50000 B) loop preserving irq_buf across steps 1..7. */
-static int yudi_gf_run_irq_loop(sheng_fpc_client *c, YudiGfIrqView *view_out, int32_t *ta_res_out)
+/* Execute Goodix multi-step GF_CMD_IRQ (0x50000 B) loop starting from initial_step (1=GET_TYPE, 2=POLLING). */
+static int yudi_gf_run_irq_loop_ex(sheng_fpc_client *c, uint32_t initial_step,
+                                   YudiGfIrqView *view_out, int32_t *ta_res_out)
 {
     if (ta_res_out) *ta_res_out = YUDI_FP_TA_STATUS_BLOCKED;
     if (!c || c->fd < 0 || !view_out) return -1;
     if (yudi_gf_ensure_irq_buf() != 0) return -1;
 
-    yudi_gf_pack_irq_init(g_gf.irq_buf, YUDI_GF_LEN_IRQ, YUDI_GF_IRQ_STEP_GET_TYPE);
+    yudi_gf_pack_irq_init(g_gf.irq_buf, YUDI_GF_LEN_IRQ, initial_step);
     int32_t ta_res = -1;
     YudiGfIrqView view;
     memset(&view, 0, sizeof(view));
@@ -552,22 +583,61 @@ static int yudi_gf_rearm_auth(sheng_fpc_client *c)
     return (rc == 0 && ta_res == 0) ? 0 : -1;
 }
 
-static int yudi_gf_step_irq_once(sheng_fpc_client *c, YudiGfIrqView *view, int32_t *ta_res)
+/* Recover Milan from MODE_IMAGE / stuck g_down_and_up_flag by sending
+ * GF_CMD_CANCEL (1009) followed by GF_CMD_AUTHENTICATE (1010), guarded by op_gen
+ * so a concurrent sheng_fpc_cancel() never leaves a zombie armed 1010. */
+static int yudi_gf_recover_and_rearm_auth(sheng_fpc_client *c)
 {
-    if (!c || c->fd < 0 || !view) return -1;
-    YudiFpCtlStatus st;
-    const int has_pre = (yudi_fp_get_status(c->fd, &st) == 0);
+    if (!c || c->fd < 0) return -1;
     pthread_mutex_lock(&g_gf_cmd_mu);
+    if (g_gf.active_op != 2u) {
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        return 0;
+    }
     const uint32_t gen = g_gf.op_gen;
-    if (has_pre) g_gf.last_seen_edges = st.irq_edges;
+    const int was_init = g_gf.initialized;
+    g_gf.finger_down = 0u;
+    g_gf.finger_down_ms = 0u;
+    g_gf.auth_needs_rearm = 1u;
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
-    if (yudi_gf_run_irq_loop(c, view, ta_res) != 0) return -1;
+    if (was_init) {
+        uint8_t cancel_buf[YUDI_GF_LEN_CANCEL];
+        memset(cancel_buf, 0, sizeof(cancel_buf));
+        int32_t cancel_res = 0;
+        (void)yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_CANCEL,
+                               cancel_buf, YUDI_GF_LEN_CANCEL, &cancel_res);
+    }
 
-    const int has_post = (yudi_fp_get_status(c->fd, &st) == 0);
+    pthread_mutex_lock(&g_gf_cmd_mu);
+    const int still_active = (g_gf.op_gen == gen && g_gf.active_op == 2u);
+    pthread_mutex_unlock(&g_gf_cmd_mu);
+    if (!still_active) return 0;
+
+    BLOG("goodix recover_and_rearm_auth: 1009+1010");
+    return yudi_gf_rearm_auth(c);
+}
+
+static int yudi_gf_step_irq_from(sheng_fpc_client *c, uint32_t initial_step,
+                                 YudiGfIrqView *view, int32_t *ta_res)
+{
+    if (!c || c->fd < 0 || !view) return -1;
+    YudiFpCtlStatus st_pre;
+    const int has_pre = (yudi_fp_get_status(c->fd, &st_pre) == 0);
+    pthread_mutex_lock(&g_gf_cmd_mu);
+    const uint32_t gen = g_gf.op_gen;
+    if (has_pre) g_gf.last_seen_edges = st_pre.irq_edges;
+    pthread_mutex_unlock(&g_gf_cmd_mu);
+
+    if (yudi_gf_run_irq_loop_ex(c, initial_step, view, ta_res) != 0) return -1;
+
+    /* Refresh kernel GPIO level via GET_STATUS, but NEVER overwrite last_seen_edges
+     * with st_post.irq_edges: any IRQ_UP edge arriving during STEP_PROCESS must stay
+     * visible to check_lost / wait_release (fixes 2.50s enroll freezes). */
+    YudiFpCtlStatus st_post;
+    (void)yudi_fp_get_status(c->fd, &st_post);
     const uint64_t now = yudi_fp_monotonic_ms();
     pthread_mutex_lock(&g_gf_cmd_mu);
-    if (has_post) g_gf.last_seen_edges = st.irq_edges;
     int should_rearm = 0;
     if (g_gf.op_gen == gen && g_gf.initialized) {
         const uint8_t prev_down = g_gf.finger_down;
@@ -587,6 +657,11 @@ static int yudi_gf_step_irq_once(sheng_fpc_client *c, YudiGfIrqView *view, int32
         (void)yudi_gf_rearm_auth(c);
     }
     return 0;
+}
+
+static int yudi_gf_step_irq_once(sheng_fpc_client *c, YudiGfIrqView *view, int32_t *ta_res)
+{
+    return yudi_gf_step_irq_from(c, YUDI_GF_IRQ_STEP_GET_TYPE, view, ta_res);
 }
 
 static int yudi_gf_wait_one_irq_slice(sheng_fpc_client *c, uint32_t min_edges, unsigned slice_ms)
@@ -873,26 +948,23 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
         }
 
         /* Multi-frame auth retry on 1064 / 1102 / 1103 (up to 4 frames within 450 ms).
-         * Non-IMAGE IRQs (e.g. IRQ_FDT_REVERSE / IRQ_DOWN bounce) are read into rview
-         * and ignored without clobbering view/ta_res (prevents false miss lockout). */
+         * On 1064/1102/1103, gfyudi leaves Milan in MODE_IMAGE (no GPIO 40 edge) and
+         * expects active polling via YUDI_GF_IRQ_STEP_POLLING (2u). Non-IMAGE IRQs
+         * (e.g. IRQ_FDT_REVERSE / IRQ_DOWN bounce) are ignored without clobbering
+         * view/ta_res. If retries exhaust, recover via 1009 CANCEL + 1010 AUTHENTICATE. */
         if (start_op == 2u && yudi_gf_err_is_retryable(ta_res)) {
             const uint64_t retry_start = yudi_fp_monotonic_ms();
             unsigned retries = 0u;
             while (retries < 4u && yudi_gf_err_is_retryable(ta_res) &&
                    (yudi_fp_monotonic_ms() - retry_start < 450u)) {
                 if (cancelled && cancelled(cancel_ctx)) return 1;
-                YudiFpCtlStatus st;
-                if (yudi_fp_get_status(c->fd, &st) != 0) return -1;
-                pthread_mutex_lock(&g_gf_cmd_mu);
-                const uint32_t seen = g_gf.last_seen_edges;
-                pthread_mutex_unlock(&g_gf_cmd_mu);
-                if (st.irq_level == 0u && st.irq_edges == seen) {
-                    if (yudi_gf_wait_one_irq_slice(c, seen, slice_ms) != 0)
-                        continue;
-                }
+#ifndef YUDI_GF_BRIDGE_MOCK_IO
+                usleep(15000);
+                if (cancelled && cancelled(cancel_ctx)) return 1;
+#endif
                 YudiGfIrqView rview;
                 int32_t rta = -1;
-                if (yudi_gf_step_irq_once(c, &rview, &rta) != 0) {
+                if (yudi_gf_step_irq_from(c, YUDI_GF_IRQ_STEP_POLLING, &rview, &rta) != 0) {
                     if (ta_status) *ta_status = rta;
                     return -1;
                 }
@@ -907,12 +979,16 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
                     view = rview;
                     ta_res = rta;
                     retries++;
+                    BLOG("goodix 1064 poll retry=%u ta=%d fid=%u", retries, ta_res, view.finger_id);
                 } else if ((rview.irq_type & (YUDI_GF_IRQ_UP | YUDI_GF_IRQ_RESET)) != 0u) {
+                    (void)yudi_gf_recover_and_rearm_auth(c);
                     if (ta_status) *ta_status = ta_res;
                     return 2;
                 }
             }
             if (yudi_gf_err_is_retryable(ta_res)) {
+                BLOG("goodix 1064 retries exhausted ta=%d -> recover 1009+1010", ta_res);
+                (void)yudi_gf_recover_and_rearm_auth(c);
                 if (ta_status) *ta_status = ta_res;
                 return 2;
             }
@@ -1005,7 +1081,7 @@ int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status)
     if (yudi_fp_get_status(c->fd, &st) != 0) return -1;
 
     pthread_mutex_lock(&g_gf_cmd_mu);
-    const int need_step = (g_gf.finger_down && (st.irq_level != 0u || st.irq_edges != g_gf.last_seen_edges));
+    const int need_step = (st.irq_level != 0u || (g_gf.finger_down && st.irq_edges != g_gf.last_seen_edges));
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
     if (need_step) {
@@ -1015,21 +1091,24 @@ int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status)
         (void)yudi_fp_get_status(c->fd, &st);
     }
 
-    /* Anti-stuck missed-IRQ_UP watchdog (2500 ms when GPIO IRQ line is idle low). */
+    /* Anti-stuck missed-IRQ_UP watchdog (2500 ms when GPIO IRQ line is idle low).
+     * Whenever active_op == 2u, unconditionally recover via 1009 CANCEL + 1010 AUTHENTICATE
+     * (even if auth_needs_rearm == 0) so Milan never stays stranded in MODE_IMAGE. */
     const uint64_t now = yudi_fp_monotonic_ms();
-    int should_rearm = 0;
+    int should_recover = 0;
     pthread_mutex_lock(&g_gf_cmd_mu);
     if (g_gf.finger_down && st.irq_level == 0u && g_gf.finger_down_ms != 0u &&
         (now - g_gf.finger_down_ms) >= 2500u) {
         g_gf.finger_down = 0u;
         g_gf.finger_down_ms = 0u;
-        should_rearm = (g_gf.active_op == 2u && g_gf.auth_needs_rearm);
+        should_recover = (g_gf.active_op == 2u);
     }
     const int is_lost = (!g_gf.finger_down && st.irq_level == 0u) ? 1 : 0;
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
-    if (should_rearm) {
-        (void)yudi_gf_rearm_auth(c);
+    if (should_recover) {
+        BLOG("goodix 2500ms missed-IRQ_UP watchdog -> recover 1009+1010");
+        (void)yudi_gf_recover_and_rearm_auth(c);
     }
     if (lost) *lost = is_lost;
     if (ta_status) *ta_status = 0;

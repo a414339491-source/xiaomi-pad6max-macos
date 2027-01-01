@@ -1174,6 +1174,67 @@ lv_font_t *lv_freetype_font_create(const char *, int, uint32_t, int);
             self.assertIn("其他多系统分区", ui_txt)
             self.assertIn("已保留其他多系统数据", ui_txt)
 
+    def test_vpu20_optional_harvest_and_libexec_addon_packing(self) -> None:
+        # 1. _harvest_from_root harvests optional vpu20_4v.mbn when present,
+        #    and stays non-fatal (returns True when required files exist) when absent.
+        with tempfile.TemporaryDirectory() as td:
+            root_with = Path(td) / "vendor_with"
+            (root_with / "firmware").mkdir(parents=True)
+            (root_with / "firmware" / "novatek_nt36532_m80_fw_csot.bin").write_bytes(b"N" * 40000)
+            (root_with / "firmware" / "a730_zap.mbn").write_bytes(b"Z" * 8192)
+            (root_with / "firmware" / "vpu20_4v.mbn").write_bytes(b"V" * 16384)
+            fw_out = Path(td) / "fw_with"
+            fw_out.mkdir()
+            wanted = {
+                "novatek_nt36532_m80_fw_csot.bin": fw_out / "novatek_nt36532_m80_fw_csot.bin",
+                "a730_zap.mbn": fw_out / "a730_zap.mbn",
+            }
+            optional = {"vpu20_4v.mbn": fw_out / "vpu20_4v.mbn"}
+            self.assertTrue(yudi_super_lp._harvest_from_root(root_with, wanted, optional))
+            self.assertTrue((fw_out / "vpu20_4v.mbn").is_file())
+            self.assertEqual((fw_out / "vpu20_4v.mbn").stat().st_size, 16384)
+
+            # Absent vpu20_4v.mbn -> still returns True (non-fatal)
+            root_no_vpu = Path(td) / "vendor_no_vpu"
+            (root_no_vpu / "firmware").mkdir(parents=True)
+            (root_no_vpu / "firmware" / "novatek_nt36532_m80_fw_csot.bin").write_bytes(b"N" * 40000)
+            (root_no_vpu / "firmware" / "a730_zap.mbn").write_bytes(b"Z" * 8192)
+            fw_out2 = Path(td) / "fw_no_vpu"
+            fw_out2.mkdir()
+            wanted2 = {
+                "novatek_nt36532_m80_fw_csot.bin": fw_out2 / "novatek_nt36532_m80_fw_csot.bin",
+                "a730_zap.mbn": fw_out2 / "a730_zap.mbn",
+            }
+            optional2 = {"vpu20_4v.mbn": fw_out2 / "vpu20_4v.mbn"}
+            self.assertTrue(yudi_super_lp._harvest_from_root(root_no_vpu, wanted2, optional2))
+            self.assertFalse((fw_out2 / "vpu20_4v.mbn").exists())
+
+            # 2. collect_userland_addon_entries includes libexec/biometrickitd and optional vpu20_4v.mbn
+            u_dir = Path(td) / "userland"
+            (u_dir / "libexec").mkdir(parents=True)
+            bio_path = u_dir / "libexec" / "biometrickitd"
+            bio_path.write_bytes(b"#!/bin/sh\nexit 0\n")
+            bio_path.chmod(0o755)
+            entries_with, _ = yudi_assemble.collect_userland_addon_entries(
+                u_dir, include_modem_bt=False, fw_dir=fw_out
+            )
+            names_with = {name: (mode, len(body)) for name, mode, body in entries_with}
+            self.assertIn("libexec/biometrickitd", names_with)
+            self.assertIn("firmware/qcom/sm8475/yudi/vpu20_4v.mbn", names_with)
+            self.assertEqual(names_with["firmware/qcom/sm8475/yudi/vpu20_4v.mbn"], (0o644, 16384))
+
+            # Absent vpu20_4v.mbn in fw_dir -> non-fatal, omits firmware/qcom/sm8475/yudi/vpu20_4v.mbn
+            entries_without, _ = yudi_assemble.collect_userland_addon_entries(
+                u_dir, include_modem_bt=False, fw_dir=fw_out2
+            )
+            names_without = {name for name, _, _ in entries_without}
+            self.assertIn("libexec/biometrickitd", names_without)
+            self.assertNotIn("firmware/qcom/sm8475/yudi/vpu20_4v.mbn", names_without)
+
+        # 3. installer/backend/init also harvests optional vpu20_4v.mbn
+        init_txt = (ROOT / "installer" / "backend" / "init").read_text(encoding="utf-8")
+        self.assertIn('"vpu20_4v.mbn": fw_dir / "vpu20_4v.mbn"', init_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -316,6 +316,14 @@ def patch_sheng_ufs_dualboot_root_layout(unixnu: Path) -> bool:
         rl_path.write_text(txt.replace("\n", "\r\n") if crlf else txt, encoding="utf-8")
         print(f"Patched {rl_path} (dual-boot 'macos' partition preferred over 'userdata')")
         changed = True
+    if changed:
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for pat in ("libNativeUfs*.a", "libShengUfs*.a"):
+                for arc in list(out_dir.rglob(pat)):
+                    if arc.parent.exists():
+                        shutil.rmtree(arc.parent, ignore_errors=True)
+                        print(f"Cleared cached UFS archive dir {arc.parent}")
     return changed
 
 
@@ -703,14 +711,26 @@ def patch_apple_keystore_pr10(unixnu: Path) -> None:
         applied_any = True
         print(f"Patched {aks_dir} with Goodix Touch ID ACM match hook (03-biometric-acm-match.patch)")
 
+    kb_txt = kb_h.read_text(encoding="utf-8")
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if (ev_cpp.is_file() and "class KeybagEngine" in kb_txt and
+            "native_aks_encode_state" in ev_txt and
+            ("canBioUnlock" not in kb_txt or "native_aks_bio_unlocked" not in ev_txt)):
+        patch_04 = patch_dir / "04-bio-unlock-keybag.patch"
+        assert patch_04.is_file(), f"Missing AKS bio-unlock patch: {patch_04}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_04)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with Goodix Touch ID BioUnlock keybag hook (04-bio-unlock-keybag.patch)")
+
     if applied_any:
-        # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
+        # Invalidate cached AppleKeyStoreState/NativeLegacyDisplay archives and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
         out_dir = unixnu / "out"
         if out_dir.is_dir():
-            for arc in list(out_dir.rglob("libAppleKeyStoreState.a")):
-                if arc.parent.exists():
-                    shutil.rmtree(arc.parent, ignore_errors=True)
-                    print(f"Cleared cached AKS archive dir {arc.parent}")
+            for arc_pat in ("libAppleKeyStoreState.a", "libNativeLegacyDisplay*.a"):
+                for arc in list(out_dir.rglob(arc_pat)):
+                    if arc.parent.exists():
+                        shutil.rmtree(arc.parent, ignore_errors=True)
+                        print(f"Cleared cached AKS archive dir {arc.parent}")
             for pattern in ("KeyStoreProbe.o", "NativeKeyStoreEvents*.o"):
                 for obj in list(out_dir.rglob(pattern)):
                     if obj.exists() and obj.is_file():
