@@ -247,11 +247,54 @@ def patch_retire_ring(submit: Path) -> None:
     submit.write_text(text[:first] + body.replace(old, new) + text[last:], encoding="utf-8")
 
 
+def patch_retire_progress(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    changes = (
+        ("        bool any_poisoned=false;", """        bool any_poisoned=false;
+        // Only successful observations in this locked pass can cover older fences.
+        uint32_t complete[2]={},verify[2]={};"""),
+        ("            const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;",
+         """            NativeAdrenoRingFence state=NativeAdrenoRingFenceArgument;
+            if(r && job.fence && job.fence<=complete[index]) {
+                verify[index]=complete[index];
+                state=NativeAdrenoRingFenceComplete;
+            } else if(r) {
+                uint32_t observed=0;
+                state=r->observeFence(job.fence,nullptr,0,&observed);
+                if(state==NativeAdrenoRingFenceComplete) {
+                    complete[index]=observed;
+                    verify[index]=0;
+                }
+            }"""),
+        ("        if(any_poisoned) {", """        // Confirm reused progress before acting on the selection, including blocked rings.
+        for(unsigned i=0;i<2 && !any_poisoned;++i) {
+            if(verify[i] && rings_[i]->observeFence(verify[i],nullptr,0,nullptr)!=NativeAdrenoRingFenceComplete)
+                any_poisoned=true;
+        }
+        if(any_poisoned) {"""),
+    )
+    if all(body.count(new) == 1 for _, new in changes):
+        return
+    for old, new in changes:
+        if body.count(old) != 1 or new in body:
+            raise RuntimeError(f"Unexpected retirement progress anchor in {submit}")
+        body = body.replace(old, new)
+    submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
         patch_display_watch(submit)
         patch_retire_ring(submit)
+        patch_retire_progress(submit)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
