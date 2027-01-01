@@ -1273,7 +1273,7 @@ static void handleConsoleCmd(const char *cmd) {
         }
     } else if (!strcmp(cmd, "awdl")) {
         if (nw_wifi_awdl_diag_text) {
-            char abuf[384];
+            char abuf[640];
             abuf[0] = 0;
             const int rc = nw_wifi_awdl_diag_text(abuf, sizeof(abuf));
             snprintf(buf, sizeof(buf), "awdl rc=%d ", rc);

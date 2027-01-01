@@ -237,6 +237,17 @@ static void *audioGuardThread(void *arg) {
     return NULL;
 }
 
+static void ensureTcpBufferFloor(const char *name, uint32_t minBytes) {
+    uint32_t cur = 0;
+    size_t sz = sizeof(cur);
+    if (sysctlbyname(name, &cur, &sz, NULL, 0) != 0 || sz != sizeof(cur)) {
+        return;
+    }
+    if (cur < minBytes) {
+        (void)sysctlbyname(name, NULL, NULL, &minBytes, sizeof(minBytes));
+    }
+}
+
 static int screenWait(uint32_t seen, uint32_t ms, uint32_t *now) {
     uint32_t ask[2] = {seen, ms};
     size_t len = sizeof(*now);
@@ -340,6 +351,11 @@ int main(int argc, char **argv) {
         if (pthread_create(&audioTh, NULL, audioGuardThread, NULL) == 0) {
             audioStarted = true;
         }
+    }
+
+    if (!gDryRun) {
+        ensureTcpBufferFloor("net.inet.tcp.sendspace", 2097152u);
+        ensureTcpBufferFloor("net.inet.tcp.recvspace", 524288u);
     }
 
     const bool hasScreenWait = (screenWait(~0u, 1, &state) == 0);

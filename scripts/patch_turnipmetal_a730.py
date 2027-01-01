@@ -107,6 +107,12 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
 KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
     "kernel/GpuCache.cpp": [
         (
+            "    const uintptr_t end=uintptr_t(mapping)+bytes;\n"
+            "    if(!mapping || !bytes || (uintptr_t(mapping)|bytes)%GpuPageSize)return kIOReturnBadArgument;",
+            "    const uintptr_t end=uintptr_t(mapping)+bytes;\n"
+            "    if(!mapping || !bytes || end<uintptr_t(mapping) || (uintptr_t(mapping)|bytes)%GpuPageSize)return kIOReturnBadArgument;",
+        ),
+        (
             "    /* TG0 and TG1: 4 KiB. */\n"
             "    return PAGE_SIZE==GpuPageSize && vm_map_page_size(kernel_map)==int(GpuPageSize) && ((tcr>>14)&3)==0 && ((tcr>>30)&3)==2;",
             "    /* Accept both 4 KiB (TG0=0, TG1=2) and 16 KiB (TG0=2, TG1=1) hybrid XNU kernels. */\n"

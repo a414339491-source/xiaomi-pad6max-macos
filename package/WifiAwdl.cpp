@@ -40,7 +40,10 @@ extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)
 extern "C" void sheng_ethernet_awdl_link(bool up);
 extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void);
 extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6]);
+extern "C" void sheng_ethernet_awdl_set_mac_handler(void (*handler)(const uint8_t mac[6]));
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up);
 extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length);
+extern "C" unsigned sheng_receive_awdl_batch(mbuf_t packets);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
@@ -49,6 +52,8 @@ extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
 extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
                                               u_int8_t srvinfo[48]);
 extern "C" errno_t ifnet_notice_node_absence(ifnet_t ifp, struct sockaddr *sa);
+extern "C" uint32_t tcp_sendspace;
+extern "C" uint32_t tcp_recvspace;
 
 namespace {
 
@@ -70,6 +75,12 @@ sheng_awdl_ioctl_state *gAwdlState;
 // (POST_PRESENCE_DONE), never the other way round, and no driver call or KPI runs under it.
 IOLock *gAwdlNodeLock;
 sheng_awdl_nodes *gAwdlNodes;
+// Protects AWDL RX spare pool & pending batch chain against sleep/quiesce races.
+IOLock *gAwdlRxLock;
+mbuf_t gAwdlRxSpare;
+mbuf_t gAwdlRxPendingHead;
+mbuf_t gAwdlRxPendingTail;
+unsigned gAwdlRxPendingCount;
 uint32_t gAwdlNodeLogCount;
 constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
@@ -246,23 +257,77 @@ const sheng_awdl_ops kAwdlOps = {
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
 
-void onAwdlRx(const uint8_t *eth, size_t len) {
+void onAwdlMacChanged(const uint8_t mac[6]) {
+  if (!gAwdlLock || !gAwdlState || !mac) return;
+  IOLockLock(gAwdlLock);
+  (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, mac);
+  IOLockUnlock(gAwdlLock);
+}
+
+void onAwdlRxFlush(void) {
+  mbuf_t head = nullptr;
+  unsigned count = 0;
+  if (gAwdlRxLock) {
+    IOLockLock(gAwdlRxLock);
+    head = gAwdlRxPendingHead;
+    count = gAwdlRxPendingCount;
+    gAwdlRxPendingHead = nullptr;
+    gAwdlRxPendingTail = nullptr;
+    gAwdlRxPendingCount = 0;
+    IOLockUnlock(gAwdlRxLock);
+  } else {
+    head = gAwdlRxPendingHead;
+    count = gAwdlRxPendingCount;
+    gAwdlRxPendingHead = nullptr;
+    gAwdlRxPendingTail = nullptr;
+    gAwdlRxPendingCount = 0;
+  }
+  if (head) {
+    const unsigned delivered = sheng_receive_awdl_batch(head);
+    if (delivered < count) gAwdlRxDrop += (count - delivered);
+  }
+}
+
+void onAwdlRxCsum(const uint8_t *eth, size_t len, int hw_csum_ok) {
   if (!eth || len < 14 || len > 1514) { gAwdlRxDrop++; return; }
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
   if (!ifp) { gAwdlRxDrop++; return; }
 
   constexpr size_t kAlign = 2;
-  // Request a single contiguous cluster (maxchunks=1): passing nullptr lets XNU return
-  // a 2-mbuf chain for medium Ethernet frames (~292-576 B), which previously dropped
-  // multi-chunk packets and black-holed AirDrop pairing/prepair RPCs.
-  unsigned int maxchunks = 1;
+  constexpr unsigned kBatchSize = 64u;
   mbuf_t m = nullptr;
-  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m) != 0 || !m) {
-    if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
-      gAwdlRxDrop++;
-      return;
+
+  /* gAwdlRxSpare is worker-exclusive (single ath11k NAPI/worker thread). */
+  if (gAwdlRxSpare) {
+    m = gAwdlRxSpare;
+    gAwdlRxSpare = mbuf_nextpkt(m);
+    mbuf_setnextpkt(m, nullptr);
+  }
+  if (!m) {
+    unsigned int maxchunks = 1;
+    mbuf_t batch = nullptr;
+    if (mbuf_allocpacket_list(kBatchSize, MBUF_DONTWAIT, 2048, &maxchunks, &batch) == 0 && batch) {
+      m = batch;
+      mbuf_t rest = mbuf_nextpkt(batch);
+      mbuf_setnextpkt(m, nullptr);
+      if (rest) {
+        if (!gAwdlRxSpare) {
+          gAwdlRxSpare = rest;
+        } else {
+          mbuf_freem_list(rest);
+        }
+      }
+    } else {
+      maxchunks = 1;
+      if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m) != 0 || !m) {
+        if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
+          gAwdlRxDrop++;
+          return;
+        }
+      }
     }
   }
+
   size_t done = 0;
   bool first = true;
   for (mbuf_t n = m; n; n = mbuf_next(n)) {
@@ -284,18 +349,47 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     return;
   }
   mbuf_pkthdr_setlen(m, len);
-  mbuf_pkthdr_setrcvif(m, ifp);
-  bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
-  mbuf_pkthdr_setheader(m, mbuf_data(m));
-  mbuf_adj(m, 14);
-  if (ifnet_input(ifp, m, nullptr) != 0) {
-    gAwdlRxDrop++;
-    return;
+  if (hw_csum_ok != 0 && len >= 14u + 40u + 8u &&
+      eth[12] == 0x86u && eth[13] == 0xddu &&
+      (eth[14] >> 4) == 6u && (eth[20] == 6u || eth[20] == 17u)) {
+    const size_t minL4 = (eth[20] == 6u) ? 20u : 8u;
+    const size_t ip6Plen = (static_cast<size_t>(eth[18]) << 8) | eth[19];
+    if (ip6Plen >= minL4 && len == 14u + 40u + ip6Plen) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    }
   }
-  // IOEthernetInterface attaches a host-only Skywalk compat nexus where dlil_input_sync
-  // skips stats sync; increment RX counters explicitly like WifiNet.cpp flush_rx().
-  ifnet_stat_increment_in(ifp, 1, static_cast<uint32_t>(len), 0);
-  gAwdlRxCount++;
+  mbuf_setnextpkt(m, nullptr);
+
+  mbuf_t flushHead = nullptr;
+  unsigned flushCount = 0;
+  if (gAwdlRxLock) {
+    IOLockLock(gAwdlRxLock);
+    if (gAwdlRxPendingTail) mbuf_setnextpkt(gAwdlRxPendingTail, m);
+    else gAwdlRxPendingHead = m;
+    gAwdlRxPendingTail = m;
+    gAwdlRxPendingCount++;
+    gAwdlRxCount++;
+    if (gAwdlRxPendingCount >= kBatchSize) {
+      flushHead = gAwdlRxPendingHead;
+      flushCount = gAwdlRxPendingCount;
+      gAwdlRxPendingHead = nullptr;
+      gAwdlRxPendingTail = nullptr;
+      gAwdlRxPendingCount = 0;
+    }
+    IOLockUnlock(gAwdlRxLock);
+  } else {
+    gAwdlRxCount++;
+    flushHead = m;
+    flushCount = 1;
+  }
+  if (flushHead) {
+    const unsigned delivered = sheng_receive_awdl_batch(flushHead);
+    if (delivered < flushCount) gAwdlRxDrop += (flushCount - delivered);
+  }
+}
+
+void onAwdlRx(const uint8_t *eth, size_t len) {
+  onAwdlRxCsum(eth, len, 0);
 }
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
@@ -361,34 +455,57 @@ int awdlOutput(mbuf_t m) {
   if (!m) return EINVAL;
   const size_t len = mbuf_pkthdr_len(m);
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
-  int err = EINVAL;
+  int txRc = -22;
   // Note: IONetworkInterface::dequeueOutputPackets already calls feedPacketOutputTap
   // before ShengEthernet::outputPacket(), so outbound frames are tapped without a
   // duplicate bpf_tap_out() here (same invariant as WifiNet.cpp SHENG_WIFI_ETHERNET).
   if (len >= 14 && len <= 1514) {
-    uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
-    if (!flat) {
-      err = ENOMEM;
+    if (!mbuf_next(m) && mbuf_len(m) == len) {
+      // Fast-path 1: single contiguous mbuf -> zero IOMallocData.
+      txRc = nw_wifi_awdl_tx(static_cast<const uint8_t *>(mbuf_data(m)), len);
     } else {
-      if (mbuf_copydata(m, 0, len, flat) == 0) {
-        int rc = nw_wifi_awdl_tx(flat, len);
-        if (rc == 0) {
-          gAwdlTxCount++;
-          if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
-          sheng_wifi_wake();
-          err = 0;
+      // Fast-path 2: <= 8-fragment scatter-gather chain -> zero IOMallocData.
+      yudi_awdl_iov iov[8];
+      size_t iovCnt = 0;
+      size_t iovSum = 0;
+      bool fitsIov = true;
+      for (mbuf_t n = m; n; n = mbuf_next(n)) {
+        const size_t nlen = mbuf_len(n);
+        if (nlen == 0) continue;
+        if (iovCnt >= 8u) {
+          fitsIov = false;
+          break;
+        }
+        iov[iovCnt].base = mbuf_data(n);
+        iov[iovCnt].len = nlen;
+        iovCnt++;
+        iovSum += nlen;
+      }
+      if (fitsIov && iovCnt > 0 && iovSum == len) {
+        txRc = nw_wifi_awdl_tx_iov(iov, iovCnt, len);
+      } else {
+        uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
+        if (!flat) {
+          txRc = -12;
         } else {
-          err = (rc == -22) ? EINVAL : ENOBUFS;
+          if (mbuf_copydata(m, 0, len, flat) == 0) {
+            txRc = nw_wifi_awdl_tx(flat, len);
+          }
+          IOFreeData(flat, len);
         }
       }
-      IOFreeData(flat, len);
     }
   }
-  mbuf_freem(m);
-  if (err != 0) {
-    gAwdlTxDrop++;
-    if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
+  int qdrop = 0, oerr = 0;
+  const int err = sheng_awdl_classify_tx_rc(txRc, EINVAL, ENOMEM, ENOBUFS, &qdrop, &oerr);
+  if (err == 0) {
+    gAwdlTxCount++;
+    if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+    sheng_wifi_wake();
   }
+  mbuf_freem(m);
+  if (qdrop != 0) gAwdlTxDrop++;
+  if (oerr != 0 && ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
   return err;
 }
 
@@ -439,13 +556,24 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   bool logCtrlSet = false;
 
   IOLockLock(gAwdlLock);
+  const uint8_t wasSync = gAwdlState->sync_enabled;
   rc = sheng_awdl_handle_ioctl(gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
+  const uint8_t nowSync = gAwdlState->sync_enabled;
   if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
     gAwdlCtrlLogCount++;
     logCtrlSet = true;
   }
   IOLockUnlock(gAwdlLock);
+  if (nowSync &&
+      (!wasSync ||
+       (isSet && rc == 0 &&
+        (rq->req_type == SHENG_A80211_AWDL_SYNC_ENABLED ||
+         rq->req_type == SHENG_A80211_AWDL_OPER_MODE ||
+         rq->req_type == SHENG_A80211_AWDL_ELECTION_PARAMS ||
+         rq->req_type == SHENG_A80211_AWDL_PEER_TRAFFIC)))) {
+    sheng_ethernet_awdl_sync_ll6(1);
+  }
   if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE) drainAwdlNodes();
 
   if (rc == 0 && !isSet) {
@@ -492,9 +620,13 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
   if (message == kIOMessageSystemWillSleep) {
     sheng_wifi_awdl_sleep_quiesce();
   } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+    uint8_t ethMac[6];
+    const bool haveMac = sheng_ethernet_awdl_mac(ethMac);
     IOLockLock(gAwdlLock);
+    if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
     sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
     IOLockUnlock(gAwdlLock);
+    sheng_ethernet_awdl_sync_ll6(1);
   }
   return kIOReturnSuccess;
 }
@@ -503,6 +635,7 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  onAwdlRxFlush();
   IOLockLock(gAwdlLock);
   sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
   IOLockUnlock(gAwdlLock);
@@ -517,9 +650,15 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
 
 extern "C" void sheng_wifi_awdl_radio_power(int on) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  if (!on) onAwdlRxFlush();
+  uint8_t ethMac[6];
+  const bool haveMac = on && sheng_ethernet_awdl_mac(ethMac);
   IOLockLock(gAwdlLock);
+  if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
   sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
   IOLockUnlock(gAwdlLock);
+  /* NOTE: Called under IOCommandGate from ShengEthernet::enable()/disable() — NEVER call
+   * LL6 sync here (handled post-gate in SIOCSIFFLAGS performCommand). */
   if (!on && gAwdlNodeLock && gAwdlNodes) {
     IOLockLock(gAwdlNodeLock);
     sheng_awdl_nodes_clear(gAwdlNodes);
@@ -534,7 +673,10 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
     return;
   }
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  uint8_t ethMac[6];
+  const bool haveMac = sheng_ethernet_awdl_mac(ethMac);
   IOLockLock(gAwdlLock);
+  if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
   if (gAwdlState->sleeping || gAwdlState->power_on || gAwdlState->power_before_sleep) {
     sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
     if (gAwdlState->power_on) {
@@ -542,6 +684,7 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
     }
   }
   IOLockUnlock(gAwdlLock);
+  sheng_ethernet_awdl_sync_ll6(1);
 }
 
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
@@ -573,13 +716,23 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     gAwdlNodeLock = nullptr;
     awdlLog(3, "wifi-awdl: neighbour table allocation failed");
   }
+  sheng_ethernet_awdl_set_mac_handler(onAwdlMacChanged);
   uint8_t ethMac[6];
   if (sheng_ethernet_awdl_mac(ethMac)) {
+    IOLockLock(gAwdlLock);
     memcpy(gAwdlState->mac, ethMac, 6);
+    IOLockUnlock(gAwdlLock);
   }
 
+  gAwdlRxLock = IOLockAlloc();
+  nw_wifi_awdl_set_rx_flush(onAwdlRxFlush);
+  nw_wifi_awdl_set_rx_csum_hook(onAwdlRxCsum);
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
+    sheng_ethernet_awdl_set_mac_handler(nullptr);
+    nw_wifi_awdl_set_rx_csum_hook(nullptr);
+    nw_wifi_awdl_set_rx_flush(nullptr);
+    if (gAwdlRxLock) { IOLockFree(gAwdlRxLock); gAwdlRxLock = nullptr; }
     if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
     if (gAwdlNodeLock) IOLockFree(gAwdlNodeLock);
     gAwdlNodes = nullptr;
@@ -592,6 +745,8 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     return;
   }
   gAwdlStarted = true;
+  if (tcp_sendspace < 2097152u) tcp_sendspace = 2097152u;
+  if (tcp_recvspace < 524288u) tcp_recvspace = 524288u;
   if (IOService::getPMRootDomain()) {
     (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
   }

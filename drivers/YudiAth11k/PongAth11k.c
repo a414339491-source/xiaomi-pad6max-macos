@@ -71,6 +71,7 @@ void nw_wifi_rx_flush(void);
 int yudi_awdl_rx_frame(const uint8_t *dot11, size_t len, int8_t rssi, uint32_t freq_mhz);
 void yudi_awdl_step(void);
 int yudi_awdl_tx_pending(void);
+int yudi_awdl_hwdp_busy(void);
 static void receive(struct ieee80211_hw *hw, struct sk_buff *skb) {
     (void)hw;
     if (skb && skb->data && skb->len >= 24) {
@@ -133,7 +134,7 @@ int nw_wifi_step(void)
     {
         static uint64_t last_raise_ms;
         const uint64_t now_ms = lx_plat->now_ms();
-        if (now_ms != last_raise_ms) {
+        if (now_ms != last_raise_ms || yudi_awdl_hwdp_busy()) {
             last_raise_ms = now_ms;
             lx_irq_raise_all();
         }

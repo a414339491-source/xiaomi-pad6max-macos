@@ -89,12 +89,36 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 
 #ifndef YUDI_NW_WIFI_AWDL_EXT_ABI
 #define YUDI_NW_WIFI_AWDL_EXT_ABI
+struct yudi_awdl_iov {
+    const void *base;
+    size_t len;
+};
+struct yudi_awdl_hw_dp_ops {
+    int (*sync_vdev)(void *hw_ctx, const uint8_t self_mac[6], uint32_t freq_mhz, uint8_t bw_mhz);
+    int (*ensure_peer)(void *hw_ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss);
+    int (*reset_peer)(void *hw_ctx, const uint8_t peer_mac[6]);
+    int (*setup_rx_ba)(void *hw_ctx, const uint8_t peer_mac[6], uint8_t tid, uint16_t win_sz, uint16_t ssn);
+    int (*tx_data)(void *hw_ctx, const uint8_t *dot11_qos_frame, size_t frame_len, uint8_t tid, int raw_encap);
+    int (*tx_mgmt)(void *hw_ctx, const uint8_t *dot11_mgmt_frame, size_t frame_len, int no_ack);
+    void (*teardown)(void *hw_ctx);
+};
 #ifdef __cplusplus
 extern "C" {
 #endif
+int nw_wifi_awdl_tx_iov(const struct yudi_awdl_iov *iov, size_t iov_cnt, size_t total_len);
+void nw_wifi_awdl_set_rx_flush(void (*flush_fn)(void));
+typedef void (*nw_wifi_awdl_rx_csum_fn)(const uint8_t *eth, size_t len, int hw_csum_ok);
+void nw_wifi_awdl_set_rx_csum_hook(nw_wifi_awdl_rx_csum_fn fn);
 uint32_t nw_wifi_awdl_next_wait_us(uint32_t default_us);
 int nw_wifi_awdl_diag_text(char *out, size_t cap);
 int nw_wifi_awdl_rxcfg(int set, int val);
+
+/* Internal libYudiAth11k.a HWDP bridge symbols (namespaced by llvm-objcopy). */
+void yudi_awdl_register_hw_dp(const struct yudi_awdl_hw_dp_ops *ops, void *hw_ctx);
+int yudi_awdl_is_hwdp_vdev(uint32_t vdev_id);
+void yudi_awdl_hw_dp_tx_compl_hook(int status_code);
+void yudi_awdl_hw_dp_bmiss_hook(void);
+int yudi_awdl_hwdp_busy(void);
 #ifdef __cplusplus
 }
 #endif

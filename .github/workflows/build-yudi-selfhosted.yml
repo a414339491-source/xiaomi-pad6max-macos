@@ -22,19 +22,27 @@ on:
           - 4k
           - 16k
         default: 4k
+      runner:
+        description: Runner label (self-hosted or GitHub-hosted macos-26)
+        type: choice
+        options:
+          - self-hosted
+          - macos-26
+        default: self-hosted
 
 permissions:
   contents: write
 
 concurrency:
-  group: yudi-selfhosted-xnu
+  group: yudi-selfhosted-xnu-${{ inputs.runner || 'self-hosted' }}
   cancel-in-progress: false
 
 jobs:
   xnu-build-selfhosted:
-    runs-on: self-hosted
-    timeout-minutes: 180
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
+    timeout-minutes: 300
     env:
+      RUNNER_MODE: ${{ inputs.runner || 'self-hosted' }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       UNIXNU_IPSW_JOBS: "16"
       UNIXNU_XNU_TARGET: "macosx"
@@ -53,6 +61,14 @@ jobs:
           mkdir -p "$WS"
           echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
 
+          if [ "$RUNNER_MODE" != "self-hosted" ]; then
+            NCPU=$(sysctl -n hw.ncpu)
+            if [ "$NCPU" -lt 8 ]; then
+              echo "UNIXNU_IPSW_JOBS=$((NCPU * 2))" >> "$GITHUB_ENV"
+            fi
+          fi
+
+          if [ "$RUNNER_MODE" = "self-hosted" ]; then
           # Auto-detect macOS desktop proxy (Clash/Surge/V2Ray HTTP or SOCKS) via scutil --proxy
           PROXY_INFO=$(python3 - <<'PY'
           import re, subprocess
@@ -179,18 +195,38 @@ jobs:
               echo "GIT_MIRROR_PREFIX=https://github.com/" >> "$GITHUB_ENV"
             fi
           fi
+          else
+            echo "GitHub-hosted runner ($RUNNER_MODE): skipping scutil proxy & CN mirror probing; using direct GitHub."
+            for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+              git config --global --unset-all "$k" 2>/dev/null || true
+            done
+            git config --global http.postBuffer 524288000
+            export GH_MIRROR=""
+            export GIT_MIRROR_PREFIX="https://github.com/"
+            echo "GH_MIRROR=" >> "$GITHUB_ENV"
+            echo "GIT_MIRROR_PREFIX=https://github.com/" >> "$GITHUB_ENV"
+          fi
 
           # Helper for resilient downloads with speed-limit failover across mirrors
           dl_gh() {
             local url="$1" out="$2"
             local candidates=()
-            [ -n "${GH_MIRROR:-}" ] && candidates+=("${GH_MIRROR}${url}")
-            candidates+=(
-              "https://gh-proxy.org/${url}"
-              "https://ghfast.top/${url}"
-              "https://hk.gh-proxy.com/${url}"
-              "${url}"
-            )
+            if [ "$RUNNER_MODE" != "self-hosted" ]; then
+              candidates+=(
+                "${url}"
+                "https://gh-proxy.org/${url}"
+                "https://ghfast.top/${url}"
+                "https://hk.gh-proxy.com/${url}"
+              )
+            else
+              [ -n "${GH_MIRROR:-}" ] && candidates+=("${GH_MIRROR}${url}")
+              candidates+=(
+                "https://gh-proxy.org/${url}"
+                "https://ghfast.top/${url}"
+                "https://hk.gh-proxy.com/${url}"
+                "${url}"
+              )
+            fi
             for u in "${candidates[@]}"; do
               echo "  GET $u"
               if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 40000 "$u" -o "$out"; then
@@ -239,6 +275,33 @@ jobs:
             done
             if [ -n "$NEED_BREW" ]; then
               brew install $NEED_BREW
+            fi
+            # Symlink ONLY keg-only LLVM binutils / LLD / bison / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
+            BREW_LLVM="$(brew --prefix llvm)"
+            BREW_LLD="$(brew --prefix lld 2>/dev/null || printf '%s' "$BREW_LLVM")"
+            for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as; do
+              [ -x "$BREW_LLVM/bin/$t" ] && ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+            done
+            for t in ld.lld lld-link; do
+              if [ -x "$BREW_LLD/bin/$t" ]; then
+                ln -sf "$BREW_LLD/bin/$t" "$TOOLS/bin/$t"
+              elif [ -x "$BREW_LLVM/bin/$t" ]; then
+                ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+              fi
+            done
+            BREW_BISON="$(brew --prefix bison 2>/dev/null || true)"
+            if [ -n "$BREW_BISON" ] && [ -x "$BREW_BISON/bin/bison" ]; then
+              ln -sf "$BREW_BISON/bin/bison" "$TOOLS/bin/bison"
+            fi
+            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+              BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
+              if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
+              elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
+              fi
             fi
           else
             echo "Homebrew not installed; bootstrapping zero-sudo prebuilt ARM64 toolchain into $TOOLS ..."
@@ -375,13 +438,25 @@ jobs:
             chmod +x "$TOOLS/bin/brew"
           fi
 
+          hash -r
           echo "=== VERIFIED TOOLCHAIN ==="
           python3 --version
           cmake --version | head -n 1
           ninja --version
           unifdef -V 2>&1 | head -n 1 || true
           llvm-objcopy --version | head -n 1
+          if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+            ld.lld --version | head -n 1
+          elif command -v ld.lld >/dev/null 2>&1; then
+            ld.lld --version | head -n 1
+          fi
           zstd --version | head -n 1
+          case "$(command -v clang)" in
+            *homebrew*|*yudi-tools*)
+              echo "FATAL: non-Apple clang shadowed Xcode clang: $(command -v clang)" >&2
+              exit 1
+              ;;
+          esac
           which clang && clang --version | head -n 1
 
       - name: Sync repositories into persistent NVMe workspace
@@ -395,6 +470,18 @@ jobs:
           # Helper: retry git commands with mirror rotation on transient 403/429 rate-limits from CN mirrors
           git_retry() {
             local attempt
+            if [ "$RUNNER_MODE" != "self-hosted" ]; then
+              for attempt in 0 1 2 3; do
+                if [ "$attempt" -gt 0 ]; then
+                  echo "WARN: retrying direct github.com (attempt $((attempt+1))/4)..."
+                  sleep $((attempt * 4))
+                fi
+                if "$@"; then
+                  return 0
+                fi
+              done
+              return 1
+            fi
             local mirrors=(
               "${GIT_MIRROR_PREFIX:-https://ghfast.top/https://github.com/}"
               "https://ghfast.top/https://github.com/"
@@ -580,11 +667,16 @@ jobs:
           git -C TurnipMetal clean -fdx
           echo "Synced TurnipMetal   @ $(git -C TurnipMetal rev-parse --short HEAD)"
 
-          # 4. Linux v7.0 ath11k + mhi + include sparse checkout (~5s via TUNA mirror)
+          # 4. Linux v7.0 ath11k + mhi + include sparse checkout (direct-first on macos-26, TUNA-first on self-hosted)
           if [ ! -d linux-ath11k/.git ]; then
             rm -rf linux-ath11k
-            (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k \
-              || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k)
+            if [ "$RUNNER_MODE" != "self-hosted" ]; then
+              (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k \
+                || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k)
+            else
+              (git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://mirrors.tuna.tsinghua.edu.cn/git/linux.git linux-ath11k \
+                || git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k)
+            fi
           fi
           if [ ! -f linux-ath11k/drivers/net/wireless/ath/ath11k/pci.c ] || [ ! -f linux-ath11k/include/linux/mhi.h ] || [ ! -f linux-ath11k/drivers/bus/mhi/host/init.c ] || [ ! -f linux-ath11k/drivers/soc/qcom/qmi_interface.c ] || [ ! -f linux-ath11k/lib/rbtree.c ]; then
             git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
@@ -633,9 +725,52 @@ jobs:
           fi
           mkdir -p UniXNU/out
           printf '%s\n' "$NEW_XNU_CFG_STAMP" > "$XNU_CFG_STAMP_FILE"
+          echo "YUDI_XNU_CFG_STAMP=$NEW_XNU_CFG_STAMP" >> "$GITHUB_ENV"
 
           echo "Synced yudi-port-lab @ $(git -C yudi-port-lab rev-parse --short HEAD)"
           echo "Synced UniXNU        @ $(git -C UniXNU rev-parse --short HEAD)"
+
+      - name: Compute macos-26 XNU cache key
+        id: macos26-cache-key
+        if: ${{ inputs.runner == 'macos-26' && !inputs.clean_build && inputs.extra_tag != 'turnip-bundle-only' }}
+        env:
+          CORE_REF_IN: ${{ inputs.core_ref }}
+        run: |
+          set -euo pipefail
+          HASH16=$(python3 - <<'PYCKEY'
+          import hashlib, os, pathlib, subprocess
+          h = hashlib.sha256()
+          h.update(subprocess.check_output(["xcodebuild", "-version"]))
+          h.update(subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"]))
+          for val in (
+              os.environ.get("CORE_REF_IN", ""),
+              os.environ.get("YUDI_OUT_SUBDIR", ""),
+              os.environ.get("YUDI_XNU_CFG_STAMP", ""),
+          ):
+              h.update(val.encode())
+              h.update(b"\0")
+          p = pathlib.Path(os.environ["WS_ROOT"]) / "yudi-port-lab/scripts/patch_unixnu_sm8475.py"
+          if p.is_file():
+              h.update(p.read_bytes())
+          print(h.hexdigest()[:16])
+          PYCKEY
+          )
+          echo "key=yudi-sh-m26-${YUDI_OUT_SUBDIR}-${HASH16}" >> "$GITHUB_OUTPUT"
+          echo "out_subdir=${YUDI_OUT_SUBDIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore feeds and XNU build cache (macos-26)
+        uses: actions/cache/restore@v4
+        if: ${{ inputs.runner == 'macos-26' && !inputs.clean_build && inputs.extra_tag != 'turnip-bundle-only' }}
+        with:
+          path: |
+            ~/yudi-ci-ws/UniXNU/out/feeds
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/xnu-inputs.json
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/.cache/xnu-work
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/.cache/fakeroot
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/build/xnu
+          key: ${{ steps.macos26-cache-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.macos26-cache-key.outputs.key }}-
 
       - name: Run unit tests and preflight red-line audit
         run: |
@@ -676,13 +811,18 @@ jobs:
           ./unixnu defconfig "$YUDI_DEFCONFIG" -D ../yudi-device --os macos-27
 
           # Fast-seed apple-oss-distributions/xnu (ac9718fb1af6) from pre-bundled 20 MB OSS git bundle via CDN mirrors
+          if [ "$RUNNER_MODE" != "self-hosted" ]; then
+            ASSET_MIRRORS=("" "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/")
+          else
+            ASSET_MIRRORS=("https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/" "")
+          fi
           XNU_DIR="out/feeds/xnu-3199e8bc"
           XNU_SHA="ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
           if [ "$(git -C "$XNU_DIR" rev-parse HEAD 2>/dev/null || true)" != "$XNU_SHA" ]; then
             echo "Fast-seeding $XNU_DIR from OSS xnu-12377.121.6.bundle..."
             BUNDLE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/xnu-12377.121.6.bundle"
             rm -f /tmp/xnu.bundle
-            for m in "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/" ""; do
+            for m in "${ASSET_MIRRORS[@]}"; do
               echo "  GET ${m}${BUNDLE_URL}"
               if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 40000 "${m}${BUNDLE_URL}" -o /tmp/xnu.bundle; then
                 break
@@ -704,7 +844,7 @@ jobs:
             echo "Fast-seeding small OSS feeds from oss-feeds-small.tar.gz..."
             SMALL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/ci-artifacts/oss-feeds-small.tar.gz"
             rm -f /tmp/oss-feeds-small.tar.gz
-            for m in "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/" ""; do
+            for m in "${ASSET_MIRRORS[@]}"; do
               echo "  GET ${m}${SMALL_URL}"
               if curl -fL --connect-timeout 10 --speed-time 20 --speed-limit 20000 "${m}${SMALL_URL}" -o /tmp/oss-feeds-small.tar.gz; then
                 break
@@ -722,13 +862,24 @@ jobs:
           # Fetch remaining small kernel feeds (skip huge edk2/mu_basecore) and rotate git mirrors on transient RST/429
           KERNEL_FEEDS="xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs"
           FETCH_OK=0
-          for gp in \
-            "${GIT_MIRROR_PREFIX:-https://hk.gh-proxy.com/https://github.com/}" \
-            "https://hk.gh-proxy.com/https://github.com/" \
-            "https://ghfast.top/https://github.com/" \
-            "https://kkgithub.com/" \
-            "https://ghproxy.net/https://github.com/" \
-            "https://github.com/"; do
+          if [ "$RUNNER_MODE" != "self-hosted" ]; then
+            FETCH_MIRRORS=(
+              "https://github.com/"
+              "https://github.com/"
+              "https://hk.gh-proxy.com/https://github.com/"
+              "https://ghfast.top/https://github.com/"
+            )
+          else
+            FETCH_MIRRORS=(
+              "${GIT_MIRROR_PREFIX:-https://hk.gh-proxy.com/https://github.com/}"
+              "https://hk.gh-proxy.com/https://github.com/"
+              "https://ghfast.top/https://github.com/"
+              "https://kkgithub.com/"
+              "https://ghproxy.net/https://github.com/"
+              "https://github.com/"
+            )
+          fi
+          for gp in "${FETCH_MIRRORS[@]}"; do
             for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
               git config --global --unset-all "$k" 2>/dev/null || true
             done
@@ -938,9 +1089,15 @@ jobs:
           if [ ! -x "$VENV/bin/meson" ]; then
             echo "Bootstrapping isolated Python Meson venv at $VENV ..."
             python3 -m venv "$VENV"
-            "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple || "$VENV/bin/pip" install --upgrade pip
-            "$VENV/bin/pip" install meson mako pyyaml packaging -i https://pypi.tuna.tsinghua.edu.cn/simple \
-              || "$VENV/bin/pip" install meson mako pyyaml packaging
+            if [ "$RUNNER_MODE" != "self-hosted" ]; then
+              "$VENV/bin/pip" install --upgrade pip || "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
+              "$VENV/bin/pip" install meson mako pyyaml packaging \
+                || "$VENV/bin/pip" install meson mako pyyaml packaging -i https://pypi.tuna.tsinghua.edu.cn/simple
+            else
+              "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple || "$VENV/bin/pip" install --upgrade pip
+              "$VENV/bin/pip" install meson mako pyyaml packaging -i https://pypi.tuna.tsinghua.edu.cn/simple \
+                || "$VENV/bin/pip" install meson mako pyyaml packaging
+            fi
           fi
           export PATH="$VENV/bin:$PATH"
 
@@ -1004,3 +1161,15 @@ jobs:
           res = api("POST", upload_url, blob, content_type="application/zstd")
           print(f"UPLOADED: {res['browser_download_url']} ({len(blob)} bytes)")
           PY
+
+      - name: Save feeds and XNU build cache (macos-26)
+        uses: actions/cache/save@v4
+        if: ${{ always() && inputs.runner == 'macos-26' && !inputs.clean_build && inputs.extra_tag != 'turnip-bundle-only' && steps.build-kernel.outcome == 'success' }}
+        with:
+          path: |
+            ~/yudi-ci-ws/UniXNU/out/feeds
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/xnu-inputs.json
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/.cache/xnu-work
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/.cache/fakeroot
+            ~/yudi-ci-ws/UniXNU/out/yudi/macos-27.3-26C5035r/${{ steps.macos26-cache-key.outputs.out_subdir }}/tree/build/xnu
+          key: ${{ steps.macos26-cache-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -1060,7 +1060,7 @@ extern int nw_wifi_awdl_rxcfg(int set, int val) __attribute__((weak_import));
 
 static int yudi_awdl_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char buf[384];
+  char buf[640];
   buf[0] = 0;
   if (&nw_wifi_awdl_diag_text) {
     (void)nw_wifi_awdl_diag_text(buf, sizeof(buf));

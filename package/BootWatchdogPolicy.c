@@ -95,7 +95,13 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
     " timebase-hz=24000000 timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed,TV,Music,AMPLibraryAgent,AMPArtworkAgent,AMPDevicesAgent"
-    " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391 text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294"
+    " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391"
+    " text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294"
+    " text-fixup2=dyld_shared_cache_arm64e.01,30c2c50,e8fa4139,b9fcff17"
+    " text-fixup3=dyld_shared_cache_arm64e.01,30bb264,a8fa413988cb0737882435b008f944f9,a84a467908011132a84a06795afeff17"
+    " text-fixup4=dyld_shared_cache_arm64e.01,3120014,48fb4139484300376821359008f944f9,484b467908011132484b067918020014"
+    " text-fixup5=dyld_shared_cache_arm64e.01,30b7370,48c301b4a8fa4139f57b00f988000037,680000b5a84ac67908c3f936f57b00f9"
+    " text-fixup6=dyld_shared_cache_arm64e.01,30b7380,a82435d0,03000014"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 dpu-ubwc=2 sheng-video=1 vt-paravirt=1 log-video=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 adsp=2 battery=1 audio=5 audio-smmu=1"
     " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-e-min=691 cpufreq-mem-bcm=1 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 armcpu-spi-ipi=1 armcpu-self-ipi=1 charge-auth=1 usb-sdp-ma=900"
 #endif
@@ -372,6 +378,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2)lite=0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
  lite=0; // lite_jobs is iPadOS-only; never disable adid/identityservicesd/passd/financed/amsengagementd on macOS
+ extern uint32_t tcp_sendspace;
+ extern uint32_t tcp_recvspace;
+ if (tcp_sendspace < 2097152u) tcp_sendspace = 2097152u;
+ if (tcp_recvspace < 524288u) tcp_recvspace = 524288u;
 #endif
  if(enabled!=1)enabled=0;
  if(!labels_valid(enable_jobs))return EINVAL;

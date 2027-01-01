@@ -26,7 +26,7 @@ if [ -f "$P3" ]; then
 fi
 
 /usr/sbin/sysctl -w \
-  net.inet.tcp.sendspace=524288 \
+  net.inet.tcp.sendspace=2097152 \
   net.inet.tcp.recvspace=524288 \
   net.inet.tcp.delayed_ack=0 \
   net.inet.tcp.log.enable=0 \

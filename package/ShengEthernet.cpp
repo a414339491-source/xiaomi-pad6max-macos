@@ -28,10 +28,15 @@
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/systm.h>
+#include <net/if.h>
 #include <net/kpi_interface.h>
+#include <netinet/in.h>
 extern "C" {
 #include <net/bpf.h>
 }
+extern "C" void in6_purgeaddr(ifaddr_t ifa);
+extern "C" errno_t in6_ifattach_aliasreq(ifnet_t ifp, ifnet_t altifp, void *ifra);
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up);
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -63,9 +68,23 @@ static volatile bool gWifiLink;
 static int (*volatile gAwdlOutput)(mbuf_t);
 static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
+static void (*volatile gAwdlMacChanged)(const uint8_t mac[6]);
+static volatile uint32_t gAwdlLl6SyncState = 0;
+static volatile bool gAwdlLl6EverAttached = false;
+static constexpr uint32_t kLl6SyncBusy          = 1u << 0;
+static constexpr uint32_t kLl6SyncPending       = 1u << 1;
+static constexpr uint32_t kLl6SyncPendingEnsure = 1u << 2;
 static volatile bool gAwdlLink;
 static volatile bool gAwdlEnabled;
 
+#define SHENG_SIOCSIFFLAGS  0x80206910UL
+#ifdef SIOCSIFFLAGS
+static_assert(SHENG_SIOCSIFFLAGS == SIOCSIFFLAGS, "SIOCSIFFLAGS value");
+#endif
+#define SHENG_SIOCSIFLLADDR 0x8020693cUL
+#ifdef SIOCSIFLLADDR
+static_assert(SHENG_SIOCSIFLLADDR == SIOCSIFLLADDR, "SIOCSIFLLADDR value");
+#endif
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
 #define SHENG_A80211_IOC_CARD_CAPS         12
@@ -134,6 +153,11 @@ static_assert(sizeof(sheng_apple80211req_wire) == 40 &&
               "apple80211req wire layout");
 
 namespace {
+
+bool isValidUnicastMac(const uint8_t m[6]) {
+    return m != nullptr && (m[0] & 0x01u) == 0u &&
+           static_cast<uint8_t>(m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0u;
+}
 
 // The WiFi radio's address, as WifiProbe.cpp's boardMac makes it: FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
 bool radioAddress(uint8_t m[6]) {
@@ -484,6 +508,28 @@ public:
             }
             return request(cmd, arg1);
         }
+        if (isAwdl && cmd == SHENG_SIOCSIFFLAGS) {
+            const SInt32 rc = IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
+            if (rc == 0 && arg1 != nullptr) {
+                ifnet_t ifp = getIfnet();
+                if (ifp && (ifnet_flags(ifp) & IFF_UP) != 0) {
+                    sheng_ethernet_awdl_sync_ll6(1);
+                }
+            }
+            return rc;
+        }
+        if (isAwdl && cmd == SHENG_SIOCSIFLLADDR) {
+            if (!arg1) return EINVAL;
+            const uint8_t *raw = static_cast<const uint8_t *>(arg1);
+            const uint8_t saLen = raw[16];
+            const uint8_t *mac = raw + 18;
+            if (saLen != 6u || !isValidUnicastMac(mac)) return EINVAL;
+            const SInt32 rc = IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
+            if (rc == 0) {
+                sheng_ethernet_awdl_sync_ll6(0);
+            }
+            return rc;
+        }
         return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
     }
     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
@@ -522,6 +568,7 @@ public:
                         IOLog("ShengEthernet: %s ifnet_set_eflags(0x%08x) failed (%d)\n",
                               name, static_cast<unsigned>(kAwdlEflags), static_cast<int>(err));
                     }
+                    (void)ifnet_set_mtu(ifp, 1484u);
                 }
             }
         }
@@ -536,6 +583,13 @@ class ShengEthernet : public IOEthernetController {
     IOEthernetInterface *interface = nullptr;
     const IONetworkMedium *medium = nullptr;
     uint8_t address[6] = {};
+    volatile uint64_t macPacked = 0;
+    void storeAddress(const uint8_t m[6]) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < 6; ++i) v |= static_cast<uint64_t>(m[i]) << (8u * i);
+        memcpy(address, m, sizeof address);
+        __atomic_store_n(&macPacked, v, __ATOMIC_RELEASE);
+    }
 public:
     bool isAwdl = false;
     bool start(IOService *provider) override;
@@ -553,7 +607,20 @@ public:
     }
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
         if (!out) return kIOReturnBadArgument;
-        memcpy(out->bytes, address, sizeof address);
+        copyAddress(out->bytes);
+        return kIOReturnSuccess;
+    }
+    IOReturn setHardwareAddress(const IOEthernetAddress *addr) override {
+        if (!isAwdl) return kIOReturnUnsupported;
+        if (!addr || !isValidUnicastMac(addr->bytes)) return kIOReturnBadArgument;
+        uint8_t prev[6];
+        copyAddress(prev);
+        storeAddress(addr->bytes);
+        if (memcmp(prev, addr->bytes, 6) != 0) {
+            if (auto cb = __atomic_load_n(&gAwdlMacChanged, __ATOMIC_ACQUIRE)) {
+                cb(addr->bytes);
+            }
+        }
         return kIOReturnSuccess;
     }
     IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override {
@@ -660,7 +727,10 @@ public:
     void resumeOutput() {
         if (interface) interface->signalOutputThread();
     }
-    void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
+    void copyAddress(uint8_t out[6]) const {
+        const uint64_t v = __atomic_load_n(&macPacked, __ATOMIC_ACQUIRE);
+        for (unsigned i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>((v >> (8u * i)) & 0xffu);
+    }
     bool enabled = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
@@ -679,6 +749,7 @@ bool ShengEthernet::start(IOService *provider)
         // Matches Ath12kWifi nw_p2p_derive_mac(primary, 1) and WifiAwdlCore.h sheng_awdl_derive_mac().
         address[0] = static_cast<uint8_t>(((address[0] ^ 0x04u) & 0xfcu) | 0x02u);
     }
+    storeAddress(address);
     OSDictionary *media = OSDictionary::withCapacity(1);
     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
     // Calling setSelectedMedium() populates IOSelectedMedium so SIOCGIFMEDIA returns ifm_current = IFM_IEEE80211
@@ -799,6 +870,13 @@ extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets)
     mbuf_freem_list(packets);
     return 0;
 }
+extern "C" unsigned sheng_receive_awdl_batch(mbuf_t packets)
+{
+    ShengEthernet *controller = gAwdlController;
+    if (controller) return controller->receiveBatch(packets);
+    mbuf_freem_list(packets);
+    return 0;
+}
 extern "C" void sheng_bt_set_awdl_coex(int active)
 {
     (void)active;
@@ -833,6 +911,95 @@ extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6])
     if (!controller || !out) return false;
     controller->copyAddress(out);
     return true;
+}
+extern "C" void sheng_ethernet_awdl_set_mac_handler(void (*handler)(const uint8_t mac[6]))
+{
+    __atomic_store_n(&gAwdlMacChanged, handler, __ATOMIC_RELEASE);
+}
+static void runAwdlSyncLl6Once(ShengEthernet *controller, bool ensureIfUp)
+{
+    ifnet_t ifp = controller->bsdIfnet();
+    if (!ifp) return;
+    uint8_t mac[6];
+    controller->copyAddress(mac);
+    if (!isValidUnicastMac(mac)) return;
+
+    uint8_t curLl[6];
+    if (ifnet_lladdr_copy_bytes(ifp, curLl, sizeof curLl) == 0 && memcmp(curLl, mac, sizeof curLl) != 0) {
+        (void)ifnet_set_lladdr(ifp, mac, sizeof mac);
+    }
+
+    const uint8_t wantIid[8] = {
+        static_cast<uint8_t>(mac[0] ^ 0x02u), mac[1], mac[2], 0xffu,
+        0xfeu, mac[3], mac[4], mac[5],
+    };
+
+    ifaddr_t *addrs = nullptr;
+    bool hadExactMatch = false;
+    bool hadAnyLinkLocal = false;
+    if (ifnet_get_address_list_family(ifp, &addrs, AF_INET6) == 0 && addrs != nullptr) {
+        for (size_t i = 0; addrs[i] != nullptr; ++i) {
+            struct sockaddr_in6 sin6;
+            memset(&sin6, 0, sizeof sin6);
+            if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(&sin6), sizeof sin6) != 0) continue;
+            if (sin6.sin6_family != AF_INET6) continue;
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(&sin6.sin6_addr);
+            if (b[0] != 0xfeu || (b[1] & 0xc0u) != 0x80u) continue;
+            hadAnyLinkLocal = true;
+            /* Ignore KAME embedded scope ID bytes b[2..3]; require canonical fe80::/64 (b[1]==0x80, b[4..7]==0) and IID == wantIid. */
+            const bool exact = (b[1] == 0x80u && b[4] == 0u && b[5] == 0u && b[6] == 0u && b[7] == 0u &&
+                                memcmp(b + 8, wantIid, sizeof wantIid) == 0);
+            if (exact && !hadExactMatch) {
+                hadExactMatch = true;
+            } else {
+                in6_purgeaddr(addrs[i]);
+            }
+        }
+        ifnet_free_address_list(addrs);
+    }
+
+    if (hadAnyLinkLocal) {
+        __atomic_store_n(&gAwdlLl6EverAttached, true, __ATOMIC_RELEASE);
+    }
+    const bool everAttached = hadAnyLinkLocal || __atomic_load_n(&gAwdlLl6EverAttached, __ATOMIC_ACQUIRE);
+
+    if (!hadExactMatch && (hadAnyLinkLocal || (ensureIfUp && everAttached && (ifnet_flags(ifp) & IFF_UP) != 0))) {
+        (void)in6_ifattach_aliasreq(ifp, nullptr, nullptr);
+    }
+}
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)
+{
+    ShengEthernet *controller = gAwdlController;
+    if (!controller) return;
+
+    const uint32_t ensureBit = ensure_if_up ? kLl6SyncPendingEnsure : 0u;
+    uint32_t cur = __atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((cur & kLl6SyncBusy) != 0u) {
+            const uint32_t want = cur | kLl6SyncPending | ensureBit;
+            if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &cur, want, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        } else {
+            const uint32_t want = kLl6SyncBusy | ensureBit;
+            if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &cur, want, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
+    }
+
+    for (unsigned pass = 0; pass < 4u; ++pass) {
+        const uint32_t snap = __atomic_fetch_and(&gAwdlLl6SyncState, kLl6SyncBusy, __ATOMIC_ACQ_REL);
+        runAwdlSyncLl6Once(controller, (snap & kLl6SyncPendingEnsure) != 0u);
+        uint32_t expected = kLl6SyncBusy;
+        if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &expected, 0u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+    __atomic_store_n(&gAwdlLl6SyncState, 0u, __ATOMIC_RELEASE);
 }
 extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length)
 {

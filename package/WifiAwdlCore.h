@@ -1277,6 +1277,28 @@ static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *
   sheng_awdl_sync_hardware(st, ops);
 }
 
+static inline int sheng_awdl_handle_mac_changed(struct sheng_awdl_ioctl_state *st,
+                                                const struct sheng_awdl_ops *ops,
+                                                const uint8_t new_mac[6]) {
+  if (!st || !new_mac) return 0;
+  if ((new_mac[0] & 0x01u) != 0u ||
+      (uint8_t)(new_mac[0] | new_mac[1] | new_mac[2] | new_mac[3] | new_mac[4] | new_mac[5]) == 0u) {
+    return 0;
+  }
+  if (memcmp(st->mac, new_mac, 6u) == 0) return 0;
+  memcpy(st->mac, new_mac, 6u);
+  if (ops && ops->configure) {
+    (void)ops->configure(ops->ctx, st->sync_enabled ? 1 : 0, st->sync_enabled ? 1u : 0u, st->mac);
+  }
+  if (st->sync_enabled && ops) {
+    if (st->service_tlvs_len > 0u || st->service_params_len >= 12u) {
+      sheng_awdl_push_service_tlvs(st, ops);
+    }
+    if (ops->wake_worker) ops->wake_worker(ops->ctx);
+  }
+  return 1;
+}
+
 static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_state *st) {
   uint32_t f = sheng_awdl_chan_to_freq_mhz((uint8_t)st->master_chan);
   if (!f) f = sheng_awdl_chan_to_freq_mhz((uint8_t)st->sec_master_chan);
@@ -2202,6 +2224,47 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return err->err_opnotsupp;
   }
   }
+}
+
+static inline int sheng_awdl_classify_tx_rc(int tx_rc,
+                                            int darwin_einval,
+                                            int darwin_enomem,
+                                            int darwin_enobufs,
+                                            int *out_qdrop,
+                                            int *out_oerr) {
+  int err;
+  int qdrop;
+  int oerr;
+  if (tx_rc == 0) {
+    err = 0;
+    qdrop = 0;
+    oerr = 0;
+  } else if (tx_rc == -100 || tx_rc == -50) {
+    /* Linux/Darwin -ENETDOWN (radio idle): map to ENOBUFS, never Darwin ENETDOWN (50). */
+    err = darwin_enobufs;
+    qdrop = 0;
+    oerr = 0;
+  } else if (tx_rc == -105 || tx_rc == -55) {
+    /* Linux/Darwin -ENOBUFS (ring full): transient backpressure, not a hardware Oerr. */
+    err = darwin_enobufs;
+    qdrop = 1;
+    oerr = 0;
+  } else if (tx_rc == -12) {
+    err = darwin_enomem;
+    qdrop = 1;
+    oerr = 1;
+  } else if (tx_rc == -22) {
+    err = darwin_einval;
+    qdrop = 1;
+    oerr = 1;
+  } else {
+    err = darwin_enobufs;
+    qdrop = 1;
+    oerr = 1;
+  }
+  if (out_qdrop) *out_qdrop = qdrop;
+  if (out_oerr) *out_oerr = oerr;
+  return err;
 }
 
 #ifdef __cplusplus
