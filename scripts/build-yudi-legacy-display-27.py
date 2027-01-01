@@ -691,6 +691,20 @@ for old_s, new_s, lbl in (
         nld_txt = nld_txt.replace(old_s, new_s, 1)
 
 # TurnipMetal display synchronization hooks (non-blocking waitSurface + IRQ-driven display wake when gpu-turnip=1)
+transfer_old = '        unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));'
+transfer_new = """        // Boot arguments are fixed. Concurrent first kicks may parse the same value.
+        static unsigned transferGate=0; // 0 unknown, 1 enabled, 2 disabled
+        unsigned enabled=__atomic_load_n(&transferGate,__ATOMIC_RELAXED);
+        if(!enabled) {
+            enabled=1;
+            PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+            enabled=enabled==1?1u:2u;
+            __atomic_store_n(&transferGate,enabled,__ATOMIC_RELAXED);
+        }"""
+if transfer_new not in nld_txt:
+    require(nld_txt.count(transfer_old)==1, 'Expected one legacy transfer gate')
+    nld_txt=nld_txt.replace(transfer_old,transfer_new,1)
+
 turnip_decl_old = 'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));'
 turnip_decl_new = (
     'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
