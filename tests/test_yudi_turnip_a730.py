@@ -214,7 +214,7 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 11, "Expected all 11 TurnipMetal files patched")
+            self.assertEqual(changed1, 12, "Expected all 12 TurnipMetal files patched")
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 
@@ -299,6 +299,34 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 fake_os = Path(td) / "fake_inc" / "libkern" / "c++"
                 fake_os.mkdir(parents=True)
                 (fake_os / "OSObject.h").write_text('#include "GpuHost.h"\n', encoding="utf-8")
+                # Exercise the display's zero-deadline lookup in the real host model.
+                model = dst / "tests/kernel/gpu-device.cpp"
+                entry = "int main()\n{"
+                source = model.read_text(encoding="utf-8")
+                self.assertEqual(source.count(entry), 1)
+                probe = """
+static void displayLookup()
+{
+    Rig rig;
+    Client a(rig);
+    auto s=Rig::surface(1,Page,{&a.task});
+    auto b=a.import(1);
+    auto q=a.queue();
+    GpuRun run{};
+    CHECK(!rig.device.waitSurface(s,0,&run) && !run.done);
+    for(int i=1;i<=2;++i) {
+        a.submit(q.handle,{{a.ib(i)},{{b.handle,GpuSurfaceWrite,0}}});
+        CHECK(rig.device.waitSurface(s,0,&run)==kIOReturnTimeout);
+        rig.run();
+        run={};
+        CHECK(!rig.device.waitSurface(s,0,&run) && run.done);
+    }
+    a.quit();
+    run={};
+    CHECK(!rig.device.waitSurface(s,0,&run) && !run.done);
+}
+"""
+                model.write_text(source.replace(entry, probe + entry + "\n    displayLookup();"), encoding="utf-8")
                 gd_bin = Path(td) / "gpu-device-test"
                 paged_obj = Path(td) / "ArmSmmu4KPaged.o"
                 clang = shutil.which("clang") or clangxx.replace("clang++", "clang")
