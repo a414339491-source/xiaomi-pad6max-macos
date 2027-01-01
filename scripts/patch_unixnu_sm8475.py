@@ -197,7 +197,40 @@ def patch_native_ufs_and_smmu(unixnu: Path) -> None:
             print(f"Patched {smmu_h}")
 
 
+def patch_display_watch(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    end = "\n}\nvoid NativeAdrenoSubmit::checkDisplayWatch(bool forceWake)"
+    publish = "    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);"
+    tagged = ("#ifdef KERNEL\n"
+              "    const uint32_t watchSeq=__atomic_add_fetch(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);\n"
+              "#else\n" + publish + "\n#endif")
+    probe = """
+#ifdef KERNEL
+    // An IRQ before arming can miss the watch while retirement waits for the driver lock.
+    // Only request a wake. The display still validates the fence and recovery epoch.
+    if(useSurface && __atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)) {
+        uint32_t done[2]={};
+        if(!(watchSeq&1u) && native_adreno_ring_done_lockfree(done,nullptr) &&
+           displayWatchReached(r0Target,r1Target,globalTarget,true,done,0) &&
+           __atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)==watchSeq)
+            fireDisplayWatchIfClaimed();
+    }
+#endif"""
+    if probe + end in text and tagged in text:
+        return
+    if text.count(end) != 1 or probe in text:
+        raise RuntimeError(f"Unexpected display watch implementation in {submit}")
+    if text.count(publish) != 1 or tagged in text:
+        raise RuntimeError(f"Unexpected display watch sequence in {submit}")
+    text = text.replace(publish, tagged)
+    submit.write_text(text.replace(end, probe + end), encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
+    submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
+    if submit.is_file():
+        patch_display_watch(submit)
+
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
         ntxt = htxt
