@@ -2,12 +2,13 @@
 #include "ShengChargeAuth.h"
 #include <string.h>
 
-/* SM8475 (yudi) Xiaomi XM_PROP indices (hardware-verified against qti_battery_charger.h & live ADSP):
- * shifted -3 vs SM8550 for VDM/PD/CP props, 0x95 for XM_PROP_SLAVE_AUTHENTIC, 0x87 for FG1_FAST_CHARGE. */
-enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 0x01, Authentic = 0x03, SlaveAuthentic = 0x95,
-      VdmBase = 0x09, VdmAuth = 0x0e, VdmVerified = 0x0f, VdmComp = 0x10, VdmReverse = 0x11,
-      AdapterId = 0x13, AdapterSvid = 0x14, PdVerified = 0x15, Pdo2 = 0x16, VdmState = 0x17,
-      FastchgMode = 0x28};
+/* Official Xiaomi Pad 6 Max 14 (yudi-t-oss) XM_PROP indices from qti_battery_charger.c.
+ * yudi omits BATTERY_ADAPT_POWER_MATCH / THERMAL_BOARD_TEMP, so VDM/PD ids sit two below
+ * the SM8450 cupid map and are not the SM8550 sheng map. */
+enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 0x01, Authentic = 0x03, SlaveAuthentic = 0x89,
+      VdmBase = 0x07, VdmAuth = 0x0c, VdmVerified = 0x0d, VdmComp = 0x0e, VdmReverse = 0x0f,
+      AdapterId = 0x11, AdapterSvid = 0x12, PdVerified = 0x13, Pdo2 = 0x14, VdmState = 0x15,
+      FastchgMode = 0x26};
 enum {
     FgRetryMs = 200,
     FgSettleMs = 1400,
@@ -27,8 +28,8 @@ enum {
     MippsRetryMs = 1000
 };
 static const uint8_t diagnostic_properties[ChargeDiagnosticCount] = {
-    AdapterSvid, Pdo2, AdapterId, 0x2f, 0x30, FastchgMode, 0x2e, 0x2e, 0x18, 0x19, 0x1a, 0x1b, 0x1d, 0x20,
-    0x87, 0x0a, 0x0b, 0x0c
+    AdapterSvid, Pdo2, AdapterId, 0x2b, 0x2c, FastchgMode, 0x2a, 0x2a, 0x16, 0x17, 0x18, 0x19, 0x1b, 0x1e,
+    0x7b, 0x08, 0x09, 0x0a
 };
 /* Public protocol constants from xiaomi-mipps-auth / SharkyWoA qcom_battmgr_mipps.c. */
 static const char *const gauge_keys[] = {

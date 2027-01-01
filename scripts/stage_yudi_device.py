@@ -1030,25 +1030,39 @@ extern uint32_t yudi_h264_ok __attribute__((weak_import));
 extern uint32_t yudi_h264_err __attribute__((weak_import));
 extern uint32_t yudi_h264_sessions __attribute__((weak_import));
 extern uint32_t yudi_h264_active __attribute__((weak_import));
+extern uint32_t yudi_hevc_ok __attribute__((weak_import));
+extern uint32_t yudi_hevc_err __attribute__((weak_import));
+extern uint32_t yudi_hevc_sessions __attribute__((weak_import));
+extern uint32_t yudi_hevc_active __attribute__((weak_import));
+extern uint32_t yudi_vp9_ok __attribute__((weak_import));
+extern uint32_t yudi_vp9_err __attribute__((weak_import));
+extern uint32_t yudi_vp9_sessions __attribute__((weak_import));
+extern uint32_t yudi_vp9_active __attribute__((weak_import));
 
-/* Probe readiness precedes firmware boot. Only count visible H.264 pictures
- * returned by Iris, and expose failures even if VT could not register. */
+/* Probe readiness precedes firmware boot. Count visible pictures returned by
+ * Iris for H.264, HEVC and VP9, and expose failures even if VT could not register. */
 static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char buf[256];
+  char buf[512];
   const volatile int32_t *v = native_video_stats;
   int n = snprintf(buf, sizeof(buf),
       "vpu=%d rc=%d vt=%u h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u "
+      "hevc_ok=%u hevc_err=%u hevc_sessions=%u hevc_active=%u "
+      "vp9_ok=%u vp9_err=%u vp9_sessions=%u vp9_active=%u "
       "core=%d last_error=%d recoveries=%d",
       v ? v[0] : 0, v ? v[1] : 0, YUDI_LOAD32(vt_paravirt_stage),
       YUDI_LOAD32(yudi_h264_ok), YUDI_LOAD32(yudi_h264_err),
       YUDI_LOAD32(yudi_h264_sessions), YUDI_LOAD32(yudi_h264_active),
+      YUDI_LOAD32(yudi_hevc_ok), YUDI_LOAD32(yudi_hevc_err),
+      YUDI_LOAD32(yudi_hevc_sessions), YUDI_LOAD32(yudi_hevc_active),
+      YUDI_LOAD32(yudi_vp9_ok), YUDI_LOAD32(yudi_vp9_err),
+      YUDI_LOAD32(yudi_vp9_sessions), YUDI_LOAD32(yudi_vp9_active),
       v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0);
   if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
   return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, yudi_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264 decoder output counts");
+            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264/HEVC/VP9 decoder output counts");
 
 extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));
 

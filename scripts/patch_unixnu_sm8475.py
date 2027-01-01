@@ -327,7 +327,105 @@ def patch_sheng_ufs_dualboot_root_layout(unixnu: Path) -> bool:
     return changed
 
 
+def patch_display_watch(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    end = "\n}\nvoid NativeAdrenoSubmit::checkDisplayWatch(bool forceWake)"
+    publish = "    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);"
+    tagged = ("#ifdef KERNEL\n"
+              "    const uint32_t watchSeq=__atomic_add_fetch(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);\n"
+              "#else\n" + publish + "\n#endif")
+    probe = """
+#ifdef KERNEL
+    // An IRQ before arming can miss the watch while retirement waits for the driver lock.
+    // Only request a wake. The display still validates the fence and recovery epoch.
+    if(useSurface && __atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)) {
+        uint32_t done[2]={};
+        if(!(watchSeq&1u) && native_adreno_ring_done_lockfree(done,nullptr) &&
+           displayWatchReached(r0Target,r1Target,globalTarget,true,done,0) &&
+           __atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)==watchSeq)
+            fireDisplayWatchIfClaimed();
+    }
+#endif"""
+    if probe + end in text and tagged in text:
+        return
+    if text.count(end) != 1 or probe in text:
+        raise RuntimeError(f"Unexpected display watch implementation in {submit}")
+    if text.count(publish) != 1 or tagged in text:
+        raise RuntimeError(f"Unexpected display watch sequence in {submit}")
+    text = text.replace(publish, tagged)
+    submit.write_text(text.replace(end, probe + end), encoding="utf-8")
+
+
+def patch_retire_ring(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    old = "            NativeAdrenoRing *const r=ringOfFence(job.fence);"
+    new = """            // This active job owns the fence. Recovery updates its ring on replay.
+            const unsigned index=preemption()?job.ring:0u;
+            if(index>=ring_count_ || index>=2u) {any_poisoned=true;break;}
+            NativeAdrenoRing *const r=rings_[index];"""
+    if body.count(new) == 1 and old not in body:
+        return
+    if body.count(old) != 1 or new in body:
+        raise RuntimeError(f"Unexpected retirement ring lookup in {submit}")
+    submit.write_text(text[:first] + body.replace(old, new) + text[last:], encoding="utf-8")
+
+
+def patch_retire_progress(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    changes = (
+        ("        bool any_poisoned=false;", """        bool any_poisoned=false;
+        // Only successful observations in this locked pass can cover older fences.
+        uint32_t complete[2]={},verify[2]={};"""),
+        ("            const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;",
+         """            NativeAdrenoRingFence state=NativeAdrenoRingFenceArgument;
+            if(r && job.fence && job.fence<=complete[index]) {
+                verify[index]=complete[index];
+                state=NativeAdrenoRingFenceComplete;
+            } else if(r) {
+                uint32_t observed=0;
+                state=r->observeFence(job.fence,nullptr,0,&observed);
+                if(state==NativeAdrenoRingFenceComplete) {
+                    complete[index]=observed;
+                    verify[index]=0;
+                }
+            }"""),
+        ("        if(any_poisoned) {", """        // Confirm reused progress before acting on the selection, including blocked rings.
+        for(unsigned i=0;i<2 && !any_poisoned;++i) {
+            if(verify[i] && rings_[i]->observeFence(verify[i],nullptr,0,nullptr)!=NativeAdrenoRingFenceComplete)
+                any_poisoned=true;
+        }
+        if(any_poisoned) {"""),
+    )
+    if all(body.count(new) == 1 for _, new in changes):
+        return
+    for old, new in changes:
+        if body.count(old) != 1 or new in body:
+            raise RuntimeError(f"Unexpected retirement progress anchor in {submit}")
+        body = body.replace(old, new)
+    submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
+    submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
+    if submit.is_file():
+        patch_display_watch(submit)
+        patch_retire_ring(submit)
+        patch_retire_progress(submit)
+
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
         ntxt = htxt

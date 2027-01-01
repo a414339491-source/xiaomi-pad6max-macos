@@ -957,11 +957,20 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
             unsigned retries = 0u;
             while (retries < 4u && yudi_gf_err_is_retryable(ta_res) &&
                    (yudi_fp_monotonic_ms() - retry_start < 450u)) {
-                if (cancelled && cancelled(cancel_ctx)) return 1;
+                int mid_cancel = (cancelled && cancelled(cancel_ctx)) ? 1 : 0;
 #ifndef YUDI_GF_BRIDGE_MOCK_IO
-                usleep(15000);
-                if (cancelled && cancelled(cancel_ctx)) return 1;
+                if (!mid_cancel) {
+                    usleep(15000);
+                    mid_cancel = (cancelled && cancelled(cancel_ctx)) ? 1 : 0;
+                }
 #endif
+                if (mid_cancel) {
+                    pthread_mutex_lock(&g_gf_cmd_mu);
+                    const int still_auth = (g_gf.op_gen == start_gen && g_gf.active_op == 2u);
+                    pthread_mutex_unlock(&g_gf_cmd_mu);
+                    if (still_auth) (void)yudi_gf_recover_and_rearm_auth(c);
+                    return 1;
+                }
                 YudiGfIrqView rview;
                 int32_t rta = -1;
                 if (yudi_gf_step_irq_from(c, YUDI_GF_IRQ_STEP_POLLING, &rview, &rta) != 0) {

@@ -35,6 +35,7 @@ extern "C" {
 #include "ShengGpr.h"
 #include "YudiAudioReach.h"
 #include "YudiCs35l43.h"
+#include "YudiSpeakerRoute.h"
 #include "YudiMicCodec.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
@@ -192,7 +193,7 @@ struct YudiAudioState {
     struct { uint32_t length; uint8_t data[kMessage]; } ring[kRing];
     uint32_t ringHead, ringCount, token, handle;
     volatile uint32_t up;
-    uint32_t mode, toneMs, atten, gainDb, sdLine, micDma;
+    uint32_t mode, toneMs, atten, gainDb, sdLine, toneLr, micDma;
     uint32_t micRoute, micDec, micGain, micDvol;
     uint32_t smmuApproved, doReset;
     IOBufferMemoryDescriptor *control, *outRing, *inRing;
@@ -576,14 +577,26 @@ bool setupAmps() {
     YCs35Run run;
     int32_t found = 0;
     for (unsigned amp = 0; amp < YUDI_CS35_AMPS; ++amp) {
-        const unsigned n = ycs35_init_program(steps, ycs35_slot(amp), gAudio.gainDb);
-        if (!runProgram(amp, steps, n, run)) continue;
+        const unsigned n = ycs35_init_program(steps, amp, gAudio.gainDb);
+        if (!n || !runProgram(amp, steps, n, run)) continue;
         native_audio_amps[amp][0] = run.reads[0];
         native_audio_amps[amp][1] = run.reads[1];
+        if (!yudi_spk_id_ok(run.reads[0], run.reads[1])) {
+            IOLog("[YUDI-AUDIO] amp %u (%s) id reject devid=0x%x revid=0x%x\n",
+                  amp, yudi_spk_amp(amp)->name, run.reads[0], run.reads[1]);
+            continue;
+        }
         found |= (1 << amp);
     }
     native_audio_stats[6] = found;
-    return found != 0;
+    if (!yudi_spk_stereo_ready((uint32_t)found)) {
+        IOLog("[YUDI-AUDIO] stereo fail-closed amps=0x%02x (need left and right)\n", (unsigned)found);
+        return false;
+    }
+    if ((uint32_t)found != YUDI_SPK_ALL_MASK) {
+        IOLog("[YUDI-AUDIO] incomplete 8-speaker array amps=0x%02x; stereo L/R kept\n", (unsigned)found);
+    }
+    return true;
 }
 
 void readAmpStatus() {
@@ -673,6 +686,7 @@ void setBitClock(bool enable) {
 bool openGraphs() {
     uint8_t b[GPR_MAX_PACKET];
     const YArFormat f = {kRate, 16, kChannels};
+    if (!yar_playback_format_ok(&f) || !yudi_spk_playback_format_ok(kRate, 16, (uint16_t)kChannels)) { fail(54); return false; }
     if (!command(yar_open_speaker_device(b, sizeof b, kPort, ++gAudio.token), b, YAR_OP_GRAPH_OPEN)) { fail(54); return false; }
     if (!command(yar_config_speaker_device(b, sizeof b, kPort, ++gAudio.token, &f, gAudio.sdLine), b, YAR_OP_SET_CFG)) { fail(55); return false; }
     if (!command(yar_open_playback_stream(b, sizeof b, kPort, ++gAudio.token), b, YAR_OP_GRAPH_OPEN)) { fail(56); return false; }
@@ -919,8 +933,7 @@ void serve(uint32_t ms) {
 void playTone() {
     if (!gAudio.handle) return;
     const unsigned shift = gAudio.atten / 6 > 15 ? 15 : gAudio.atten / 6;
-    for (uint32_t i = 0; i < kRingFrames; ++i)
-        gAudio.out[2 * i] = gAudio.out[2 * i + 1] = (int16_t)(kSine[i % 64] >> shift);
+    yudi_spk_fill_tone(gAudio.out, kRingFrames, kSine, 64, shift, gAudio.toneLr);
     gAudio.tone = true;
     startOutput();
     serve(gAudio.toneMs);
@@ -1292,11 +1305,13 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     gAudio.toneMs = (mode & 2u) ? 1500u : 0u;
     gAudio.atten = 12u;
     gAudio.gainDb = 16u;
+    gAudio.toneLr = YudiSpkToneBoth;
     gAudio.doReset = 1u;
     (void)PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     (void)PE_parse_boot_argn("audio-atten", &gAudio.atten, sizeof gAudio.atten);
     (void)PE_parse_boot_argn("audio-gain", &gAudio.gainDb, sizeof gAudio.gainDb);
     (void)PE_parse_boot_argn("audio-sd", &gAudio.sdLine, sizeof gAudio.sdLine);
+    (void)PE_parse_boot_argn("audio-tone-lr", &gAudio.toneLr, sizeof gAudio.toneLr);
     (void)PE_parse_boot_argn("audio-mic-dma", &gAudio.micDma, sizeof gAudio.micDma);
     (void)PE_parse_boot_argn("audio-mic-route", &gAudio.micRoute, sizeof gAudio.micRoute);
     (void)PE_parse_boot_argn("audio-mic-dec", &gAudio.micDec, sizeof gAudio.micDec);
@@ -1307,6 +1322,9 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     if (gAudio.micDec > 7u) gAudio.micDec = 0u;
     if (gAudio.micGain > 20u) gAudio.micGain = 16u;
     if (gAudio.micDvol > 40u) gAudio.micDvol = 24u;
+    gAudio.gainDb = yudi_spk_clamp_gain(gAudio.gainDb);
+    if (gAudio.sdLine != 1u && gAudio.sdLine != 2u) gAudio.sdLine = YUDI_SPK_SD_LINE;
+    if (gAudio.toneLr > YudiSpkToneRight) gAudio.toneLr = YudiSpkToneBoth;
     native_audio_stats[0] = 1;
     gAudio.lock = IOLockAlloc();
     gAudio.ringLock = IOSimpleLockAlloc();
@@ -1340,7 +1358,7 @@ extern "C" int yudi_audio_step(uint32_t step, char *out, size_t cap) {
     if (!gAudio.lock) gAudio.lock = IOLockAlloc();
     if (!gAudio.ringLock) gAudio.ringLock = IOSimpleLockAlloc();
     gAudio.gainDb = YUDI_CS35_DEFAULT_GAIN;
-    gAudio.sdLine = 2u;
+    gAudio.sdLine = YUDI_SPK_SD_LINE;
     gAudio.doReset = 1u;
     if (step == 1u || step == 11u) {
         const uint64_t pa = (step == 11u) ? 0xf9000000ULL : kLowBuffer;

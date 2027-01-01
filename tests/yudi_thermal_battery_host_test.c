@@ -87,17 +87,16 @@ int main(void) {
     sheng_ct_step(&ct, &in, &out);
     assert(out.fcc_ua <= 500000u && out.jeita_tier >= 2u);
 
-    /* 4. ShengBattmgr hardware smart-charge limit (80%) request generation */
+    /* 4. yudi-t-oss has no XM_PROP_SMART_CHG: charge-limit writes must fail closed. */
     ShengBattmgr bm;
     sheng_battmgr_init(&bm);
     bm.cycles_done = 1;
     sheng_battmgr_set_charge_limit(&bm, 80u);
+    assert(bm.charge_limit_pct == 0);
     uint8_t pkt[SHENG_BATTMGR_REQUEST_BYTES];
+    sheng_battmgr_refresh(&bm, 1);
     assert(sheng_battmgr_next(&bm, pkt) == SHENG_BATTMGR_REQUEST_BYTES);
-    /* opcode = 0x51 (OP_BOARD_SET), prop = 0x5b (XM_PROP_SMART_CHG), val = (80<<16)|0x03 */
-    assert(pkt[8] == SHENG_BATTMGR_OP_BOARD_SET);
-    assert(pkt[16] == SHENG_BATTMGR_SMART_CHG);
-    assert(pkt[20] == SHENG_SMART_CHG_NAV_ENABLE && pkt[22] == 80u);
+    assert(pkt[8] != SHENG_BATTMGR_OP_BOARD_SET || pkt[16] != 0x5b);
 
     puts("PASS: yudi_thermal_battery_host_test (all 4 suites verified)");
     return 0;

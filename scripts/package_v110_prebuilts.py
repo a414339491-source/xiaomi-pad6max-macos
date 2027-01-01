@@ -14,12 +14,13 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRATCH = Path("/Users/apple/.gemini/antigravity/scratch")
+SCRATCH = REPO_ROOT.parent
 RC3 = SCRATCH / "assets/flashable-26C5035r/v1.1.0-rc3-turnip"
 V102_DIR = SCRATCH / "yudi-oneclick-release/github-v1.0.2"
 DEFAULT_OUT = SCRATCH / "yudi-oneclick-release/github-v1.1.0"
@@ -239,9 +240,21 @@ def main() -> int:
         u_stage.mkdir()
         with tarfile.open(v102_userland, "r:gz") as tf:
             tf.extractall(u_stage)
-        # Upgrade YudiStats.app v4.0, 16K ShengAudio.driver, yudi-sleepd + plist
+        # Upgrade YudiStats.app (16K-signed + Aqua LaunchAgent), 16K ShengAudio.driver, yudi-sleepd + plist
         shutil.rmtree(u_stage / "YudiStats.app", ignore_errors=True)
-        shutil.copytree(yudi_stats, u_stage / "YudiStats.app")
+        shutil.rmtree(u_stage / "Applications/YudiStats.app", ignore_errors=True)
+        if (yudi_stats / "Contents/MacOS/YudiStats").is_file():
+            (u_stage / "Applications").mkdir(parents=True, exist_ok=True)
+            shutil.copytree(yudi_stats, u_stage / "Applications/YudiStats.app")
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from build_yudi_stats import build_launch_agent_plist
+        (u_stage / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
+        (u_stage / "Library/LaunchAgents/com.yudi.stats.plist").write_bytes(build_launch_agent_plist())
+        bio_bin = RC3 / "xnu-unpacked/yudi-biometricd"
+        if bio_bin.is_file():
+            (u_stage / "libexec").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bio_bin, u_stage / "libexec/biometrickitd")
+            os.chmod(u_stage / "libexec/biometrickitd", 0o755)
         shutil.rmtree(u_stage / "audio-hal", ignore_errors=True)
         shutil.copytree(sheng_audio, u_stage / "audio-hal")
         shutil.copy2(sleepd_bin, u_stage / "yudi-sleepd")
@@ -258,8 +271,6 @@ def main() -> int:
         # Add open-source 16K BlueTool (from QcaBluetooth/userland/BlueTool.c; NEVER Apple bluetoothd!)
         bt_addon = RC3 / "turnip-ramtest/desktop-addon-rc3-turnip-sw.bin"
         assert bt_addon.is_file(), f"Missing {bt_addon}"
-        import sys
-        sys.path.insert(0, str(SCRATCH / "yudi-port-lab/scripts"))
         from build_yudi_v15_addon import read_addon
         for ename, mode, body in read_addon(bt_addon):
             if ename in ("sbin/BlueTool", "sbin/QcaBluetooth.runtime"):

@@ -400,43 +400,117 @@ IRIS_SESSION_VPU2_REPLS = [
         '    return r;\n'
         '}',
     ),
+    # SM8475 Iris2 decode ceiling is 4096x4096 at 60 fps. The SM8550 8K
+    # macroblock budget would size bitstream buffers past VPU 2.0.
+    (
+        '    q.max_mbpf = (8192 * 4352) / 256;',
+        '    q.max_mbpf = (4096 * 4096) / 256;',
+    ),
+    (
+        '    s->frame_rate = 30;\n'
+        '    s->operating_rate = 30;',
+        '    s->frame_rate = encoder ? 30 : 60;\n'
+        '    s->operating_rate = encoder ? 30 : 60;',
+    ),
+]
+
+IRIS_BUFFERS_VPU2_REPLS = [
+    (
+        '    v->caps.max_frame_width = 8192;   /* platform_inst_cap_sm8550 */\n'
+        '    v->caps.max_frame_height = 8192;',
+        '    v->caps.max_frame_width = 4096;   /* SM8475 Iris2 / VPU 2.0 */\n'
+        '    v->caps.max_frame_height = 4096;',
+    ),
+    # The +768 persist pad is for vpu30_4v. SM8475 ships vpu20_4v.
+    (
+        '    if (!q->encoder && q->codec == QcomIrisCodecHevc && type == QcomIrisBufPersist) size = ALIGN(size + NUM_HW_PIC_BUF * 768, DMA_ALIGNMENT);',
+        '    /* SM8475 vpu20_4v uses the pinned persist size; the VPU3 768-byte pad is omitted. */',
+    ),
 ]
 
 # Count hardware callbacks, independently of VT's advertised acceleration
 # flag and the shared iris_media_stats (which also counts encoder buffers).
 IRIS_MEDIA_VPU2_REPLS = [
     (
+        'constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352;   /* platform_inst_cap_sm8550 */',
+        'constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 4096, MaxHeight = 4096;   /* SM8475 Iris2 */',
+    ),
+    (
         'extern "C" { extern volatile uint32_t iris_media_stats[14]; }',
         'extern "C" {\n'
         'extern volatile uint32_t iris_media_stats[14];\n'
         'uint32_t yudi_h264_ok, yudi_h264_err, yudi_h264_sessions, yudi_h264_active;\n'
+        'uint32_t yudi_hevc_ok, yudi_hevc_err, yudi_hevc_sessions, yudi_hevc_active;\n'
+        'uint32_t yudi_vp9_ok, yudi_vp9_err, yudi_vp9_sessions, yudi_vp9_active;\n'
         '}',
+    ),
+    (
+        '    iris_media_stats[4] = iris_media_stats[4] + 1;\n'
+        '    iris_media_stats[5] = error;\n'
+        '    m->failed = true;',
+        '    iris_media_stats[4] = iris_media_stats[4] + 1;\n'
+        '    iris_media_stats[5] = error;\n'
+        '    if (!is->encoder) {\n'
+        '        if (is->codec == QcomIrisCodecH264) __atomic_fetch_add(&yudi_h264_err, 1u, __ATOMIC_RELAXED);\n'
+        '        else if (is->codec == QcomIrisCodecHevc) __atomic_fetch_add(&yudi_hevc_err, 1u, __ATOMIC_RELAXED);\n'
+        '        else if (is->codec == QcomIrisCodecVp9) __atomic_fetch_add(&yudi_vp9_err, 1u, __ATOMIC_RELAXED);\n'
+        '    }\n'
+        '    m->failed = true;',
     ),
     (
         '    if (qcom_iris_session_open(&m->iris)) return Eio;\n'
         '    m->opened = true;',
         '    if (qcom_iris_session_open(&m->iris)) return Eio;\n'
         '    m->opened = true;\n'
-        '    if (!m->iris.encoder && m->iris.codec == QcomIrisCodecH264) {\n'
-        '        __atomic_fetch_add(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
-        '        __atomic_fetch_add(&yudi_h264_sessions, 1u, __ATOMIC_RELAXED);\n'
+        '    if (!m->iris.encoder) {\n'
+        '        m->iris.frame_rate = 60;\n'
+        '        m->iris.operating_rate = 60;\n'
+        '        if (m->iris.codec == QcomIrisCodecH264) {\n'
+        '            __atomic_fetch_add(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
+        '            __atomic_fetch_add(&yudi_h264_sessions, 1u, __ATOMIC_RELAXED);\n'
+        '        } else if (m->iris.codec == QcomIrisCodecHevc) {\n'
+        '            __atomic_fetch_add(&yudi_hevc_active, 1u, __ATOMIC_RELAXED);\n'
+        '            __atomic_fetch_add(&yudi_hevc_sessions, 1u, __ATOMIC_RELAXED);\n'
+        '        } else if (m->iris.codec == QcomIrisCodecVp9) {\n'
+        '            __atomic_fetch_add(&yudi_vp9_active, 1u, __ATOMIC_RELAXED);\n'
+        '            __atomic_fetch_add(&yudi_vp9_sessions, 1u, __ATOMIC_RELAXED);\n'
+        '        }\n'
         '    }',
     ),
     (
         '        qcom_iris_session_close(&m->iris);\n'
         '        m->opened = false;',
-        '        const bool avc = !m->iris.encoder && m->iris.codec == QcomIrisCodecH264;\n'
+        '        const enum qcom_iris_codec codec = m->iris.codec;\n'
+        '        const bool decoder = !m->iris.encoder;\n'
         '        qcom_iris_session_close(&m->iris);\n'
-        '        if (avc) __atomic_fetch_sub(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
+        '        if (decoder && codec == QcomIrisCodecH264) __atomic_fetch_sub(&yudi_h264_active, 1u, __ATOMIC_RELAXED);\n'
+        '        else if (decoder && codec == QcomIrisCodecHevc) __atomic_fetch_sub(&yudi_hevc_active, 1u, __ATOMIC_RELAXED);\n'
+        '        else if (decoder && codec == QcomIrisCodecVp9) __atomic_fetch_sub(&yudi_vp9_active, 1u, __ATOMIC_RELAXED);\n'
         '        m->opened = false;',
     ),
     (
         '    const uint32_t dataSize = noshowOnly ? 0 : f->data_size;',
         '    const uint32_t dataSize = noshowOnly ? 0 : f->data_size;\n'
-        '    if (!is->encoder && is->codec == QcomIrisCodecH264) {\n'
-        '        if (f->error) __atomic_fetch_add(&yudi_h264_err, 1u, __ATOMIC_RELAXED);\n'
-        '        else if (dataSize) __atomic_fetch_add(&yudi_h264_ok, 1u, __ATOMIC_RELAXED);\n'
+        '    if (!is->encoder) {\n'
+        '        uint32_t *ok = nullptr, *err = nullptr;\n'
+        '        if (is->codec == QcomIrisCodecH264) { ok = &yudi_h264_ok; err = &yudi_h264_err; }\n'
+        '        else if (is->codec == QcomIrisCodecHevc) { ok = &yudi_hevc_ok; err = &yudi_hevc_err; }\n'
+        '        else if (is->codec == QcomIrisCodecVp9) { ok = &yudi_vp9_ok; err = &yudi_vp9_err; }\n'
+        '        if (ok && err) {\n'
+        '            if (f->error) __atomic_fetch_add(err, 1u, __ATOMIC_RELAXED);\n'
+        '            else if (dataSize) __atomic_fetch_add(ok, 1u, __ATOMIC_RELAXED);\n'
+        '        }\n'
         '    }',
+    ),
+    (
+        '    else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;\n'
+        '    else return Einval;',
+        '    else if (f->pixelformat == FourccAv1) return Einval; /* SM8475 Iris2 has no AV1 decoder */\n'
+        '    else return Einval;',
+    ),
+    (
+        '    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9 && sizes[1] != FourccAv1) return Einval;',
+        '    if (sizes[1] != FourccH264 && sizes[1] != FourccHevc && sizes[1] != FourccVp9) return Einval;',
     ),
 ]
 
@@ -461,6 +535,12 @@ VTHOST_VPU2_REPLS = [
         '    }\n'
         '    return offered != 0;\n'
         '}',
+    ),
+    # 4K60 HEVC/VP9 DPB needs more in-flight pictures than the SM8550
+    # memory-saving default of 6. 12 stays inside MaxCaptureBuffers=32.
+    (
+        'constexpr unsigned CaptureInFlight = 6;',
+        'constexpr unsigned CaptureInFlight = 12; /* SM8475 4K60 DPB */',
     ),
 ]
 
@@ -521,6 +601,10 @@ def build_video_venus(
             actual = patched_core
         elif src.name == 'IrisSession.c':
             actual = patched_sess
+        elif src.name == 'IrisBuffers.c':
+            patched_buffers = video_out / 'IrisBuffers.c'
+            patched_buffers.write_text(apply_replacements(src.read_text(), IRIS_BUFFERS_VPU2_REPLS, 'IrisBuffers.c'))
+            actual = patched_buffers
         else:
             actual = src
         obj = c_out / (src.stem + '.o')

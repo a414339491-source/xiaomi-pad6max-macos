@@ -194,7 +194,41 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "    if(!task || !address || (address%GPU_CPU_PAGE_SIZE) || (bytes%GPU_CPU_PAGE_SIZE) || !sizeFits(bytes,bits) || address>UINT64_MAX-bytes)return kIOReturnBadArgument;",
         ),
     ],
+    "kernel/GpuDevice.h": [
+        (
+            "    GpuSurface *surfaces_=nullptr;",
+            "    GpuSurface *surfaces_=nullptr;\n"
+            "    // Under lock_, cache only the first matching node, never its mutable writer.\n"
+            "    struct SurfaceHint {const void *key;const GpuSurface *node;};\n"
+            "    SurfaceHint hints_[4]{};\n"
+            "    unsigned nextHint_=0;\n"
+            "    void clearHintsLocked() {for(auto &hint:hints_)hint={};}",
+        ),
+    ],
     "kernel/GpuResidency.cpp": [
+        (
+            "s->next=surfaces_;surfaces_=s;",
+            "s->next=surfaces_;surfaces_=s;clearHintsLocked();",
+        ),
+        (
+            "gone=s;*at=s->next;break;",
+            "gone=s;*at=s->next;clearHintsLocked();break;",
+        ),
+        (
+            "        const GpuSurface *s=surfaces_;\n"
+            "        while(s && s->surface!=surface && s->watch!=surface)s=s->next;",
+            "        const GpuSurface *s=nullptr;\n"
+            "        if(!deadline && surface)for(const auto &hint:hints_)\n"
+            "            if(hint.key==surface) {s=hint.node;break;}\n"
+            "        if(!s) {\n"
+            "            s=surfaces_;\n"
+            "            while(s && s->surface!=surface && s->watch!=surface)s=s->next;\n"
+            "            if(!deadline && surface && s) {\n"
+            "                hints_[nextHint_]={surface,s};\n"
+            "                nextHint_=(nextHint_+1)%(sizeof(hints_)/sizeof(hints_[0]));\n"
+            "            }\n"
+            "        }",
+        ),
         (
             "#include \"GpuDevice.h\"\n#include <IOKit/IOLib.h>",
             "#include \"GpuDevice.h\"\n#include <IOKit/IOLib.h>\n#ifndef GPU_HOST_TEST\n#include <mach/vm_param.h>\n#endif",

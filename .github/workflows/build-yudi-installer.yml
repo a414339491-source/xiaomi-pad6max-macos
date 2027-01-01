@@ -368,7 +368,7 @@ jobs:
           cp -a installer/backend/qca_bt_tools "$ROOT/opt/yudi/"
           chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
-          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/yudi_identity.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py scripts/pure_zstd.py scripts/yudi_start_image.py "$ROOT/opt/yudi/scripts/"
+          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/yudi_hidpi.py scripts/patch_yudi_adt.py scripts/yudi_identity.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py scripts/pure_zstd.py scripts/yudi_start_image.py "$ROOT/opt/yudi/scripts/"
           # Build & stage YudiStartStage (YDSTART1 ARM64 boot switcher)
           sh scripts/build_yudi_start_stage.sh "$ROOT/opt/yudi/start.bin"
           # Ensure cropped QR LVGL bitmap header exists
@@ -413,6 +413,8 @@ jobs:
           assert (root / "opt/yudi/scripts/yudi_start_image.py").is_file(), "Missing /opt/yudi/scripts/yudi_start_image.py"
           assert (root / "opt/yudi/scripts/pure_zstd.py").is_file(), "Missing /opt/yudi/scripts/pure_zstd.py"
           assert (root / "opt/yudi/qca_bt_tools/native_macos27.py").is_file(), "Missing qca_bt_tools/native_macos27.py"
+          assert (root / "opt/yudi/scripts/yudi_hidpi.py").is_file(), "Missing /opt/yudi/scripts/yudi_hidpi.py"
+          assert (root / "opt/yudi/scripts/build_yudi_v15_addon.py").is_file(), "Missing build_yudi_v15_addon.py"
           asm_txt = (root / "opt/yudi/yudi_assemble.py").read_text(encoding="utf-8")
           assert "<32sQQII32s40s" in asm_txt, "SHNGROOT v2 128-byte layout missing in yudi_assemble.py"
           assert "--vroot-key" in asm_txt, "VROOTKEY injection missing in yudi_assemble.py"

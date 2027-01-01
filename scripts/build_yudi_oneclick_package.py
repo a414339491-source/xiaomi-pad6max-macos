@@ -29,13 +29,13 @@ import time
 import zlib
 from pathlib import Path
 
-SCRATCH = Path("/Users/apple/.gemini/antigravity/scratch")
-REPO_DIR = SCRATCH / "yudi-port-lab"
+REPO_DIR = Path(__file__).resolve().parents[1]
+SCRATCH = REPO_DIR.parent
 LIMA_BIN = SCRATCH / "tools/lima/bin/limactl"
 DEFAULT_STAGE_DIR = SCRATCH / "assets/flashable-26C5035r/stage153-16k-daily-gold"
 DEFAULT_USERDATA_IMG = SCRATCH / "assets/flashable-26C5035r/userdata-root.img"
 DEFAULT_USERDATA_JSON = SCRATCH / "assets/flashable-26C5035r/userdata-root.json"
-DEFAULT_WIN_TOOLS = Path("/Users/apple/Downloads/yudi_os40666/bin/Windows")
+DEFAULT_WIN_TOOLS = Path.home() / "Downloads/yudi_os40666/bin/Windows"
 DEFAULT_MAC_TOOLS = SCRATCH / "tools/pt35/platform-tools"
 DEFAULT_OUT_ROOT = SCRATCH / "yudi-oneclick-release"
 

@@ -262,11 +262,17 @@ jobs:
             UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/.cache/fakeroot
             UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.YUDI_OUT_SUBDIR }}/tree/build/xnu
 
-      - name: Smoke-build yudi-biometricd and stage yudi device definition
+      - name: Smoke-build yudi-biometricd + YudiStats.app and stage yudi device definition
         run: |
           set -euo pipefail
           UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 yudi-port-lab/scripts/build-yudi-fingerprint-app.py /tmp/yudi-biometricd-ci
           rm -rf /tmp/yudi-biometricd-ci
+          UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 yudi-port-lab/scripts/build_yudi_stats.py --out-dir /tmp/yudi-stats-ci --page-size "$YUDI_HAL_PAGESIZE"
+          rm -rf /tmp/yudi-stats-ci
+          ADRENO740_DIR="$PWD/UniXNU/drivers/Adreno740" python3 -m unittest -v \
+            yudi-port-lab/tests/test_yudi_native_watch.py \
+            yudi-port-lab/tests/test_yudi_retire_ring.py \
+            yudi-port-lab/tests/test_yudi_retire_progress.py
           python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD" --page-size "$YUDI_PAGE_MODE" --turnip-dir "$PWD/TurnipMetal"
 
           XNU_CFG_STAMP_FILE="UniXNU/out/.yudi_xnu_cfg_stamp_${YUDI_OUT_SUBDIR}"

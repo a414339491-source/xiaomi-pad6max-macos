@@ -317,6 +317,7 @@ struct FpRuntime {
     YudiFpFtsStore fts;
     AcmMatchSlot acm;
     FpAcmApi acmApi;
+    uint32_t acmApiReady;
     uint32_t bioUnlocked;
     uint64_t bioUnlockedMs;
     uint8_t credCbor[YUDI_FP_CRED_CBOR_BYTES];
@@ -1441,7 +1442,7 @@ uint64_t yudi_fp_acm_transport_bits(void) {
 
 bool yudi_fp_resolve_acm_api(FpRuntime *rt) {
     if (!rt) return false;
-    if (rt->acmApi.contextCreateWithExternalForm) return true;
+    if (__atomic_load_n(&rt->acmApiReady, __ATOMIC_ACQUIRE) != 0u) return true;
     OSKextLoadedKextSummaryHeader *summaries = gLoadedKextSummaries;
     if (!summaries) {
         IOLog("[yudi-fp] ACM kext summaries unavailable\n");
@@ -1486,7 +1487,13 @@ bool yudi_fp_resolve_acm_api(FpRuntime *rt) {
         }
         *entry.slot = addr;
     }
-    rt->acmApi = api;
+    IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockLock(lock);
+    if (__atomic_load_n(&rt->acmApiReady, __ATOMIC_RELAXED) == 0u) {
+        rt->acmApi = api;
+        __atomic_store_n(&rt->acmApiReady, 1u, __ATOMIC_RELEASE);
+    }
+    if (lock) IOLockUnlock(lock);
     return true;
 }
 
@@ -1760,16 +1767,18 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (!lock) return ENXIO;
         IOLockLock(lock);
-        if (!gFp.rt || !gFp.state.ta_ready) {
-            IOLockUnlock(lock);
-            return ENODEV;
-        }
-        gFp.rt->bioUnlocked = 1u;
-        gFp.rt->bioUnlockedMs = nowMs();
+        const bool ready = (gFp.rt != nullptr && gFp.state.ta_ready != 0u);
         IOLockUnlock(lock);
+        if (!ready) return ENODEV;
         /* Call AKS BioUnlock outside gFp.cmdLock (prevents lock inversion). */
         if (!&native_aks_bio_unlocked) return ENOTSUP;
         if (native_aks_bio_unlocked() != 0) return EPERM;
+        IOLockLock(lock);
+        if (gFp.rt) {
+            gFp.rt->bioUnlocked = 1u;
+            gFp.rt->bioUnlockedMs = nowMs();
+        }
+        IOLockUnlock(lock);
         if (&yudi_aks_screen_locked) {
             __atomic_store_n(&yudi_aks_screen_locked, 0u, __ATOMIC_RELEASE);
         }

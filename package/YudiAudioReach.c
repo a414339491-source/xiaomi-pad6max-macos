@@ -211,20 +211,31 @@ static void frame_size_factor(W *w, uint32_t iid)
     param_end(w, at);
 }
 
+int yar_playback_format_ok(const YArFormat *f)
+{
+    return f && f->rate == 48000u && f->bits == 16u && f->channels == 2u;
+}
+
 static void channel_map(W *w, unsigned channels) {
+    if (channels == 2u) {
+        put8(w, YAR_PCM_CHANNEL_L);
+        put8(w, YAR_PCM_CHANNEL_R);
+        return;
+    }
     for (unsigned i = 0; i < channels; ++i) put8(w, i + 1);
 }
 
 uint32_t yar_config_speaker_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                                    const YArFormat *f, uint32_t sd_line)
 {
+    if (!yar_playback_format_ok(f) || (sd_line != 1u && sd_line != 2u)) return 0;
     W w;
     begin(&w, out, cap, port, YAR_APM_IID, token, YAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, YAR_IID_SPEAKER_I2S, PARAM_I2S_INTF);
     put32(&w, LPAIF_MAIN);
     put32(&w, I2S_TERTIARY);
-    put16(&w, sd_line ? sd_line : 2u); /* 1=SD0, 2=SD1 */
+    put16(&w, sd_line); /* 1=SD0, 2=SD1 (yudi tert dout) */
     put16(&w, WS_INTERNAL);
     param_end(&w, at);
     hw_ep_mf(&w, YAR_IID_SPEAKER_I2S, f);
@@ -266,6 +277,7 @@ static void pcm_output(W *w, uint32_t iid, const YArFormat *f, uint32_t interlea
 
 uint32_t yar_config_playback_stream(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const YArFormat *f)
 {
+    if (!yar_playback_format_ok(f)) return 0;
     W w;
     begin(&w, out, cap, port, YAR_APM_IID, token, YAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
@@ -288,6 +300,7 @@ uint32_t yar_config_capture_stream(uint8_t *out, uint32_t cap, uint32_t port, ui
 
 uint32_t yar_config_playback_shmem(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token, const YArFormat *f)
 {
+    if (!yar_playback_format_ok(f)) return 0;
     W w;
     begin(&w, out, cap, port, YAR_IID_PLAY_SHMEM, token, YAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);

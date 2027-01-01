@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// YudiStatsV3 — Xiaomi Pad 6 Max 14 (SM8475 yudi) macOS 27.3 Menubar Telemetry & Control Center.
+// Popover layout & visibleFrame clamping adapted from PR #20 (Co-authored-by: 493Arceus).
 import SwiftUI
 import AppKit
 import CoreWLAN
@@ -15,7 +18,25 @@ struct MenuBarSnapshot: Equatable {
     let downText: String
 }
 
-// MARK: - Live Telemetry Model (v3.7: Fixed-Width Stacked MenuBar + SLPI ALS/Gravity + ultra-low idle CPU)
+enum PopoverLayout {
+    static let width: CGFloat = 344
+
+    static func contentHeight(showDetails: Bool, screen: NSScreen? = NSScreen.main) -> CGFloat {
+        let visibleHeight = screen?.visibleFrame.height ?? 766
+        let maxHeight = max(360, visibleHeight - 48)
+        let naturalHeight: CGFloat = showDetails ? 820 : 640
+        return min(naturalHeight, maxHeight)
+    }
+}
+
+struct HiDpiTier: Identifiable, Equatable {
+    let width: Int
+    let height: Int
+    let label: String
+    var id: String { "\(width)x\(height)" }
+}
+
+// MARK: - Live Telemetry Model (v4.1: PR #20 Layout + ShengBattery/XiaomiChargeStats + Iris2 VPU + 5-Tier HiDPI)
 
 final class SystemStatsModel: ObservableObject {
     var cpuPercent: Double = 0
@@ -64,6 +85,18 @@ final class SystemStatsModel: ObservableObject {
     var adapterAmps: Double = 0
     var adapterMaxWatts: Double = 0
     var adapterLiveWatts: Double = 0
+    var chargeFccMa: Int = 0
+    var chargeIclMa: Int = 0
+    var chargeThermalLevel: Int = -1
+    var chargeThermalLevelMax: Int = 0
+    var chargePdVerified: Bool = false
+    var chargeGaugeVerified: Bool = false
+    var chargeAdapterVerified: Bool = false
+    var chargeCp1Ok: Bool = false
+    var chargeCp2Ok: Bool = false
+    var chargeCp1Ma: Int = 0
+    var chargeCp2Ma: Int = 0
+    var smartChgSupported: Bool = false
     var chargeLimitPct: Int = 100
     var chargeBypass: Bool = false
     var chargeControlAvailable: Bool = false
@@ -74,9 +107,31 @@ final class SystemStatsModel: ObservableObject {
     var heatLimitGpuPm: Int = 1000
     var heatLimitActive: Bool = false
     var keyboardAttached: Bool = false
-    var updateStatusText: String = ""
-    var updateReleaseURL: String = ""
     var isCheckingUpdate: Bool = false
+
+    // Iris2 VPU 2.0 video decode counters (kern.yudi_video)
+    var videoVpuReady: Bool = false
+    var videoH264Ok: Int = 0
+    var videoHevcOk: Int = 0
+    var videoVp9Ok: Int = 0
+    var videoActiveSessions: Int = 0
+
+    // Display brightness & 5-tier 16:10 HiDPI @ 120 Hz state
+    var displayBrightness: Double = 0.65
+    var displayLogicalWidth: Int = 1440
+    var displayLogicalHeight: Int = 900
+    var displayPixelWidth: Int = 2880
+    var displayPixelHeight: Int = 1800
+    var displayIsHiDPI: Bool = true
+    var displayVsyncHz: Int = 120
+    var dpuUbwcActive: Bool = false
+    let hidpiTiers: [HiDpiTier] = [
+        HiDpiTier(width: 1024, height: 640, label: "1024"),
+        HiDpiTier(width: 1280, height: 800, label: "1280"),
+        HiDpiTier(width: 1440, height: 900, label: "1440"),
+        HiDpiTier(width: 1680, height: 1050, label: "1680"),
+        HiDpiTier(width: 1920, height: 1200, label: "1920"),
+    ]
 
     // System-level OTA & Dual-Boot Startup Disk state
     var showOtaSection: Bool = true
@@ -94,7 +149,7 @@ final class SystemStatsModel: ObservableObject {
     var kernelRelease: String = "25.5.0"
     var cpuBrand: String = "Snapdragon 8+ Gen 1 · 8 核"
     var gpuModel: String = "Adreno 730 · NativeMetal"
-    var displayInfo: String = "2880×1800 · 120 Hz"
+    var displayInfo: String = "1440×900 @2x (2880×1800) · 120 Hz"
 
     // SLPI physical sensors (ams TCS3701 ALS + BMI3x0 3-axis Accelerometer via ArmDTPlatform IORegistry)
     var slpiStage: Int = 0
@@ -109,9 +164,10 @@ final class SystemStatsModel: ObservableObject {
     var autoBrightness: Bool = false
     var displayAngle: Int = 0
     var keepAwake: Bool = false
-    var mouseNaturalScroll: Bool = true
-    var trackpadNaturalScroll: Bool = true
+    var naturalScroll: Bool = true
     var showDetails: Bool = true
+    var popoverHeight: CGFloat = PopoverLayout.contentHeight(showDetails: true)
+    var onPopoverHeightChange: ((CGFloat) -> Void)?
 
     var isPopoverVisible: Bool = false {
         didSet {
@@ -184,8 +240,7 @@ final class SystemStatsModel: ObservableObject {
         self.autoRotate = FileManager.default.fileExists(atPath: rotateFlagPath)
         self.autoBrightness = FileManager.default.fileExists(atPath: brightFlagPath)
         let scrollDef = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.swipescrolldirection"] as? Bool ?? true
-        self.mouseNaturalScroll = scrollDef
-        self.trackpadNaturalScroll = scrollDef
+        self.naturalScroll = scrollDef
         if let relData = try? Data(contentsOf: URL(fileURLWithPath: "/private/var/ngpu/etc/yudi-release.json")),
            let obj = try? JSONSerialization.jsonObject(with: relData) as? [String: Any],
            let v = obj["version"] as? String, !v.isEmpty {
@@ -273,12 +328,41 @@ final class SystemStatsModel: ObservableObject {
         return fn(CGMainDisplayID(), &v) == 0 ? Double(v) : nil
     }
 
-    private func writeDisplayBrightness(_ value: Double) {
+    private func writeDisplayBrightness(_ value: Double, floor: Double = 0.25) {
         Self.loadDisplayServices()
         guard let fn = Self.dsSetFn else { return }
-        // Never allow ALS to dim below 0.25 (KTZ8866 ~650 DBV, comfortably visible in a pitch-dark room)
-        let clamped = max(0.25, min(1.0, value))
+        // ALS floor >= 0.25 (KTZ8866 ~650 DBV); manual slider floor >= 0.15 so screen never goes pitch black
+        let clamped = max(floor, min(1.0, value))
         _ = fn(CGMainDisplayID(), Float(clamped))
+        displayBrightness = clamped
+    }
+
+    func setManualBrightness(_ value: Double) {
+        let clamped = max(0.15, min(1.0, value))
+        autoBrightPauseUntil = CFAbsoluteTimeGetCurrent() + 180.0
+        smoothedBrightness = clamped
+        lastAutoBrightness = clamped
+        writeDisplayBrightness(clamped, floor: 0.15)
+        notifyUI()
+    }
+
+    func selectHiDpiTier(_ tier: HiDpiTier) {
+        let did = CGMainDisplayID()
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(did, opts) as? [CGDisplayMode] else { return }
+        // Prefer exact 2x HiDPI match at highest refresh rate (120 Hz)
+        let matching = modes.filter { $0.width == tier.width && $0.height == tier.height }
+        let chosen = matching.sorted { a, b in
+            let aHi = a.pixelWidth >= a.width * 2 ? 1 : 0
+            let bHi = b.pixelWidth >= b.width * 2 ? 1 : 0
+            if aHi != bHi { return aHi > bHi }
+            return a.refreshRate > b.refreshRate
+        }.first
+        guard let targetMode = chosen else { return }
+        if CGDisplaySetDisplayMode(did, targetMode, nil) == .success {
+            sampleDisplayInfo()
+            notifyUI()
+        }
     }
 
     // Weber-Fechner perceptual curve in log10(lux + 1) space, calibrated to yudi's behind-glass
@@ -512,27 +596,20 @@ final class SystemStatsModel: ObservableObject {
         notifyUI()
     }
 
-    func toggleMouseScroll() {
-        mouseNaturalScroll.toggle()
+    func toggleNaturalScroll() {
+        naturalScroll.toggle()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        p.arguments = ["write", "-g", "com.apple.swipescrolldirection", "-bool", mouseNaturalScroll ? "true" : "false"]
-        try? p.run()
-        notifyUI()
-    }
-
-    func toggleTrackpadScroll() {
-        trackpadNaturalScroll.toggle()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        p.arguments = ["write", "com.apple.AppleMultitouchTrackpad", "TrackpadMomentumScroll", "-bool", trackpadNaturalScroll ? "true" : "false"]
+        p.arguments = ["write", "-g", "com.apple.swipescrolldirection", "-bool", naturalScroll ? "true" : "false"]
         try? p.run()
         notifyUI()
     }
 
     func toggleDetails() {
         showDetails.toggle()
+        popoverHeight = PopoverLayout.contentHeight(showDetails: showDetails)
         notifyUI()
+        onPopoverHeightChange?(popoverHeight)
     }
 
     private func runPrivilegedShell(_ command: String) {
@@ -576,7 +653,8 @@ final class SystemStatsModel: ObservableObject {
 
     func toggleLowPowerMode() {
         let next = !lowPowerMode
-        runPrivilegedShell("/usr/bin/pmset -a lowpowermode \(next ? 1 : 0)")
+        let modeVal = next ? 1 : 0
+        runPrivilegedShell("/usr/bin/pmset -a lowpowermode \(modeVal); /usr/sbin/sysctl -w kern.unixnu_power_mode=\(modeVal) >/dev/null 2>&1 || true")
     }
 
     func checkOtaManifest() {
@@ -652,44 +730,6 @@ final class SystemStatsModel: ObservableObject {
         runPrivilegedShell("/usr/bin/python3 /private/var/ngpu/sbin/yudi-ota set-next \(target) --reboot")
     }
 
-    func checkForUpdates() {
-        guard !isCheckingUpdate else { return }
-        isCheckingUpdate = true
-        updateStatusText = "正在检查更新..."
-        updateReleaseURL = ""
-        notifyUI()
-        guard let url = URL(string: "https://api.github.com/repos/a414339491-source/xiaomi-pad6max-macos/releases/latest") else {
-            isCheckingUpdate = false
-            updateStatusText = "检查失败"
-            notifyUI()
-            return
-        }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.setValue("YudiStats/4.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.isCheckingUpdate = false
-                guard err == nil, let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = obj["tag_name"] as? String else {
-                    self.updateStatusText = "检查失败（网络不可达）"
-                    self.notifyUI()
-                    return
-                }
-                let htmlUrl = obj["html_url"] as? String ?? "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases"
-                self.updateReleaseURL = htmlUrl
-                let currentTag = "v1.1.0"
-                if tag == currentTag {
-                    self.updateStatusText = "已是最新 (\(tag))"
-                } else {
-                    self.updateStatusText = "发现版本 \(tag) · 点击查看"
-                }
-                self.notifyUI()
-            }
-        }.resume()
-    }
-
     private func notifyUI() {
         if isPopoverVisible {
             objectWillChange.send()
@@ -712,6 +752,7 @@ final class SystemStatsModel: ObservableObject {
         if isPopoverVisible || forceFull {
             sampleUptime()
             sampleHardwareTelemetry()
+            sampleVideoTelemetry()
             if forceFull || (now - lastWifiTime) >= 6.0 {
                 sampleWifiInfo()
                 lastWifiTime = now
@@ -930,6 +971,16 @@ final class SystemStatsModel: ObservableObject {
             } else if line.hasPrefix("gpu ") {
                 if let m = intField("mhz="), m >= 0 { gpuFreqMHz = m }
                 if let b = intField("busy="), b >= 0 { gpuBusyPct = min(100, b) }
+                if let tp = intField("turnip=") {
+                    let base = gpuModel.components(separatedBy: " · ").first ?? "Adreno 730"
+                    gpuModel = "\(base) · \(tp != 0 ? "TurnipMetal" : "NativeMetal")"
+                }
+            } else if line.hasPrefix("pm ") || line.hasPrefix("display ") {
+                if let hz = intField("vsync_hz=") ?? intField("vsync="), hz >= 30 && hz <= 240 {
+                    displayVsyncHz = hz
+                }
+            } else if line.hasPrefix("dpu81 ") {
+                dpuUbwcActive = ((intField("ubwc_rdy=") ?? 0) != 0 && (intField("mode=") ?? 0) > 0)
             } else if line.hasPrefix("heat_limit ") {
                 let d1 = intField("d1=") ?? 1000
                 let d2 = intField("d2=") ?? 1000
@@ -957,6 +1008,31 @@ final class SystemStatsModel: ObservableObject {
         }
     }
 
+    private func sampleVideoTelemetry() {
+        var sz: Int = 0
+        guard sysctlbyname("kern.yudi_video", nil, &sz, nil, 0) == 0, sz > 1, sz <= 1024 else {
+            return
+        }
+        var buf = [CChar](repeating: 0, count: sz + 1)
+        guard sysctlbyname("kern.yudi_video", &buf, &sz, nil, 0) == 0 else {
+            return
+        }
+        let text = String(cString: buf)
+        func intField(_ prefix: String) -> Int? {
+            guard let r = text.range(of: prefix) else { return nil }
+            let tail = text[r.upperBound...]
+            let token = tail.prefix { $0 == "-" || ($0 >= "0" && $0 <= "9") }
+            return Int(token)
+        }
+        let vpu = intField("vpu=") ?? 0
+        let vt = intField("vt=") ?? 0
+        videoVpuReady = (vpu == 6 && vt == 2)
+        videoH264Ok = max(0, intField("h264_ok=") ?? 0)
+        videoHevcOk = max(0, intField("hevc_ok=") ?? 0)
+        videoVp9Ok = max(0, intField("vp9_ok=") ?? 0)
+        videoActiveSessions = max(0, (intField("h264_active=") ?? 0) + (intField("hevc_active=") ?? 0) + (intField("vp9_active=") ?? 0))
+    }
+
     private func sampleUptime() {
         var bt = timeval()
         var sz = MemoryLayout<timeval>.size
@@ -969,7 +1045,13 @@ final class SystemStatsModel: ObservableObject {
     }
 
     private func sampleBattery() {
-        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        var pmMode: Int32 = 0
+        var pmSz = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.unixnu_power_mode", &pmMode, &pmSz, nil, 0) == 0 {
+            lowPowerMode = (pmMode != 0) || ProcessInfo.processInfo.isLowPowerModeEnabled
+        } else {
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         var lim: Int32 = 0
         var limSz = MemoryLayout<Int32>.size
         if sysctlbyname("kern.yudi_charge_limit_pct", &lim, &limSz, nil, 0) == 0 {
@@ -982,19 +1064,25 @@ final class SystemStatsModel: ObservableObject {
             chargeControlAvailable = true
             chargeBypass = (bp != 0)
         }
-        guard let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [CFTypeRef],
-              let first = list.first,
-              let desc = IOPSGetPowerSourceDescription(snap, first)?.takeUnretainedValue() as? [String: Any] else {
-            return
+        if let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let list = IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [CFTypeRef],
+           let first = list.first,
+           let desc = IOPSGetPowerSourceDescription(snap, first)?.takeUnretainedValue() as? [String: Any] {
+            battPercent = desc[kIOPSCurrentCapacityKey as String] as? Int ?? battPercent
+            let state = desc[kIOPSPowerSourceStateKey as String] as? String ?? ""
+            battExternal = (state == kIOPSACPowerValue as String)
+            battCharging = desc[kIOPSIsChargingKey as String] as? Bool ?? false
         }
-        battPercent = desc[kIOPSCurrentCapacityKey as String] as? Int ?? 100
-        let state = desc[kIOPSPowerSourceStateKey as String] as? String ?? ""
-        battExternal = (state == kIOPSACPowerValue as String)
-        battCharging = desc[kIOPSIsChargingKey as String] as? Bool ?? false
 
-        let yudiSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("YudiBattery"))
-        let service = yudiSvc != 0 ? yudiSvc : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        // Match ShengBattery -> YudiBattery -> AppleSmartBattery -> IOPMPowerSource
+        var service: io_service_t = 0
+        for clsName in ["ShengBattery", "YudiBattery", "AppleSmartBattery", "IOPMPowerSource"] {
+            let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(clsName))
+            if s != 0 {
+                service = s
+                break
+            }
+        }
         if service != 0 {
             defer { IOObjectRelease(service) }
             func readSigned64(_ key: String) -> Int64? {
@@ -1008,8 +1096,9 @@ final class SystemStatsModel: ObservableObject {
             if let a = readSigned64("InstantAmperage") ?? readSigned64("Amperage") {
                 battAmps = Double(a) / 1000.0
             }
-            if let t = readSigned64("Temperature"), t > 0 {
-                battTempC = Double(t) / 100.0
+            if let t = readSigned64("Temperature"), (t >= -4000 && t <= 9000) || (t > 20000 && t < 38000) {
+                // Safe conversion: centi-Kelvin (>20000) fallback else signed 0.01 C (supports sub-zero C)
+                battTempC = t > 20000 ? (Double(t) - 27315.0) / 100.0 : Double(t) / 100.0
             }
             if let c = readSigned64("CycleCount"), c >= 0 {
                 battCycles = Int(c)
@@ -1018,6 +1107,8 @@ final class SystemStatsModel: ObservableObject {
             let designCap = readSigned64("DesignCapacity") ?? 0
             if nomCap > 0 && designCap > 0 {
                 battHealth = min(100, max(1, Int((Double(nomCap) * 100.0 / Double(designCap)).rounded())))
+            } else if let maxPct = readSigned64("MaximumCapacityPercent"), maxPct > 0 && maxPct <= 100 {
+                battHealth = Int(maxPct)
             }
             battCellWatts = battVolts * battAmps
 
@@ -1029,39 +1120,80 @@ final class SystemStatsModel: ObservableObject {
                 if let mv = (ad["AdapterVoltage"] as? NSNumber)?.int64Value, mv > 0 {
                     adapterVolts = Double(mv) / 1000.0
                 }
-                if let ma = (ad["Current"] as? NSNumber)?.int64Value, ma > 0 {
+                if let ma = ((ad["Amperage"] ?? ad["Current"]) as? NSNumber)?.int64Value, ma > 0 {
                     adapterAmps = Double(ma) / 1000.0
                 }
                 if let w = (ad["Watts"] as? NSNumber)?.int64Value, w > 0 {
-                    // SM8475 QTI battmgr publishes PowerMax in mW (e.g. 9890 mW = 9.9 W); AppleSmartBattery uses W
                     adapterMaxWatts = w > 250 ? (Double(w) / 1000.0) : Double(w)
                 }
                 adapterLiveWatts = adapterVolts * adapterAmps
+            }
+            if let xc = IORegistryEntryCreateCFProperty(service, "XiaomiChargeStats" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
+                func xcInt(_ k: String) -> Int? { (xc[k] as? NSNumber)?.intValue }
+                if let mv = xcInt("UsbMv"), mv > 0, adapterVolts < 0.1 {
+                    adapterVolts = Double(mv) / 1000.0
+                }
+                if let ma = xcInt("UsbMa"), ma > 0, adapterAmps < 0.05 {
+                    adapterAmps = Double(ma) / 1000.0
+                }
+                if adapterLiveWatts < 0.1 && adapterVolts > 0.1 && adapterAmps > 0.05 {
+                    adapterLiveWatts = adapterVolts * adapterAmps
+                }
+                if let aw = xcInt("AdapterWatts"), aw > 0 {
+                    adapterMaxWatts = max(adapterMaxWatts, Double(aw))
+                }
+                if let pmw = xcInt("PowerMaxW"), pmw > 0 {
+                    adapterMaxWatts = max(adapterMaxWatts, Double(pmw))
+                }
+                if let bpw = xcInt("BatteryPowerMw"), abs(bpw) > 0 {
+                    battCellWatts = Double(bpw) / 1000.0
+                }
+                chargeFccMa = max(0, xcInt("FccMa") ?? 0)
+                chargeIclMa = max(0, xcInt("InputLimitMa") ?? 0)
+                chargeThermalLevel = xcInt("ThermalLevel") ?? -1
+                chargeThermalLevelMax = max(0, xcInt("ThermalLevelMax") ?? 0)
+                chargePdVerified = (xcInt("PdVerified") ?? 0) > 0
+                chargeGaugeVerified = (xcInt("GaugeVerified") ?? 0) > 0
+                chargeAdapterVerified = (xcInt("AdapterVerified") ?? 0) > 0
+                chargeCp1Ok = (xcInt("Cp1Ok") ?? 0) > 0
+                chargeCp2Ok = (xcInt("Cp2Ok") ?? 0) > 0
+                chargeCp1Ma = max(0, xcInt("Cp1Ma") ?? 0)
+                chargeCp2Ma = max(0, xcInt("Cp2Ma") ?? 0)
+                smartChgSupported = (xcInt("SmartChgSupported") ?? 0) != 0
+                if let proto = xc["Protocol"] as? String, !proto.isEmpty {
+                    chargeProtocolText = proto
+                }
+                if let limVal = xcInt("ChargeLimitPct"), limVal >= 60 && limVal <= 100 {
+                    chargeLimitPct = limVal
+                }
+                if let bpVal = xcInt("ChargeBypass") {
+                    chargeBypass = (bpVal != 0)
+                }
+            } else {
+                smartChgSupported = false
             }
             if battExternal {
                 battWatts = adapterLiveWatts > 0.1 ? adapterLiveWatts : (adapterMaxWatts > 0.1 ? adapterMaxWatts : abs(battCellWatts))
             } else {
                 battWatts = abs(battCellWatts)
             }
-            if let xc = IORegistryEntryCreateCFProperty(service, "XiaomiChargeStats" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
-                if let proto = xc["Protocol"] as? String, !proto.isEmpty {
-                    chargeProtocolText = proto
-                }
-                if let limVal = (xc["ChargeLimitPct"] as? NSNumber)?.intValue, limVal >= 60 && limVal <= 100 {
-                    chargeLimitPct = limVal
-                }
-                if let bpVal = (xc["ChargeBypass"] as? NSNumber)?.boolValue {
-                    chargeBypass = bpVal
-                }
-            }
         }
     }
 
     private static func detectGpuModel() -> String {
+        var bootArgs = ""
+        var bsz: Int = 0
+        if sysctlbyname("kern.bootargs", nil, &bsz, nil, 0) == 0, bsz > 1, bsz <= 4096 {
+            var bbuf = [CChar](repeating: 0, count: bsz + 1)
+            if sysctlbyname("kern.bootargs", &bbuf, &bsz, nil, 0) == 0 {
+                bootArgs = String(cString: bbuf)
+            }
+        }
+        let backend = (bootArgs.contains("gpu-turnip=1") || bootArgs.contains("turnip=1")) ? "TurnipMetal" : "NativeMetal"
         let matching = IOServiceMatching("IOAccelerator")
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
-            return "Adreno 730 · NativeMetal"
+            return "Adreno 730 · \(backend)"
         }
         defer { IOObjectRelease(iter) }
         var svc = IOIteratorNext(iter)
@@ -1069,13 +1201,13 @@ final class SystemStatsModel: ObservableObject {
             defer { IOObjectRelease(svc); svc = IOIteratorNext(iter) }
             if let prop = IORegistryEntryCreateCFProperty(svc, "model" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
                 if let s = prop as? String, !s.isEmpty {
-                    return "\(s) · NativeMetal"
+                    return "\(s) · \(backend)"
                 } else if let d = prop as? Data, let s = String(data: d, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: "\0 \n")), !s.isEmpty {
-                    return "\(s) · NativeMetal"
+                    return "\(s) · \(backend)"
                 }
             }
         }
-        return "Adreno 730 · NativeMetal"
+        return "Adreno 730 · \(backend)"
     }
 
     private func sampleWifiInfo() {
@@ -1099,10 +1231,21 @@ final class SystemStatsModel: ObservableObject {
     private func sampleDisplayInfo() {
         let did = CGMainDisplayID()
         if let mode = CGDisplayCopyDisplayMode(did) {
-            let w = mode.pixelWidth
-            let h = mode.pixelHeight
-            let hz = mode.refreshRate > 1 ? Int(mode.refreshRate.rounded()) : 120
-            displayInfo = "\(w)×\(h) · \(hz) Hz"
+            displayLogicalWidth = mode.width
+            displayLogicalHeight = mode.height
+            displayPixelWidth = mode.pixelWidth
+            displayPixelHeight = mode.pixelHeight
+            displayIsHiDPI = (mode.pixelWidth >= mode.width * 2)
+            let modeHz = mode.refreshRate > 1 ? Int(mode.refreshRate.rounded()) : displayVsyncHz
+            let hz = displayVsyncHz >= 30 ? displayVsyncHz : modeHz
+            if displayIsHiDPI {
+                displayInfo = "\(mode.width)×\(mode.height) @2x (\(mode.pixelWidth)×\(mode.pixelHeight)) · \(hz) Hz"
+            } else {
+                displayInfo = "\(mode.pixelWidth)×\(mode.pixelHeight) · \(hz) Hz"
+            }
+        }
+        if let b = readDisplayBrightness(), b >= 0.05 {
+            displayBrightness = max(0.15, min(1.0, b))
         }
     }
 }
@@ -1153,8 +1296,8 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Text("Xiaomi Pad 6 Max 14")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("v4.0")
-                            .font(.system(size: 10, weight: .medium))
+                        Text("v\(model.otaLocalVersion)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .background(Color.primary.opacity(0.08))
                             .cornerRadius(4)
@@ -1164,7 +1307,7 @@ struct DashboardView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                Button(action: { model.checkForUpdates() }) {
+                Button(action: { model.checkOtaManifest() }) {
                     Image(systemName: model.isCheckingUpdate ? "hourglass" : "arrow.triangle.2.circlepath")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.secondary)
@@ -1173,7 +1316,7 @@ struct DashboardView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("检查 GitHub 新版本")
+                .help("检查系统 OTA 更新")
                 Button(action: { NSApp.terminate(nil) }) {
                     Image(systemName: "power")
                         .font(.system(size: 12, weight: .medium))
@@ -1187,33 +1330,8 @@ struct DashboardView: View {
             }
             .padding(.horizontal, 4)
 
-            if !model.updateStatusText.isEmpty {
-                Button(action: {
-                    if let url = URL(string: model.updateReleaseURL), !model.updateReleaseURL.isEmpty {
-                        NSWorkspace.shared.open(url)
-                    }
-                }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10))
-                            .foregroundColor(.blue)
-                        Text(model.updateStatusText)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        if !model.updateReleaseURL.isEmpty {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color.blue.opacity(0.10))
-                    .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-            }
-
+            ScrollView(.vertical, showsIndicators: true) {
+              VStack(spacing: 10) {
             // Row 1: CPU + RAM
             HStack(spacing: 8) {
                 // CPU Card
@@ -1342,17 +1460,24 @@ struct DashboardView: View {
                     .tint(.green)
                 Divider().opacity(0.4)
                 if model.battExternal && model.adapterVolts > 0.1 {
-                    statRow("外部输入", String(format: "%.2f V · %.2f A (上限 %.1fW)", model.adapterVolts, model.adapterAmps, max(model.adapterMaxWatts, model.adapterLiveWatts)))
+                    statRow("USB 输入", String(format: "%.2f V · %.2f A (上限 %.1fW)", model.adapterVolts, model.adapterAmps, max(model.adapterMaxWatts, model.adapterLiveWatts)))
                 }
                 statRow("电芯电压 / 电流", String(format: "%.2f V · %+.2f A (%+.1fW)", model.battVolts, model.battAmps, model.battCellWatts))
-                statRow("电池温度 / 机身", model.socTempC > 1.0
-                        ? String(format: "电池 %.1f°C · 机身 %.1f°C", model.battTempC, model.socTempC)
-                        : String(format: "电池 %.1f°C", model.battTempC))
+                if model.battExternal && (model.chargeFccMa > 0 || model.chargeIclMa > 0 || model.chargeThermalLevel >= 0) {
+                    let fccStr = model.chargeFccMa > 0 ? "\(model.chargeFccMa)mA" : "--"
+                    let iclStr = model.chargeIclMa > 0 ? "\(model.chargeIclMa)mA" : "--"
+                    let thStr = model.chargeThermalLevel >= 0 ? "L\(model.chargeThermalLevel)/\(max(model.chargeThermalLevelMax, 15))" : "--"
+                    statRow("FCC / ICL / 温控", "\(fccStr) · \(iclStr) · \(thStr)")
+                }
+                if model.battExternal && (model.chargePdVerified || model.chargeGaugeVerified || model.chargeAdapterVerified || model.chargeCp1Ok || model.chargeCp2Ok) {
+                    let authText = "PD:\(model.chargePdVerified ? "✓" : "-") 电芯:\(model.chargeGaugeVerified ? "✓" : "-") 适配器:\(model.chargeAdapterVerified ? "✓" : "-")"
+                    statRow("快充认证", authText)
+                }
                 statRow("电池健康", String(format: "健康 %d%% · 循环 %d 次", model.battHealth, model.battCycles))
                 if !model.chargeProtocolText.isEmpty {
                     statRow("快充协议", model.chargeProtocolText)
                 }
-                if model.chargeControlAvailable {
+                if model.smartChgSupported && model.chargeControlAvailable {
                     HStack(spacing: 5) {
                         Text("充电保护")
                             .font(.system(size: 10))
@@ -1370,6 +1495,69 @@ struct DashboardView: View {
             .background(Color.primary.opacity(0.045))
             .cornerRadius(12)
 
+            // Row 3.5: 4-Zone Thermal & Display Control (Brightness + 5-Tier 16:10 HiDPI @ 120 Hz)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("温度与显示", systemImage: "thermometer.medium")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Spacer()
+                    if model.heatLimitActive || model.chargeThermalLevel > 0 {
+                        Text(model.heatLimitActive ? "温控限频中" : "快充温控 L\(model.chargeThermalLevel)")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14))
+                            .cornerRadius(4)
+                    }
+                }
+                HStack(spacing: 6) {
+                    thermalBadge("CPU", model.cpuTempC, warn: 60, hot: 78)
+                    thermalBadge("GPU", model.gpuTempC, warn: 60, hot: 78)
+                    thermalBadge("SoC", model.socTempC, warn: 50, hot: 65)
+                    thermalBadge("电池", model.battTempC, warn: 38, hot: 43)
+                }
+                Divider().opacity(0.4)
+                statRow("屏幕", "\(model.displayInfo) · \(model.dpuUbwcActive ? "DPU 8.1 UBWC" : "DPU 8.1")")
+                HStack(spacing: 6) {
+                    Image(systemName: "sun.min")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { model.displayBrightness },
+                            set: { model.setManualBrightness($0) }
+                        ),
+                        in: 0.15...1.0
+                    )
+                    .controlSize(.mini)
+                    Text("\(Int((model.displayBrightness * 100.0).rounded()))%")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .frame(width: 32, alignment: .trailing)
+                }
+                HStack(spacing: 4) {
+                    Text("HiDPI")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    ForEach(model.hidpiTiers) { tier in
+                        let active = (model.displayLogicalWidth == tier.width && model.displayLogicalHeight == tier.height)
+                        Button(action: { model.selectHiDpiTier(tier) }) {
+                            Text(tier.label)
+                                .font(.system(size: 9.5, weight: active ? .semibold : .medium, design: .monospaced))
+                                .foregroundColor(active ? .white : .primary)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(active ? Color.blue : Color.primary.opacity(0.08))
+                                .cornerRadius(5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.045))
+            .cornerRadius(12)
+
             // Row 4: Hardware & System (collapsible)
             if model.showDetails {
                 VStack(alignment: .leading, spacing: 5) {
@@ -1379,64 +1567,37 @@ struct DashboardView: View {
                     statRow("处理器", model.cpuTempC > 1.0 ? String(format: "%@ · %.1f°C", model.cpuBrand, model.cpuTempC) : model.cpuBrand)
                     statRow("GPU", model.gpuTempC > 1.0
                             ? (model.gpuFreqMHz > 0
-                               ? String(format: "Adreno 730 · %d MHz · %.1f°C (%d%%)", model.gpuFreqMHz, model.gpuTempC, model.gpuBusyPct)
-                               : String(format: "Adreno 730 · %.1f°C · NativeMetal", model.gpuTempC))
+                               ? String(format: "%@ · %d MHz · %.1f°C (%d%%)", model.gpuModel, model.gpuFreqMHz, model.gpuTempC, model.gpuBusyPct)
+                               : String(format: "%@ · %.1f°C", model.gpuModel, model.gpuTempC))
                             : model.gpuModel)
-                    statRow("屏幕", "\(model.displayInfo) (\(model.displayAngle)°)")
+                    statRow("视频硬解", model.videoVpuReady
+                            ? "Iris2 · H264:\(model.videoH264Ok) HEVC:\(model.videoHevcOk) VP9:\(model.videoVp9Ok)"
+                            : "Iris2 VPU 2.0 待机")
+                    statRow("方向", "\(model.displayAngle)°")
                     if model.slpiStage >= 12 {
                         statRow("环境光", model.alsDisplayText)
                         statRow("重力", model.accelDisplayText)
                     }
                     statRow("存储", String(format: "%.1f / %.0f GB (%d%%)", model.diskUsedGB, model.diskTotalGB, model.diskPercent))
                     statRow("运行", model.uptimeText)
-                    if model.heatLimitActive || model.lowPowerMode {
-                        statRow("功耗温控", String(format: "%@ · M%d%% X2 %d%% GPU%d%%",
-                                model.lowPowerMode ? "低电量" : "85°C限频",
-                                model.heatLimitD1Pm / 10, model.heatLimitD2Pm / 10, model.heatLimitGpuPm / 10))
+                    Group {
+                        if model.heatLimitActive || model.lowPowerMode {
+                            statRow("功耗温控", String(format: "%@ · M%d%% X2 %d%% GPU%d%%",
+                                    model.lowPowerMode ? "低电量" : "85°C限频",
+                                    model.heatLimitD1Pm / 10, model.heatLimitD2Pm / 10, model.heatLimitGpuPm / 10))
+                        }
+                        if model.keyboardAttached {
+                            statRow("磁吸键盘", "已连接（自动旋转暂停）")
+                        }
+                        statRow("系统", "XNU \(model.kernelRelease) · 26C5035r")
                     }
-                    if model.keyboardAttached {
-                        statRow("磁吸键盘", "已连接（自动旋转暂停）")
-                    }
-                    statRow("系统", "XNU \(model.kernelRelease) · 26C5035r")
                 }
                 .padding(10)
                 .background(Color.primary.opacity(0.045))
                 .cornerRadius(12)
             }
 
-            Button(action: { model.toggleDetails() }) {
-                HStack(spacing: 4) {
-                    Image(systemName: model.showDetails ? "chevron.up" : "chevron.down")
-                    Text(model.showDetails ? "收起详细参数" : "展开详细参数")
-                }
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(.secondary)
-            }
-            .buttonStyle(.plain)
-
-            // Row 5: Control Center style circular toggles (no reboot buttons)
-            HStack(spacing: 8) {
-                quickToggle(icon: "rectangle.portrait.rotate",
-                            title: model.autoRotate ? "自动旋转" : (model.displayAngle == 0 ? "自动旋转" : "锁定 \(model.displayAngle)°"),
-                            active: model.autoRotate,
-                            action: model.toggleAutoRotate)
-                    .contextMenu {
-                        Button(model.autoRotate ? "关闭自动旋转" : "开启自动旋转") { model.toggleAutoRotate() }
-                        Divider()
-                        Button("锁定横屏 0°") { model.setDisplayAngle(0) }
-                        Button("锁定竖屏 90°") { model.setDisplayAngle(90) }
-                        Button("锁定倒置 180°") { model.setDisplayAngle(180) }
-                        Button("锁定竖屏 270°") { model.setDisplayAngle(270) }
-                    }
-                quickToggle(icon: "sun.max.fill", title: "自动亮度", active: model.autoBrightness, action: model.toggleAutoBrightness)
-                quickToggle(icon: "leaf.fill", title: "低电量", active: model.lowPowerMode, action: model.toggleLowPowerMode)
-                quickToggle(icon: "cup.and.saucer.fill", title: "保持唤醒", active: model.keepAwake, action: model.toggleKeepAwake)
-                quickToggle(icon: "computermouse", title: "鼠标反向", active: !model.mouseNaturalScroll, action: model.toggleMouseScroll)
-                quickToggle(icon: "hand.point.up.left", title: "触控板", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)
-            }
-            .padding(.vertical, 4)
-
-            // Row 6: Native macOS System Settings — 软件更新与启动磁盘
+            // Row 6: Native macOS System Settings — 软件更新与启动磁盘 (inside ScrollView so never clipped)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
@@ -1528,7 +1689,7 @@ struct DashboardView: View {
                 .background(Color.primary.opacity(0.05))
                 .cornerRadius(9)
 
-                Text("QQ 群：513350424 · 致谢 UniXNU / yzddmr6 / fangjiejiee / mccding / zus12873 / Droid-VM / CrossDarwin / a414339491-source")
+                Text("QQ 群：513350424 · 致谢 UniXNU / yzddmr6 / fangjiejiee / mccding / zus12873 / Droid-VM / CrossDarwin / a414339491-source / 493Arceus")
                     .font(.system(size: 8.5))
                     .foregroundColor(.secondary)
                     .lineLimit(2)
@@ -1536,9 +1697,60 @@ struct DashboardView: View {
             .padding(10)
             .background(Color.primary.opacity(0.04))
             .cornerRadius(12)
+              }
+            }
+            .frame(maxHeight: .infinity)
+
+            Button(action: { model.toggleDetails() }) {
+                HStack(spacing: 4) {
+                    Image(systemName: model.showDetails ? "chevron.up" : "chevron.down")
+                    Text(model.showDetails ? "收起详细参数" : "展开详细参数")
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+
+            // Row 5: Control Center style circular toggles (always reachable below ScrollView)
+            HStack(spacing: 8) {
+                quickToggle(icon: "rectangle.portrait.rotate",
+                            title: model.autoRotate ? "自动旋转" : (model.displayAngle == 0 ? "自动旋转" : "锁定 \(model.displayAngle)°"),
+                            active: model.autoRotate,
+                            action: model.toggleAutoRotate)
+                    .contextMenu {
+                        Button(model.autoRotate ? "关闭自动旋转" : "开启自动旋转") { model.toggleAutoRotate() }
+                        Divider()
+                        Button("锁定横屏 0°") { model.setDisplayAngle(0) }
+                        Button("锁定竖屏 90°") { model.setDisplayAngle(90) }
+                        Button("锁定倒置 180°") { model.setDisplayAngle(180) }
+                        Button("锁定竖屏 270°") { model.setDisplayAngle(270) }
+                    }
+                quickToggle(icon: "sun.max.fill", title: "自动亮度", active: model.autoBrightness, action: model.toggleAutoBrightness)
+                quickToggle(icon: "leaf.fill", title: "低电量", active: model.lowPowerMode, action: model.toggleLowPowerMode)
+                quickToggle(icon: "cup.and.saucer.fill", title: "保持唤醒", active: model.keepAwake, action: model.toggleKeepAwake)
+                quickToggle(icon: "computermouse", title: "自然滚动", active: model.naturalScroll, action: model.toggleNaturalScroll)
+            }
+            .padding(.vertical, 4)
         }
         .padding(12)
-        .frame(width: 344)
+        .frame(width: PopoverLayout.width, height: model.popoverHeight)
+    }
+
+    private func thermalBadge(_ label: String, _ temp: Double, warn: Double, hot: Double) -> some View {
+        let color: Color = temp <= 1.0 ? .secondary : (temp >= hot ? .red : (temp >= warn ? .orange : .green))
+        let valText = temp > 1.0 ? String(format: "%.1f°", temp) : "--"
+        return VStack(spacing: 2) {
+            Text(label)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundColor(.secondary)
+            Text(valText)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(color)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.10))
+        .cornerRadius(6)
     }
 
     private func startupDiskCell(id: String, title: String, icon: String) -> some View {
@@ -1580,6 +1792,7 @@ struct DashboardView: View {
             Text(k).font(.system(size: 10.5)).foregroundColor(.secondary)
             Spacer()
             Text(v).font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .lineLimit(1)
         }
     }
 
@@ -1680,8 +1893,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
+        popover.contentSize = NSSize(width: PopoverLayout.width, height: model.popoverHeight)
         popover.contentViewController = NSHostingController(rootView: DashboardView(model: model))
 
+        model.onPopoverHeightChange = { [weak self] height in
+            DispatchQueue.main.async {
+                self?.updatePopoverHeight(height)
+            }
+        }
         model.onStatusBarUpdate = { [weak self] snap in
             DispatchQueue.main.async {
                 self?.statusItem.button?.image = Self.renderMenuBarImage(snap)
@@ -1712,12 +1931,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.isPopoverVisible = false
     }
 
+    private func positionPopoverWindow() {
+        guard popover.isShown,
+              let win = popover.contentViewController?.view.window,
+              let btn = statusItem.button,
+              let btnWindow = btn.window else { return }
+        let screen = btnWindow.screen ?? NSScreen.main
+        guard let screen = screen else { return }
+        let visible = screen.visibleFrame
+        let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
+        win.layoutIfNeeded()
+        let outer = win.frame.size
+        let x = min(max(btnRect.midX - outer.width * 0.5, visible.minX + 8), visible.maxX - outer.width - 8)
+        let topY = min(btnRect.minY, visible.maxY + 4)
+        let y = max(visible.minY + 8, topY - outer.height)
+        win.setFrame(NSRect(x: x, y: y, width: outer.width, height: outer.height), display: true)
+    }
+
+    private func updatePopoverHeight(_ height: CGFloat) {
+        popover.contentSize = NSSize(width: PopoverLayout.width, height: height)
+        if popover.isShown {
+            positionPopoverWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.positionPopoverWindow()
+            }
+        }
+    }
+
     @objc private func togglePopover(_ sender: Any?) {
         guard let btn = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            model.popoverHeight = PopoverLayout.contentHeight(showDetails: model.showDetails)
+            popover.contentSize = NSSize(width: PopoverLayout.width, height: model.popoverHeight)
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            positionPopoverWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.positionPopoverWindow()
+            }
             popover.contentViewController?.view.window?.makeKey()
         }
     }

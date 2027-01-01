@@ -446,12 +446,14 @@ VSYNC_NEW = (
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
     '        native_legacy_vsync_observed(1,vsyncHz/idleDiv);\n'
     '        vsyncNext+=effInt;\n'
-    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
+    '        const bool missedTick=vsyncNext<=now;\n'
+    '        if(missedTick){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
     '        if(gopVsyncPll && idleDiv==1u && baseInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
     '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=baseInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
     '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%baseInt;\n'
     '            if(rem<=baseInt/2) {\n'
-    '                uint64_t step=rem/2;\n'
+    '                // After a software timer overrun, recover late phase within the existing slew cap.\n'
+    '                uint64_t step=(missedTick && measuredPeriod && !gopHwVblank)?rem:rem/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
     '                const uint64_t minNext=now+baseInt/2;\n'
     '                if(vsyncNext>minNext) {\n'
@@ -468,7 +470,7 @@ VSYNC_NEW = (
 )
 if VSYNC_OLD in nld_txt:
     nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
-require('const uint64_t effInt=baseInt*idleDiv;' in nld_txt,
+require(VSYNC_NEW in nld_txt,
         'NativeLegacyDisplay.cpp missing yudi measuredPeriod + idleDiv VSync lock')
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
@@ -634,9 +636,9 @@ if new_htotal not in nld_txt:
 # Stage 146 Native Retina HiDPI + Display P3 Wide Color Gamut (CSOT NT36532E 14.0" 2880x1800@120Hz):
 # - display-p3 (default 1; pass display-p3=0 to revert to legacy sRGB chromaticity)
 # - display-hidpi (default 1; pass display-hidpi=0 to revert to UNX/0x0001): advertises Apple built-in
-#   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e so stock macOS 27.3 SSV automatically
-#   loads DisplayProductID-a00e (5-tier 2.0x HiDPI @ 120Hz: 1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200)
-#   with zero sudo or userspace files; Touch ContainerID uses unique-chip-id and is unaffected.
+#   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e. WindowServer then loads the
+#   yudi /Library override DisplayProductID-a00e (16:10-only 5-tier 2.0x HiDPI @ 120Hz:
+#   1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200). Touch ContainerID uses unique-chip-id.
 # - display-rgb-scale (default 4; pass display-rgb-scale=1 to force GPU scaling into 1:1 2880x1800 UBWC)
 old_p3_attr = (
     '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
@@ -690,7 +692,48 @@ for old_s, new_s, lbl in (
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
         nld_txt = nld_txt.replace(old_s, new_s, 1)
 
+# 14.0" 16:10 panel: publish 301 x 188 mm so macOS treats the built-in as a native Retina display.
+old_image_cm = (
+    '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||\n'
+    '                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;'
+)
+new_image_cm = (
+    '                if(!putNumber(attributes,"MaxHorizontalImageSize",(width==2880&&height==1800)?30:(width*254ULL/pitch+50)/100) ||\n'
+    '                   !putNumber(attributes,"MaxVerticalImageSize",(width==2880&&height==1800)?19:(height*254ULL/pitch+50)/100))break;'
+)
+old_edid_mm = (
+    '        if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}'
+)
+new_edid_mm = (
+    '        if(width==2880 && height==1800){widthMm=301;heightMm=188;}\n'
+    '        else if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}'
+)
+old_edid_name = "        static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\\n',' ',' ',' ',' ',' ',' '};"
+new_edid_name = "        static const uint8_t name[18]={0,0,0,0xfc,0,'Y','u','d','i',' ','R','e','t','i','n','a','\\n',' '};"
+for old_s, new_s, lbl in (
+    (old_image_cm, new_image_cm, 'DisplayAttributes 14.0-inch 16:10 image size'),
+    (old_edid_mm, new_edid_mm, 'EDID 301x188 mm panel size'),
+    (old_edid_name, new_edid_name, 'EDID monitor name Yudi Retina'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
+
 # TurnipMetal display synchronization hooks (non-blocking waitSurface + IRQ-driven display wake when gpu-turnip=1)
+transfer_old = '        unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));'
+transfer_new = """        // Boot arguments are fixed. Concurrent first kicks may parse the same value.
+        static unsigned transferGate=0; // 0 unknown, 1 enabled, 2 disabled
+        unsigned enabled=__atomic_load_n(&transferGate,__ATOMIC_RELAXED);
+        if(!enabled) {
+            enabled=1;
+            PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+            enabled=enabled==1?1u:2u;
+            __atomic_store_n(&transferGate,enabled,__ATOMIC_RELAXED);
+        }"""
+if transfer_new not in nld_txt:
+    require(nld_txt.count(transfer_old)==1, 'Expected one legacy transfer gate')
+    nld_txt=nld_txt.replace(transfer_old,transfer_new,1)
+
 turnip_decl_old = 'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));'
 turnip_decl_new = (
     'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
@@ -704,6 +747,25 @@ turnip_disarm_old = '            if(&native_adreno_disarm_display_watch)native_a
 turnip_disarm_new = (
     '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
     '            if(&yudi_turnip_disarm_display_wake)yudi_turnip_disarm_display_wake();'
+)
+# A queued IRQ callback can belong to the previous frame. Disarm the
+# current watch before rechecking the current request, just as on timeout.
+turnip_timeout_old = (
+    '        if(fromIrq) {\n'
+    '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '            fenceWatchArmed=false;\n'
+    '            if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;\n'
+    '        } else if(fenceWatchArmed) {\n'
+    '            fenceWatchArmed=false;\n'
+    + turnip_disarm_old
+)
+turnip_timeout_new = (
+    '        if(fromIrq) {\n'
+    '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '            disarmFenceWatch();\n'
+    '            if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;\n'
+    '        } else if(fenceWatchArmed) {\n'
+    '            disarmFenceWatch();'
 )
 turnip_reg_old = '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
 turnip_reg_new = (
@@ -721,7 +783,15 @@ turnip_wrote_new = (
     '            OSObject *tSurf=nullptr;\n'
     '            if(slot && slot->surface)tSurf=slot->surface;\n'
     '            else if(request)memcpy(&tSurf,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(tSurf));\n'
-    '            if(!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf)) {\n'
+    '            bool ready=!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf);\n'
+    '            const bool watch=!ready && gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake;\n'
+    '            if(watch) {\n'
+    '                fenceWatchArmed=true;\n'
+    '                yudi_turnip_arm_display_wake();\n'
+    '                // Completion may have raced the first probe before the IRQ watch was armed.\n'
+    '                ready=yudi_turnip_surface_ready(tSurf);\n'
+    '            }\n'
+    '            if(ready) {\n'
     '                disarmFenceWatch();\n'
     '                if(fenceTimer)fenceTimer->cancelTimeout();\n'
     '                traceGpuComplete=true;\n'
@@ -738,9 +808,7 @@ turnip_wrote_new = (
     '                fenceFor=nullptr;return true;\n'
     '            }\n'
     '            if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
-    '            if(gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake) {\n'
-    '                fenceWatchArmed=true;\n'
-    '                yudi_turnip_arm_display_wake();\n'
+    '            if(watch) {\n'
     '                fenceTimer->setTimeoutUS(8000);\n'
     '            } else {\n'
     '                fenceTimer->setTimeoutUS(200);\n'
@@ -749,9 +817,14 @@ turnip_wrote_new = (
     '        }\n'
     '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
 )
+# An older injected block also contains the CPU fallback anchor. Never nest two probes.
+if turnip_wrote_new not in nld_txt:
+    require("yudi_turnip_surface_ready(tSurf)" not in nld_txt,
+            "Stale TurnipMetal display hook: restage NativeLegacyDisplay.cpp from clean sources")
 for old_s, new_s, lbl in (
     (turnip_decl_old, turnip_decl_new, 'TurnipMetal display weak decls'),
     (turnip_disarm_old, turnip_disarm_new, 'TurnipMetal disarmFenceWatch'),
+    (turnip_timeout_old, turnip_timeout_new, 'TurnipMetal fence timeout cleanup'),
     (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
     (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
     (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
@@ -1880,6 +1953,7 @@ batt_objs = build_battery_fastcharge(
 # Track 3: SM8475 8x CS35L43 + 4x DMIC audio stack (YudiAudioProbe + ShengAudioService.late.o)
 AUDIO_OUT = OUT / 'yudi-audio'
 AUDIO_OUT.mkdir(parents=True, exist_ok=True)
+compile_c(KITS / 'YudiSpeakerRoute.c', AUDIO_OUT / 'YudiSpeakerRoute.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'YudiCs35l43.c', AUDIO_OUT / 'YudiCs35l43.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'YudiAudioReach.c', AUDIO_OUT / 'YudiAudioReach.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'ShengGpr.c', AUDIO_OUT / 'ShengGpr.o', extra=('-I', str(KITS)))
@@ -1995,7 +2069,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o', CF_OUT / 'YudiDpuVblank.o', CF_OUT / 'YudiDpu81Backend.o',
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', cdsp_svc_late, *adsp_c_objs,
      *batt_objs,
-     AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
+     AUDIO_OUT / 'YudiSpeakerRoute.o', AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
      *wifi_objs, *bt_objs, *cam_objs, *video_objs])
 
 sources = [

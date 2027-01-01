@@ -92,7 +92,7 @@ V110_KERNEL_ARGS = (
     "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 smp=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
     "gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 ci-mps=0 ca-triple-buffer=1 buttons=1 "
-    "platform-sleep=0 bluetooth=1 slpi=1 awdl=1"
+    "platform-sleep=0 bluetooth=1 slpi=1 awdl=1 fingerprint=1"
 )
 # Backwards-compatible alias for unit tests and callers
 STAGE153_KERNEL_ARGS = V110_KERNEL_ARGS
@@ -1839,7 +1839,12 @@ def collect_userland_addon_entries(
         cdh = extract_macho_cdhash(body)
         if cdh:
             owner_cdhashes.append(cdh)
-        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "etc/", "lib/", "libexec/", "sbin/")) or rstr in (
+        if rstr.startswith("YudiStats.app/"):
+            target_rel = "Applications/" + rstr
+            if target_rel not in seen_names:
+                addon_entries.append((target_rel, rel.stat().st_mode & 0o777, body))
+                seen_names.add(target_rel)
+        elif rstr.startswith(("Applications/", "GPUBundles/", "Library/", "bootshim/", "etc/", "lib/", "libexec/", "sbin/")) or rstr in (
             "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
@@ -1847,6 +1852,22 @@ def collect_userland_addon_entries(
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
                 seen_names.add(rstr)
+    # Whenever YudiStats.app is staged, guarantee its Aqua LaunchAgent plist is present for every-boot auto-start
+    if any(n.startswith("Applications/YudiStats.app/") for n in seen_names) and "Library/LaunchAgents/com.yudi.stats.plist" not in seen_names:
+        agent_plist = plistlib.dumps(
+            {
+                "Label": "com.yudi.stats",
+                "ProgramArguments": ["/Applications/YudiStats.app/Contents/MacOS/YudiStats"],
+                "RunAtLoad": True,
+                "LimitLoadToSessionType": "Aqua",
+                "KeepAlive": {"SuccessfulExit": False},
+                "ProcessType": "Interactive",
+                "ThrottleInterval": 5,
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        addon_entries.append(("Library/LaunchAgents/com.yudi.stats.plist", 0o644, agent_plist))
+        seen_names.add("Library/LaunchAgents/com.yudi.stats.plist")
     # Ensure in-macOS OTA CLI & release metadata are always present & stamped with target release_version
     if "sbin/yudi-ota" not in seen_names:
         ota_src = BUNDLED_OTA_CLI if BUNDLED_OTA_CLI.is_file() else (_REPO_ROOT / "tools" / "yudi-ota.py")
@@ -1861,7 +1882,7 @@ def collect_userland_addon_entries(
     addon_entries = [e for e in addon_entries if e[0] != "etc/yudi-release.json"]
     addon_entries.append(("etc/yudi-release.json", 0o644, rel_blob))
     seen_names.add("etc/yudi-release.json")
-    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
+    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a00e"
     if hidpi_rel not in seen_names:
         addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
     if "GPUBundles/NativeAdrenoMetal.publish" not in seen_names and "gpu-turnip=1" not in V110_KERNEL_ARGS.split():
