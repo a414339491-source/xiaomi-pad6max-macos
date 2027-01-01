@@ -262,7 +262,7 @@ def patch_retire_progress(submit: Path) -> None:
         uint32_t complete[2]={},verify[2]={};"""),
         ("            const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;",
          """            NativeAdrenoRingFence state=NativeAdrenoRingFenceArgument;
-            if(r && job.fence && job.fence<=complete[index]) {
+            if(r && job.fence<=complete[index] && job.fence) {
                 verify[index]=complete[index];
                 state=NativeAdrenoRingFenceComplete;
             } else if(r) {
