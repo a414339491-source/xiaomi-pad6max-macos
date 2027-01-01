@@ -142,6 +142,11 @@ jobs:
           printf '\n// yudi: pinned GopFramebuffer 526b52c\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
           pin UniXNU/drivers/Adreno740 9bf9160
           pin UniXNU-sheng 632d260efe314b07a481d260367b4d4984a2c4b2
+          for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth; do
+            retry git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
+            test "$(git -C "UniXNU-sheng/$sm" rev-parse HEAD)" = "$(git -C UniXNU-sheng rev-parse "HEAD:$sm")"
+          done
+          test -s UniXNU-sheng/drivers/Ath12kWifi/include/nw_abi.h
           pin .cache-qcom-camera e84684dd850a3c9e4bd5dd3c1ed680af861c92af
           pin .cache-qcom-iris 3944d59
           pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
