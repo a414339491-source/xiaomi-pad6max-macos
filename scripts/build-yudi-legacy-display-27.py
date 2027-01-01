@@ -446,12 +446,14 @@ VSYNC_NEW = (
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
     '        native_legacy_vsync_observed(1,vsyncHz/idleDiv);\n'
     '        vsyncNext+=effInt;\n'
-    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
+    '        const bool missedTick=vsyncNext<=now;\n'
+    '        if(missedTick){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
     '        if(gopVsyncPll && idleDiv==1u && baseInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
     '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=baseInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
     '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%baseInt;\n'
     '            if(rem<=baseInt/2) {\n'
-    '                uint64_t step=rem/2;\n'
+    '                // After a software timer overrun, recover late phase within the existing slew cap.\n'
+    '                uint64_t step=(missedTick && measuredPeriod && !gopHwVblank)?rem:rem/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
     '                const uint64_t minNext=now+baseInt/2;\n'
     '                if(vsyncNext>minNext) {\n'
@@ -468,7 +470,7 @@ VSYNC_NEW = (
 )
 if VSYNC_OLD in nld_txt:
     nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
-require('const uint64_t effInt=baseInt*idleDiv;' in nld_txt,
+require(VSYNC_NEW in nld_txt,
         'NativeLegacyDisplay.cpp missing yudi measuredPeriod + idleDiv VSync lock')
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
