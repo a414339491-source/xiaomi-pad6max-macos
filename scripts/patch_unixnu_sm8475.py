@@ -289,12 +289,43 @@ def patch_retire_progress(submit: Path) -> None:
     submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
 
 
+def patch_retire_blocked(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    scan = "for(const auto &job:jobs_)if(job.active && job.retiring)ring_blocked[job.ring<2?job.ring:0]=true;"
+    check = "            if(ring_blocked[rg]) {visited_blocked=true;continue;}"
+    init = "    bool ring_blocked[2]={false,false};\n    " + scan
+    lazy = """    // An unchecked ring takes the slow path once, only when a fence completes.
+    enum : uint8_t { Unchecked=2 };
+    uint8_t ring_blocked[2]={Unchecked,Unchecked};"""
+    guard = """            if(ring_blocked[rg]) {
+                if(ring_blocked[rg]==Unchecked) {
+                    ring_blocked[0]=ring_blocked[1]=0;
+                    for(const auto &other:jobs_)if(other.active && other.retiring)ring_blocked[other.ring<2?other.ring:0]=1;
+                }
+                if(ring_blocked[rg]) {visited_blocked=true;continue;}
+            }"""
+    if body.count(lazy) == body.count(guard) == 1 and init not in body:
+        return
+    if body.count(init) != 1 or body.count(check) != 1 or "Unchecked" in body:
+        raise RuntimeError(f"Unexpected retirement blocking scan in {submit}")
+    body = body.replace(init, lazy).replace(check, guard)
+    submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
         patch_display_watch(submit)
         patch_retire_ring(submit)
         patch_retire_progress(submit)
+        patch_retire_blocked(submit)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")

@@ -43,8 +43,7 @@ struct Fixture {
     bool preemption() const{return on && ring_count_>1;}
     unsigned scan(bool fast){
         Job *oldest=nullptr;
-        bool any_poisoned=false,visited_blocked=false,ring_blocked[2]={};
-        for(auto &j:jobs_)if(j.active && j.retiring)ring_blocked[j.ring<2?j.ring:0]=true;
+        bool any_poisoned=false,visited_blocked=false;
         if(fast){FAST_SCAN}else{BASE_SCAN}
         return any_poisoned?UINT32_MAX:(oldest?unsigned(oldest-jobs_.data()+1):0)+(visited_blocked?1000:0);
     }
@@ -67,6 +66,16 @@ int main(){
         x.a.cache_.calls=x.b.cache_.calls=0;
         assert(x.scan(true)==old);
         assert(x.a.cache_.calls+x.b.cache_.calls<=reads);
+    }
+    {
+        Fixture x;
+        x.a.fence_[1]=x.b.fence_[1]=3;
+        x.jobs_={{true,false,1,0},{true,false,2,1},{true,true,3,0}};
+        assert(x.scan(true)==1002); // A later retiring slot blocks ring zero.
+        x.jobs_[1].retiring=true;
+        assert(x.scan(true)==1000);
+        x.a.fence_[1]=0;
+        assert(x.scan(true)==0);
     }
     for(unsigned mode=0;mode<5;mode++){
         Fixture x;
@@ -91,8 +100,11 @@ int main(){
 
 def model(before, after, ring):
     def scan(text):
-        i = text.index("        bool any_poisoned=false;", text.index("::beginRetireCompleted("))
-        return text[i:text.index("        if(any_poisoned)", i)].replace("bool any_poisoned=false;", "any_poisoned=false;")
+        start = text.index("    if(!attached_ || poisoned_)", text.index("::beginRetireCompleted("))
+        start = text.index("\n", start) + 1
+        init = text[start:text.index("    bool visited_blocked", start)]
+        i = text.index("        bool any_poisoned=false;", start)
+        return init + text[i:text.index("        if(any_poisoned)", i)].replace("bool any_poisoned=false;", "any_poisoned=false;")
     i = ring.index("NativeAdrenoRingFence NativeAdrenoRing::observeFence(")
     observe = ring[i:ring.index("\n}", i)+2].replace("NativeAdrenoRing::", "")
     return MODEL.replace("OBSERVE", observe).replace("BASE_SCAN", scan(before)).replace("FAST_SCAN", scan(after))
@@ -110,9 +122,13 @@ class Progress(unittest.TestCase):
             PATCH["patch_retire_ring"](p)
             before = p.read_text()
             PATCH["patch_retire_progress"](p)
+            progress = p.read_text()
+            PATCH["patch_retire_blocked"](p)
             after = p.read_text()
+            self.assertNotEqual(progress, after)
             self.assertNotEqual(before, after)
             PATCH["patch_retire_progress"](p)
+            PATCH["patch_retire_blocked"](p)
             self.assertEqual(p.read_text(), after)
             ring = (Path(root) / "NativeAdrenoRing.cpp").read_text()
             exe = Path(tmp) / "scan"
