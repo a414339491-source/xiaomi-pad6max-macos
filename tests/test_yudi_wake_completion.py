@@ -76,7 +76,7 @@ def model(before, after, pub, updated, fixture):
     def walk(s,name):
         a = s.index("static uint32_t wakeReadyWaitersLocked()")
         return s[a:s.index("\n}",a)+2].replace("wakeReadyWaitersLocked",name)
-    body = "\n".join(extract(after,n) for n in ("mappedRing","ringOfFence","retiringWithTarget","pendingForWake","fencePending"))
+    body = "\n".join(extract(after,n) for n in ("find","hasAnyRetiring","pendingOnJob","pendingWithoutRetire","mappedRing","ringOfFence","retiringWithTarget","pendingForWake","fencePending"))
     body += extract(before,"fencePending").replace("fencePending","prior")
     fixture = fixture.replace("BODY",body).replace("bool bad=false","bool invalid=false,advance=false,transient=false;bool bad=false")
     fixture = fixture.replace("*p=done;return fail;", "*p=invalid && reads==1?last+1:(advance && reads>1?1:done);return fail || (transient && reads==1);")

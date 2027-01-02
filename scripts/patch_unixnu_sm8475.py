@@ -469,12 +469,14 @@ def patch_wait_budget(source: Path) -> None:
 
 def patch_wake_completion(submit: Path, publish: Path) -> None:
     header = submit.with_suffix(".h")
+    tail = "    /* Two rings: a fence without a job was retired (wait() succeeds at once) or never handed out (wait() refuses it). */"
     decl = "    bool fencePending(uint32_t fence);"
     signature = "bool NativeAdrenoSubmit::fencePending(uint32_t fence)\n{"
     walk = """    for(FenceWaiter *w=g.waiters;w;w=w->next)
         if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}"""
     edits = (
-        (header, decl, decl + "\n    bool pendingForWake(uint32_t fence,uint32_t &confirmed);"),
+        (header, decl, decl + "\n    bool pendingForWake(uint32_t fence,uint32_t &confirmed);\n    // Requires the submit lock and a negative hasAnyRetiring() under that lock.\n    bool pendingWithoutRetire(uint32_t fence,uint32_t &confirmed);"),
+        (header, "    Job *free();", "    Job *free();\n    bool pendingOnJob(uint32_t fence,const Job *job,uint32_t &confirmed);"),
         (submit, signature, signature + """
     uint32_t ignored;
     return pendingForWake(fence,ignored);
@@ -482,14 +484,31 @@ def patch_wake_completion(submit: Path, publish: Path) -> None:
 bool NativeAdrenoSubmit::pendingForWake(uint32_t fence,uint32_t &confirmed)
 {
     confirmed=0;"""),
+        (submit, tail, """    return pendingOnJob(fence,job,confirmed);
+}
+bool NativeAdrenoSubmit::pendingWithoutRetire(uint32_t fence,uint32_t &confirmed)
+{
+    confirmed=0;
+    if(!attached_ || poisoned_ || !fence)return false;
+    return pendingOnJob(fence,find(fence),confirmed);
+}
+bool NativeAdrenoSubmit::pendingOnJob(uint32_t fence,const Job *job,uint32_t &confirmed)
+{
+""" + tail),
         (submit, "    return done<fence;", """    if(done<fence)return true;
     if(done<=r->lastSubmitted())confirmed=fence;
     return false;"""),
         (publish, walk, """    // Only reuse a successful completion within this locked waiter walk.
+    // Both locks remain held. Only share the absence of retiring jobs in this walk.
+    const bool skipRetire=g.waiters && g.waiters->armed && g.waiters->next &&
+        g.waiters->next->armed && !g.submit->hasAnyRetiring();
     uint32_t confirmed=0;
     for(FenceWaiter *w=g.waiters;w;w=w->next) {
         if(!w->armed)continue;
-        if((!confirmed || confirmed!=w->fence) && g.submit->pendingForWake(w->fence,confirmed))continue;
+        if(!confirmed || confirmed!=w->fence) {
+            if(skipRetire ? g.submit->pendingWithoutRetire(w->fence,confirmed)
+                          : g.submit->pendingForWake(w->fence,confirmed))continue;
+        }
         w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);
     }"""),
     )
