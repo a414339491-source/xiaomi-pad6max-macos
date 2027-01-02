@@ -25,6 +25,7 @@ static inline bool osk_streq(const char *a, const char *b) {
 // because they carry a secondary keyboard collection in DeviceUsagePairs.
 #define OSK_COVER_CLASS "ShengKeyboardCover"
 #define OSK_COVER_KEY "keyboard-cover-attached"
+#define OSK_PLATFORM_COVER_KEY "YudiKeyboardAttached"
 static inline bool osk_is_external_keyboard(bool builtIn,
                                             const char *ioClass,
                                             const char *transport,
@@ -64,11 +65,17 @@ static inline void osk_unlocked(enum OskTouchKeyboard *touch, bool device) {
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
     bool keyboard;       // the cover's or an external one
+    bool coverUnknown;   // keyboard driver has not yet reported whether the cover is attached
     bool loginWindow;    // no user is logged in, so only the system's keyboard runs
     bool locked;
     enum OskTouchKeyboard touchKeyboard;
     bool touchOnLock;    // the touch keyboard can be seen on the lock screen
 } OskFacts;
+
+// The menu bar icon still raises or hides UnixNUTouchKeyboard while a physical keyboard is present.
+static inline bool osk_wants_touch_app(OskFacts now) {
+    return !now.switchControl && !now.loginWindow && !now.locked;
+}
 
 enum OskState { OSK_LEAVE, OSK_ON, OSK_OFF };
 
@@ -80,7 +87,7 @@ typedef struct {
 
 static inline OskTarget osk_target(OskFacts now) {
     OskTarget target = {OSK_LEAVE, false, OSK_LEAVE};
-    if (now.switchControl) return target;
+    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
     if (now.keyboard) {
         target.touch = target.system = OSK_OFF;
     } else if (now.loginWindow) {

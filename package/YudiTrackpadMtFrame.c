@@ -12,11 +12,21 @@ unsigned yudi_mt_gap_bucket(uint32_t ms)
     return bucket;
 }
 
-static uint32_t mt_next_ts21(struct yudi_mt *state, uint32_t target_ms)
+static uint32_t mt_next_ts21_frame(struct yudi_mt *state, uint32_t target_ms, int continuing_touch)
 {
     if (!state->ts_started) {
         state->ts_started = 1;
         state->last_ts21 = target_ms;
+    } else if (continuing_touch) {
+        const uint32_t min_ts = state->last_ts21 + YUDI_MT_SCAN_PERIOD_MS;
+        const uint32_t max_ts = target_ms + YUDI_MT_MAX_AHEAD_MS;
+        if ((int32_t)(target_ms - min_ts) >= 0) {
+            state->last_ts21 = target_ms;
+        } else if ((int32_t)(min_ts - max_ts) <= 0) {
+            state->last_ts21 = min_ts;
+        } else {
+            state->last_ts21 += 1u;
+        }
     } else if ((int32_t)(target_ms - state->last_ts21) <= 0) {
         state->last_ts21 += 1u;
     } else {
@@ -77,8 +87,9 @@ static void mt_commit_frame(struct yudi_mt *state, const struct yudi_mt_finger *
 {
     const uint8_t button = (raw_buttons & 3u) ? 1u : 0u;
     const int had_fingers = state->fingers_down != 0;
-    const int paused = had_fingers && (frame_ms - state->at_ms > WN8030_POINTER_GAP_MS);
-    if (had_fingers) ++state->gaps[yudi_mt_gap_bucket(frame_ms - state->at_ms)];
+    const uint32_t gap_ms = (uint32_t)(frame_ms - state->at_ms);
+    const int paused = had_fingers && (gap_ms > WN8030_POINTER_GAP_MS);
+    if (had_fingers) ++state->gaps[yudi_mt_gap_bucket(gap_ms)];
     state->at_ms = frame_ms;
 
     uint8_t matched_slot[YUDI_MT_SLOTS] = {0};
@@ -171,14 +182,14 @@ static void mt_commit_frame(struct yudi_mt *state, const struct yudi_mt_finger *
     }
     state->retired_last = retired_mask;
 
-    mt_pack_header(frame, button, mt_next_ts21(state, frame_ms));
+    mt_pack_header(frame, button, mt_next_ts21_frame(state, frame_ms, had_fingers));
     out->length[out->count] = 4u + 9u * nrecords;
     ++out->count;
     ++state->sent;
 
     if (had_retired && active_now == 0 && button == 0 && out->count < YUDI_MT_MAX_OUT) {
         uint8_t *empty = out->data[out->count];
-        mt_pack_header(empty, 0u, mt_next_ts21(state, state->last_ts21 + 1u));
+        mt_pack_header(empty, 0u, mt_next_ts21_frame(state, state->last_ts21 + 1u, 0));
         out->length[out->count] = 4u;
         ++out->count;
         ++state->sent;
@@ -255,4 +266,50 @@ unsigned yudi_mt_report(struct yudi_mt *state, const uint8_t touchpad[WN8030_TOU
                         uint32_t now_ms, struct yudi_mt_batch *out)
 {
     return yudi_mt_report_len(state, touchpad, WN8030_TOUCHPAD_REPORT, now_ms, out);
+}
+
+unsigned yudi_mt_reset(struct yudi_mt *state, uint32_t now_ms, struct yudi_mt_batch *out)
+{
+    if (out) out->count = 0;
+    if (!state || !out) return 0;
+
+    state->staged_packets_left = 0;
+    state->staged_count = 0;
+    state->staged_buttons = 0;
+
+    if (state->fingers_down == 0 && state->buttons == 0) {
+        state->ts_started = 0;
+        state->retired_last = 0;
+        return 0;
+    }
+
+    const int had_fingers = state->fingers_down != 0;
+    uint8_t *frame = out->data[out->count];
+    unsigned nrecords = 0;
+    for (unsigned s = 0; s < YUDI_MT_SLOTS; ++s) {
+        if (!state->slots[s].active) continue;
+        mt_pack_contact(frame + 4 + 9 * nrecords, state->slots[s].x, state->slots[s].y, 7u, 0u, (uint8_t)(s + 1u));
+        ++nrecords;
+        state->slots[s].active = 0;
+        state->slots[s].touching = 0;
+    }
+
+    state->fingers_down = 0;
+    state->buttons = 0;
+    state->retired_last = 0;
+    state->at_ms = now_ms;
+
+    mt_pack_header(frame, 0u, mt_next_ts21_frame(state, now_ms, had_fingers));
+    out->length[out->count] = 4u + 9u * nrecords;
+    ++out->count;
+    ++state->sent;
+
+    if (out->count < YUDI_MT_MAX_OUT) {
+        uint8_t *empty = out->data[out->count];
+        mt_pack_header(empty, 0u, mt_next_ts21_frame(state, state->last_ts21 + 1u, 0));
+        out->length[out->count] = 4u;
+        ++out->count;
+        ++state->sent;
+    }
+    return out->count;
 }

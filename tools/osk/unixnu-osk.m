@@ -6,10 +6,12 @@
 // the daemon starts it.
 //
 // Runs in both LoginWindow and Aqua sessions via org.unixnu.osk.plist. Event-driven, with zero polling:
-//   - ShengKeyboardCover's "keyboard-cover-attached" property (package/LiuqinKeyboard.cpp) (kIOMessageServicePropertyChange)
+//   - ShengKeyboardCover's "keyboard-cover-attached" property (kIOMessageServicePropertyChange)
+//   - IOPlatformExpertDevice's "YudiKeyboardAttached" property (kIOMessageServicePropertyChange), with a 5 s fallback
 //   - IOHIDDevice arrival/termination: external keyboards (PrimaryUsage 0x01/0x06) and the touch keyboard's
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
+//   - Starts UnixNUTouchKeyboard.app on every unlocked desktop where Switch Control is off so its menu-bar icon is always usable
 //
 // Diagnostics:
 //   unixnu-osk --probe | --once | --stderr
@@ -89,7 +91,10 @@ static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
 static io_service_t gCoverService = 0;
 static io_object_t gCoverInterest = 0;
+static io_service_t gPlatformService = 0;
+static io_object_t gPlatformInterest = 0;
 static bool gCoverAttached = false;
+static bool gCoverKnown = false;
 
 static io_iterator_t gHidMatchIter = 0;
 static io_iterator_t gHidTermIter = 0;
@@ -290,6 +295,10 @@ static void refreshCoverAttached(void) {
     bool attached = false;
     if (gCoverService && readBoolProperty(gCoverService, CFSTR(COVER_ATTACH_KEY), &attached)) {
         gCoverAttached = attached;
+        gCoverKnown = true;
+    } else if (gPlatformService && readBoolProperty(gPlatformService, CFSTR(OSK_PLATFORM_COVER_KEY), &attached)) {
+        gCoverAttached = attached;
+        gCoverKnown = true;
     } else {
         gCoverAttached = false;
     }
@@ -299,6 +308,7 @@ static OskFacts facts(void) {
     return (OskFacts){
         .switchControl = gUa.switchControlEnabled && gUa.switchControlEnabled(),
         .keyboard = gCoverAttached || gExternalCount > 0,
+        .coverUnknown = !gCoverKnown,
         .loginWindow = atLoginWindow(),
         .locked = gLocked,
         .touchKeyboard = gTouchKeyboard,
@@ -368,9 +378,10 @@ static void setLockScreen(bool on) {
 
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
-    const enum OskState touch = osk_target(facts()).touch;
+    const OskFacts before = facts();
+    const enum OskState touch = osk_target(before).touch;
     if (touch != OSK_LEAVE) setTouchKeyboard(touch == OSK_ON);
-    if (osk_starts_touch(&gTouchKeyboard, touch == OSK_ON)) startTouchKeyboard();
+    if (osk_starts_touch(&gTouchKeyboard, osk_wants_touch_app(before))) startTouchKeyboard();
 
     const OskFacts now = facts();
     const OskTarget target = osk_target(now);
@@ -379,8 +390,8 @@ static void reconcile(const char *trigger) {
     const bool running = gUa.isRunning();
     if (!osk_switches(&gSystemWanted, target.system, enabled, running)) return;
     gUa.setEnabled(target.system == OSK_ON, false, true, true);
-    note("trigger=%s keyboard=%d login=%d locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d running=%d->%d",
-         trigger, now.keyboard, now.loginWindow, now.locked, now.touchKeyboard == OSK_TOUCH_THERE,
+    note("trigger=%s keyboard=%d cover-unknown=%d login=%d locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d running=%d->%d",
+         trigger, now.keyboard, now.coverUnknown, now.loginWindow, now.locked, now.touchKeyboard == OSK_TOUCH_THERE,
          stateName(target.system), enabled, gUa.isEnabled(), running, gUa.isRunning());
 }
 
@@ -395,16 +406,40 @@ static void coverInterestCallback(void *ctx, io_service_t service, natural_t mes
         gCoverInterest = 0;
         gCoverService = 0;
         gCoverAttached = false;
+        gCoverKnown = true;
         if (gRunning) reconcile("cover-terminated");
         return;
     }
     if (messageType == kIOMessageServicePropertyChange) {
         const bool prev = gCoverAttached;
+        const bool wasKnown = gCoverKnown;
         refreshCoverAttached();
-        if (prev != gCoverAttached) {
+        if (prev != gCoverAttached || (!wasKnown && gCoverKnown)) {
             note("%s %s=%d", COVER_CLASS, COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
         }
         if (gRunning) reconcile("cover-property");
+    }
+}
+
+static void platformInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
+    (void)ctx;
+    (void)service;
+    (void)argument;
+    if (messageType == kIOMessageServiceIsTerminated) {
+        if (gPlatformInterest) IOObjectRelease(gPlatformInterest);
+        if (gPlatformService) IOObjectRelease(gPlatformService);
+        gPlatformInterest = 0;
+        gPlatformService = 0;
+        return;
+    }
+    if (messageType == kIOMessageServicePropertyChange) {
+        const bool prev = gCoverAttached;
+        const bool wasKnown = gCoverKnown;
+        refreshCoverAttached();
+        if (prev != gCoverAttached || (!wasKnown && gCoverKnown)) {
+            note("IOPlatformExpertDevice %s=%d", OSK_PLATFORM_COVER_KEY, gCoverAttached ? 1 : 0);
+        }
+        if (gRunning) reconcile("platform-property");
     }
 }
 
@@ -522,16 +557,27 @@ static void hidTerminatedCallback(void *ctx, io_iterator_t iterator) {
 
 static void scanSnapshot(bool verboseProbe) {
     gCoverAttached = false;
+    gCoverKnown = true;
     gExternalCount = 0;
     gTouchKeyboard = OSK_TOUCH_FAILED;
     readLocked();
 
     io_service_t cover = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(COVER_CLASS));
-    bool coverFound = false;
+    const char *coverSource = "absent";
     if (cover) {
-        coverFound = true;
-        readBoolProperty(cover, CFSTR(COVER_ATTACH_KEY), &gCoverAttached);
+        if (readBoolProperty(cover, CFSTR(COVER_ATTACH_KEY), &gCoverAttached)) {
+            coverSource = COVER_CLASS;
+        }
         IOObjectRelease(cover);
+    }
+    if (strcmp(coverSource, "absent") == 0) {
+        io_service_t plat = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"));
+        if (plat) {
+            if (readBoolProperty(plat, CFSTR(OSK_PLATFORM_COVER_KEY), &gCoverAttached)) {
+                coverSource = "IOPlatformExpertDevice";
+            }
+            IOObjectRelease(plat);
+        }
     }
 
     if (verboseProbe) {
@@ -544,7 +590,7 @@ static void scanSnapshot(bool verboseProbe) {
                    gUa.isRunning() ? 1 : 0,
                    (gUa.switchControlEnabled && gUa.switchControlEnabled()) ? 1 : 0);
         }
-        printf("  cover: %s %s=%d\n", coverFound ? "found" : "absent", COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
+        printf("  cover: %s attached=%d\n", coverSource, gCoverAttached ? 1 : 0);
         printf("  keyboard HID devices:\n");
     }
 
@@ -632,6 +678,12 @@ int main(int argc, char **argv) {
                                              coverMatchedCallback, NULL, &gCoverMatchIter) == KERN_SUCCESS) {
             drainCoverIterator(gCoverMatchIter, false);
         }
+        gPlatformService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"));
+        if (gPlatformService) {
+            IOServiceAddInterestNotification(gPort, gPlatformService, kIOGeneralInterest,
+                                             platformInterestCallback, NULL, &gPlatformInterest);
+            refreshCoverAttached();
+        }
         if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification,
                                              IOServiceMatching("IOHIDDevice"),
                                              hidMatchedCallback, NULL, &gHidMatchIter) == KERN_SUCCESS) {
@@ -648,10 +700,18 @@ int main(int argc, char **argv) {
         readLocked();
 
         gRunning = true;
-        note("started (session=%s cover=%d ext=%u touch-keyboard=%d on-lock=%d locked=%d system-keyboard=%d)",
-             atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount,
-             gTouchKeyboard == OSK_TOUCH_THERE, gTouchOnLock, gLocked, gUa.isEnabled());
+        note("started (session=%s cover=%s ext=%u touch-keyboard=%d on-lock=%d locked=%d system-keyboard=%d)",
+             atLoginWindow() ? "loginwindow" : "aqua",
+             !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "detached",
+             gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gTouchOnLock, gLocked, gUa.isEnabled());
         reconcile("startup");
+        // KeyboardProbe settles within ~2.5 s of boot; if no cover status arrives after 5 s, assume detached.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (gCoverKnown) return;
+            gCoverKnown = true;
+            note("no answer about the cover after 5 s; assuming detached");
+            reconcile("no-answer-about-the-cover");
+        });
         // The distributed center delivers on the main run loop, which also drains the main queue.
         CFRunLoopRun();
     }
