@@ -1,66 +1,426 @@
+diff --git a/NativeKeyStoreCrypto.h b/NativeKeyStoreCrypto.h
+index 0ccb22c..23e453c 100644
+--- a/NativeKeyStoreCrypto.h
++++ b/NativeKeyStoreCrypto.h
+@@ -687,9 +687,8 @@ inline void argon2Permute16(uint64_t *v) {
+     argon2GB(v[3], v[4], v[9], v[14]);
+ }
+ 
+-inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t *next, bool withXor) {
+-    uint64_t r[kArgon2BlockWords];
+-    uint64_t z[kArgon2BlockWords];
++inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t *next, bool withXor,
++                            uint64_t *r, uint64_t *z) {
+     for (uint32_t i = 0; i < kArgon2BlockWords; ++i) {
+         r[i] = ref[i] ^ prev[i];
+         z[i] = r[i];
+@@ -716,26 +715,23 @@ inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t
+     } else {
+         for (uint32_t i = 0; i < kArgon2BlockWords; ++i) next[i] = r[i] ^ z[i];
+     }
+-    wipeMemory(r, sizeof r);
+-    wipeMemory(z, sizeof z);
+ }
+ 
+-inline void argon2NextAddresses(uint64_t inputBlock[kArgon2BlockWords],
+-                                uint64_t addressBlock[kArgon2BlockWords]) {
+-    uint64_t zeroBlock[kArgon2BlockWords] = {};
++inline void argon2NextAddresses(uint64_t *inputBlock, uint64_t *addressBlock,
++                                const uint64_t *zeroBlock, uint64_t *r, uint64_t *z) {
+     inputBlock[6] += 1u;
+-    argon2FillBlock(zeroBlock, inputBlock, addressBlock, false);
+-    argon2FillBlock(zeroBlock, addressBlock, addressBlock, false);
++    argon2FillBlock(zeroBlock, inputBlock, addressBlock, false, r, z);
++    argon2FillBlock(zeroBlock, addressBlock, addressBlock, false, r, z);
+ }
+ 
+ // Single-lane (p=1) Argon2id v1.3 matching RFC 9106.
+-// Caller supplies scratch buffer of at least (memBlocks * 1024) bytes where
+-// memBlocks = (memKiB / 4) * 4. Optional `ad` and `secret` may be nullptr with len 0.
++// Caller supplies scratch buffer of at least ((memBlocks + 6) * 1024) bytes (6 extra blocks
++// hold r/z/blockRaw/inputBlock/addressBlock/zeroBlock off the kernel stack).
+ inline size_t argon2idScratchBytes(uint32_t memKiB) {
+     if (memKiB < 8u) memKiB = 8u;
+     if (memKiB > kArgon2MaxMemKiB) memKiB = kArgon2MaxMemKiB;
+     const uint32_t memBlocks = (memKiB / kArgon2SyncPoints) * kArgon2SyncPoints;
+-    return static_cast<size_t>(memBlocks) * kArgon2BlockBytes;
++    return static_cast<size_t>(memBlocks + 6u) * kArgon2BlockBytes;
+ }
+ 
+ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -753,10 +749,17 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+ 
+     const uint32_t segLen = memKiB / kArgon2SyncPoints;
+     const uint32_t memBlocks = segLen * kArgon2SyncPoints;
+-    const size_t needed = static_cast<size_t>(memBlocks) * kArgon2BlockBytes;
++    const size_t needed = static_cast<size_t>(memBlocks + 6u) * kArgon2BlockBytes;
+     if (!scratch || scratchLen < needed) return false;
+ 
+     uint64_t *mem = reinterpret_cast<uint64_t *>(scratch);
++    uint64_t *workR = mem + static_cast<size_t>(memBlocks + 0u) * kArgon2BlockWords;
++    uint64_t *workZ = mem + static_cast<size_t>(memBlocks + 1u) * kArgon2BlockWords;
++    uint8_t *blockRaw = reinterpret_cast<uint8_t *>(mem + static_cast<size_t>(memBlocks + 2u) * kArgon2BlockWords);
++    uint64_t *inputBlock = mem + static_cast<size_t>(memBlocks + 3u) * kArgon2BlockWords;
++    uint64_t *addressBlock = mem + static_cast<size_t>(memBlocks + 4u) * kArgon2BlockWords;
++    uint64_t *zeroBlock = mem + static_cast<size_t>(memBlocks + 5u) * kArgon2BlockWords;
++    memset(zeroBlock, 0, kArgon2BlockBytes);
+ 
+     // H0 = BLAKE2b-64(p, T, m, t, v, y, |P|, P, |S|, S, |K|, K, |X|, X)
+     uint8_t h0[72];
+@@ -780,7 +783,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+     }
+ 
+     // Initial two blocks B[0], B[1] for lane 0.
+-    uint8_t blockRaw[kArgon2BlockBytes];
+     storeLe32(h0 + 64, 0u);
+     storeLe32(h0 + 68, 0u);
+     argon2Blake2bLong(h0, 72, blockRaw, kArgon2BlockBytes);
+@@ -793,14 +795,11 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+         mem[kArgon2BlockWords + i] = loadLe64(blockRaw + i * 8u);
+     }
+ 
+-    uint64_t inputBlock[kArgon2BlockWords] = {};
+-    uint64_t addressBlock[kArgon2BlockWords] = {};
+-
+     for (uint32_t pass = 0; pass < passes; ++pass) {
+         for (uint32_t slice = 0; slice < kArgon2SyncPoints; ++slice) {
+             const bool dataIndependent = (pass == 0u && slice < 2u);
+             if (dataIndependent) {
+-                memset(inputBlock, 0, sizeof inputBlock);
++                memset(inputBlock, 0, kArgon2BlockBytes);
+                 inputBlock[0] = pass;
+                 inputBlock[1] = 0u;  // lane 0
+                 inputBlock[2] = slice;
+@@ -808,7 +807,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+                 inputBlock[4] = passes;
+                 inputBlock[5] = kArgon2TypeId;
+                 inputBlock[6] = 0u;
+-                argon2NextAddresses(inputBlock, addressBlock);
++                argon2NextAddresses(inputBlock, addressBlock, zeroBlock, workR, workZ);
+             }
+             const uint32_t startIdx = (pass == 0u && slice == 0u) ? 2u : 0u;
+             for (uint32_t idx = startIdx; idx < segLen; ++idx) {
+@@ -818,7 +817,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+                 if (dataIndependent) {
+                     const uint32_t addrIdx = idx % kArgon2BlockWords;
+                     if (addrIdx == 0u && idx != 0u) {
+-                        argon2NextAddresses(inputBlock, addressBlock);
++                        argon2NextAddresses(inputBlock, addressBlock, zeroBlock, workR, workZ);
+                     }
+                     pseudoRand = addressBlock[addrIdx];
+                 } else {
+@@ -847,7 +846,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+                 argon2FillBlock(mem + static_cast<size_t>(prev) * kArgon2BlockWords,
+                                 mem + static_cast<size_t>(refIdx) * kArgon2BlockWords,
+                                 mem + static_cast<size_t>(cur) * kArgon2BlockWords,
+-                                pass != 0u);
++                                pass != 0u, workR, workZ);
+             }
+         }
+     }
+@@ -858,9 +857,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+     argon2Blake2bLong(blockRaw, kArgon2BlockBytes, out, outLen);
+ 
+     wipeMemory(h0, sizeof h0);
+-    wipeMemory(blockRaw, sizeof blockRaw);
+-    wipeMemory(inputBlock, sizeof inputBlock);
+-    wipeMemory(addressBlock, sizeof addressBlock);
+     wipeMemory(scratch, needed);
+     return true;
+ }
 diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
-index f1181dd..a297f69 100644
+index 79340fc..19984c5 100644
 --- a/NativeKeyStoreEvents.cpp
 +++ b/NativeKeyStoreEvents.cpp
-@@ -394,13 +394,22 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
+@@ -64,12 +64,21 @@ extern "C" __attribute__((weak)) bool native_aks_keybag_write_slot(uint32_t slot
+     return false;
+ }
+ extern "C" __attribute__((weak)) void *native_aks_keybag_alloc_scratch(size_t bytes) {
++#if defined(NATIVE_AKS_HOST_TEST)
++    return bytes ? calloc(1u, bytes) : nullptr;
++#else
+     (void)bytes;
+     return nullptr;
++#endif
+ }
+ extern "C" __attribute__((weak)) void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
++#if defined(NATIVE_AKS_HOST_TEST)
++    if (ptr && bytes) unixnu::aks_crypto::wipeMemory(ptr, bytes);
++    free(ptr);
++#else
+     (void)ptr;
+     (void)bytes;
++#endif
+ }
+ extern "C" __attribute__((weak)) void native_aks_keybag_lock(void) {}
+ extern "C" __attribute__((weak)) void native_aks_keybag_unlock(void) {}
+@@ -501,13 +510,20 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
          wrapStream,
          refKeyRandomBytes,
      };
 -    uint8_t outRaw[3584];
 -    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};
 +    constexpr size_t kOutCap = 3584;
-+    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));
-+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++    constexpr size_t kTotalCap = kOutCap + unixnu::aks_refkey::kRefKeyWorkScratchBytes;
++    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kTotalCap));
 +    if (!heapRaw) return kIOReturnNoMemory;
 +    uint8_t *outRaw = heapRaw;
-+#else
-+    uint8_t hostFallback[kOutCap];
-+    uint8_t *outRaw = heapRaw ? heapRaw : hostFallback;
-+#endif
++    uint8_t *workRaw = heapRaw + kOutCap;
 +    unixnu::aks_refkey::DerBuf outBuf{outRaw, kOutCap};
      int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));
      int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(
-         crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);
+-        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);
++        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf,
++        workRaw, unixnu::aks_refkey::kRefKeyWorkScratchBytes);
      if (rc != unixnu::aks_refkey::kReturnSuccess) {
 -        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
-+        unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
-+        if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
++        unixnu::aks_refkey::wipeBytes(heapRaw, kTotalCap);
++        native_aks_keybag_free_scratch(heapRaw, kTotalCap);
          return static_cast<IOReturn>(rc);
      }
      IOReturn writeRc = kIOReturnSuccess;
-@@ -411,7 +420,8 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
+@@ -518,7 +534,8 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
      } else {
          args->structureOutputSize = 0;
      }
 -    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
-+    unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
-+    if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
++    unixnu::aks_refkey::wipeBytes(heapRaw, kTotalCap);
++    native_aks_keybag_free_scratch(heapRaw, kTotalCap);
      return writeRc;
  }
  
+@@ -1286,7 +1303,8 @@ public:
+                 break;
+             }
+             const auto *blob = static_cast<const uint8_t *>(args->structureInput);
+-            if (!blob || !unixnu::aks_keybag::KeybagEngine::validateSlotBlob(blob, args->structureInputSize)) {
++            auto cb = makeKeybagCallbacks();
++            if (!blob || !unixnu::aks_keybag::KeybagEngine::validateSlotBlob(blob, args->structureInputSize, cb)) {
+                 args->scalarOutputCount = 0;
+                 rc = kAksNotPermitted;
+                 break;
 diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
-index e851df2..6015b07 100644
+index 84b464a..3ebecab 100644
 --- a/NativeKeyStoreKeybag.h
 +++ b/NativeKeyStoreKeybag.h
-@@ -336,12 +336,14 @@ class KeybagEngine {
-     }
+@@ -21,6 +21,9 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>
++#if defined(NATIVE_AKS_HOST_TEST)
++#include <stdlib.h>
++#endif
+ #include "NativeKeyStoreCrypto.h"
  
-     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
+ namespace unixnu::aks_keybag {
+@@ -199,9 +202,9 @@ struct SlotOffsets {
+ struct PasscodeEntry {
+     uint32_t uid = 0;
+     uint32_t flags = 0;
++    uint64_t blockedUntilSec = 0;  // uptime, not stored
+     KdfParams kdf{kKdfNone, 0, 0, 0};
+     uint32_t failedAttempts = 0;
+-    uint64_t blockedUntilSec = 0;  // uptime, not stored
+     bool unlockedNow = false;      // runtime only: this entry's passcode opened its bag in this boot
+     bool everUnlocked = false;     // runtime only: unlocked at least once since boot
+     uint8_t salt[kSaltBytes] = {};
+@@ -349,6 +352,52 @@ struct SlotImage {
+     }
+ };
+ 
++// RAII off-stack SlotImage (~2.1 KiB) allocated via cb.allocScratch to keep all kernel frames < 1024 B.
++// In KERNEL builds, fails closed (valid() == false) when cb.allocScratch/freeScratch is absent or returns null.
++class ScopedSlotImage {
++    KeybagCallbacks cb_;
++    SlotImage *ptr_ = nullptr;
++    bool usedHostHeap_ = false;
++public:
++    explicit ScopedSlotImage(const KeybagCallbacks &cb) : cb_(cb) {
++        if (cb_.allocScratch && cb_.freeScratch) {
++            void *mem = cb_.allocScratch(cb_.ctx, sizeof(SlotImage));
++            if (mem) {
++                memset(mem, 0, sizeof(SlotImage));
++                ptr_ = static_cast<SlotImage *>(mem);
++            }
++        }
++#if defined(NATIVE_AKS_HOST_TEST)
++        else {
++            void *mem = calloc(1u, sizeof(SlotImage));
++            if (mem) {
++                ptr_ = static_cast<SlotImage *>(mem);
++                usedHostHeap_ = true;
++            }
++        }
++#endif
++    }
++    ~ScopedSlotImage() {
++        if (!ptr_) return;
++        ptr_->clear();
++        if (usedHostHeap_) {
++#if defined(NATIVE_AKS_HOST_TEST)
++            free(ptr_);
++#endif
++        } else if (cb_.freeScratch) {
++            cb_.freeScratch(cb_.ctx, ptr_, sizeof(SlotImage));
++        }
++        ptr_ = nullptr;
++    }
++    ScopedSlotImage(const ScopedSlotImage &) = delete;
++    ScopedSlotImage &operator=(const ScopedSlotImage &) = delete;
++    bool valid() const { return ptr_ != nullptr; }
++    SlotImage &operator*() { return *ptr_; }
++    const SlotImage &operator*() const { return *ptr_; }
++    SlotImage *operator->() { return ptr_; }
++    const SlotImage *operator->() const { return ptr_; }
++};
++
+ // Staged lock-free passcode derivation bundle for two-phase change/set/unlock.
+ struct PreparedKey {
+     bool valid = false;
+@@ -378,7 +427,6 @@ class KeybagEngine {
+     bool usersFromDisk_ = false;  // the bag was read in version 2, not converted since
+     bool keepsVersion1_ = false;  // the other slot is the version 1 bag from before the conversion
+     SlotImage slot_ = {};
+-    uint8_t raw_[kSlotSize] = {};  // not on the stack: the file system runs below storeLocked()
+     uint8_t masterKey_[kKeyBytes] = {};
+     uint8_t classKey_[kNumClasses][kKeyBytes] = {};
+     // Software stand-in for the SEP-held biometric unlock key: the master key
+@@ -500,11 +548,16 @@ class KeybagEngine {
+     // Writes `next` as the new state, and only then makes it the current one. The version 1 slot from before a conversion is left
+     // alone while it is kept, which costs nothing: a torn write falls back to it.
+     bool storeLocked(const KeybagCallbacks &cb, SlotImage &next) {
 -        if (!cb.writeSlot) return false;
 +        if (!cb.writeSlot || !cb.allocScratch || !cb.freeScratch) return false;
-         targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
--        uint8_t raw[kSlotSize];
+         const uint32_t target = (generation_ == 0u) ? 0u : keepsVersion1_ ? activeSlot_ : (1u - activeSlot_);
 +        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
 +        if (!raw) return false;
-         next.encode(raw);
-         const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);
--        aks_crypto::wipeMemory(raw, sizeof raw);
++        memset(raw, 0, kSlotSize);
+         next.generation = generation_ + 1u;
+-        next.encode(raw_);
+-        const bool ok = cb.writeSlot(cb.ctx, target, raw_);
++        next.encode(raw);
++        const bool ok = cb.writeSlot(cb.ctx, target, raw);
 +        aks_crypto::wipeMemory(raw, kSlotSize);
 +        cb.freeScratch(cb.ctx, raw, kSlotSize);
-         return ok;
+         if (!ok) return false;
+         if (next.perUser() && !slot_.perUser() && generation_ != 0u) {
+             keepsVersion1_ = true;
+@@ -586,12 +639,17 @@ class KeybagEngine {
+     // the version 1 slot once a bag that was read in version 2 has been opened. A failed write leaves the rest for the next time, but
+     // not the version 1 slot: it may be damaged already, and the next write must not go over the only good one.
+     void settleLocked(uint32_t uid, const Match &match, const KeybagCallbacks &cb) {
+-        SlotImage next = slot_;
+-        bool changed = acceptMatch(next, match);
++        ScopedSlotImage next(cb);
++        if (!next.valid()) {
++            if (!match.pending) (void)acceptMatch(slot_, match);
++            return;
++        }
++        *next = slot_;
++        bool changed = acceptMatch(*next, match);
+         if (match.uid != uid) {
+-            if (PasscodeEntry *own = next.addUser(uid)) {
++            if (PasscodeEntry *own = next->addUser(uid)) {
+                 const uint32_t ownUid = own->uid, ownFlags = own->flags;
+-                *own = *next.find(match.uid, false);
++                *own = *next->find(match.uid, false);
+                 own->uid = ownUid;
+                 own->flags = ownFlags;
+                 changed = true;
+@@ -600,14 +658,13 @@ class KeybagEngine {
+         const bool release = keepsVersion1_ && usersFromDisk_ && match.uid != kUidShared;
+         if (changed || release) {
+             if (release) keepsVersion1_ = false;
+-            if (storeLocked(cb, next)) {
++            if (storeLocked(cb, *next)) {
+                 // Twice, so that the other slot does not keep the retired passcode's wrapping.
+-                if (match.pending) (void)storeLocked(cb, next);
++                if (match.pending) (void)storeLocked(cb, *next);
+             } else if (!match.pending) {
+                 (void)acceptMatch(slot_, match);
+             }
+         }
+-        next.clear();
      }
  
-@@ -524,14 +526,19 @@ public:
+     static bool wrapMaster(const KeybagCallbacks &cb, const PreparedKey &key, const uint8_t master[kKeyBytes], PasscodeEntry &entry) {
+@@ -695,9 +752,16 @@ public:
+             return kStatusSuccess;  // fresh passwordless state
+         }
+ 
+-        SlotImage s0, s1;
+-        const bool ok0 = !empty0 && s0.decode(slot0Raw);
+-        const bool ok1 = !empty1 && s1.decode(slot1Raw);
++        ScopedSlotImage s0(cb), s1(cb);
++        if (!s0.valid() || !s1.valid()) {
++            corrupted_ = true;
++            locked_ = true;
++            unlockedSinceBoot_ = false;
++            initialized_ = true;
++            return kStatusNoMemory;
++        }
++        const bool ok0 = !empty0 && s0->decode(slot0Raw);
++        const bool ok1 = !empty1 && s1->decode(slot1Raw);
+         if (!ok0 && !ok1) {
+             corrupted_ = true;
+             locked_ = true;
+@@ -706,17 +770,15 @@ public:
+             return kStatusNotPermitted;  // fail closed on dual-slot corruption
+         }
+ 
+-        if (ok0 && (!ok1 || s0.generation >= s1.generation)) {
+-            slot_ = s0;
++        if (ok0 && (!ok1 || s0->generation >= s1->generation)) {
++            slot_ = *s0;
+             activeSlot_ = 0u;
+         } else {
+-            slot_ = s1;
++            slot_ = *s1;
+             activeSlot_ = 1u;
+         }
+         usersFromDisk_ = slot_.perUser();
+-        keepsVersion1_ = usersFromDisk_ && (activeSlot_ == 0u ? ok1 && !s1.perUser() : ok0 && !s0.perUser());
+-        s0.clear();
+-        s1.clear();
++        keepsVersion1_ = usersFromDisk_ && (activeSlot_ == 0u ? ok1 && !s1->perUser() : ok0 && !s0->perUser());
+ 
+         generation_ = slot_.generation;
+         hasPasscode_ = (slot_.flags & kSlotFlagHasPasscode) != 0u;
+@@ -762,18 +824,22 @@ public:
+                 return kStatusError;
+             }
+         }
+-        SlotImage next;
++        ScopedSlotImage next(cb);
++        if (!next.valid()) {
++            aks_crypto::wipeMemory(newMaster, sizeof newMaster);
++            aks_crypto::wipeMemory(newClass, sizeof newClass);
++            return kStatusNoMemory;
++        }
+         uint8_t kek[kKeyBytes];
+         deriveKekFromDevice(cb, kek);
+-        bool ok = aks_crypto::aes256KeyWrap(kek, newMaster, kKeyBytes, next.wrappedMaster);
++        bool ok = aks_crypto::aes256KeyWrap(kek, newMaster, kKeyBytes, next->wrappedMaster);
+         for (uint32_t i = 0; ok && i < kNumClasses; ++i) {
+-            ok = aks_crypto::aes256KeyWrap(newMaster, newClass[i], kKeyBytes, next.wrappedClass[i]);
++            ok = aks_crypto::aes256KeyWrap(newMaster, newClass[i], kKeyBytes, next->wrappedClass[i]);
+         }
+         aks_crypto::wipeMemory(kek, sizeof kek);
+-        if (!ok || !storeLocked(cb, next)) {
++        if (!ok || !storeLocked(cb, *next)) {
+             aks_crypto::wipeMemory(newMaster, sizeof newMaster);
+             aks_crypto::wipeMemory(newClass, sizeof newClass);
+-            next.clear();
+             return kStatusError;
+         }
+         memcpy(masterKey_, newMaster, kKeyBytes);
+@@ -787,20 +853,24 @@ public:
+         initialized_ = true;
+         aks_crypto::wipeMemory(newMaster, sizeof newMaster);
+         aks_crypto::wipeMemory(newClass, sizeof newClass);
+-        next.clear();
+         return kStatusSuccess;
+     }
  
      // Wipes both slots and returns to clean passwordless state (passcode_reset=1 recovery).
      int32_t reset(const KeybagCallbacks &cb) {
@@ -85,6 +445,181 @@ index e851df2..6015b07 100644
          }
          initialized_ = true;
          corrupted_ = false;
+@@ -1033,28 +1103,32 @@ public:
+         Match match;
+         int32_t rc = openMasterLocked(authUid, authKey, authPendingKey, cb, master, match);
+         if (rc != kStatusSuccess) return rc;
+-        SlotImage next = slot_;
+-        (void)acceptMatch(next, match);
++        ScopedSlotImage next(cb);
++        if (!next.valid()) {
++            aks_crypto::wipeMemory(master, sizeof master);
++            return kStatusNoMemory;
++        }
++        *next = slot_;
++        (void)acceptMatch(*next, match);
+         PasscodeEntry *entry = nullptr;
+-        if (!change || next.find(uid, false)) {
+-            if (change) SlotImage::drop(next.find(uid, true));
+-            entry = change ? next.add(uid, true) : next.addUser(uid);
+-        } else if (PasscodeEntry *own = next.add(uid, false)) {
++        if (!change || next->find(uid, false)) {
++            if (change) SlotImage::drop(next->find(uid, true));
++            entry = change ? next->add(uid, true) : next->addUser(uid);
++        } else if (PasscodeEntry *own = next->add(uid, false)) {
+             const uint32_t ownFlags = own->flags;
+-            *own = *next.find(match.uid, false);
++            *own = *next->find(match.uid, false);
+             own->uid = uid;
+             own->flags = ownFlags;
+-            entry = next.add(uid, true);
++            entry = next->add(uid, true);
+         }
+         if (!entry) {
+             rc = kStatusNoSpace;
+-        } else if (!wrapMaster(cb, newKey, master, *entry) || !storeLocked(cb, next)) {
++        } else if (!wrapMaster(cb, newKey, master, *entry) || !storeLocked(cb, *next)) {
+             rc = kStatusError;
+         } else if (match.pending) {
+-            (void)storeLocked(cb, next);  // the other slot still has the passcode that this use of the pending one retires
++            (void)storeLocked(cb, *next);  // the other slot still has the passcode that this use of the pending one retires
+         }
+         aks_crypto::wipeMemory(master, sizeof master);
+-        next.clear();
+         return rc;
+     }
+ 
+@@ -1072,17 +1146,18 @@ public:
+         int32_t rc = openMasterLocked(authUid, authKey, authPendingKey, cb, master, match);
+         aks_crypto::wipeMemory(master, sizeof master);
+         if (rc != kStatusSuccess) return rc;
+-        SlotImage next = slot_;
+-        (void)acceptMatch(next, match);
+-        SlotImage::drop(next.find(uid, false));
+-        SlotImage::drop(next.find(uid, true));
++        ScopedSlotImage next(cb);
++        if (!next.valid()) return kStatusNoMemory;
++        *next = slot_;
++        (void)acceptMatch(*next, match);
++        SlotImage::drop(next->find(uid, false));
++        SlotImage::drop(next->find(uid, true));
+         // Twice, so that the other slot does not keep it.
+-        if (!storeLocked(cb, next)) {
++        if (!storeLocked(cb, *next)) {
+             rc = kStatusError;
+         } else if (!keepsVersion1_) {
+-            (void)storeLocked(cb, next);
++            (void)storeLocked(cb, *next);
+         }
+-        next.clear();
+         return rc;
+     }
+ 
+@@ -1113,16 +1188,16 @@ public:
+             if (initRc != kStatusSuccess) return initRc;
+         }
+ 
+-        SlotImage next = slot_;
+-        next.flags |= kSlotFlagHasPasscode;
+-        aks_crypto::wipeMemory(next.wrappedMaster, sizeof next.wrappedMaster);
+-        PasscodeEntry *device = next.find(kUidShared, false);
+-        if (!device) device = next.add(kUidShared, false);
+-        if (!device || !wrapMaster(cb, newPrepared, masterKey_, *device) || !storeLocked(cb, next)) {
+-            next.clear();
++        ScopedSlotImage next(cb);
++        if (!next.valid()) return kStatusNoMemory;
++        *next = slot_;
++        next->flags |= kSlotFlagHasPasscode;
++        aks_crypto::wipeMemory(next->wrappedMaster, sizeof next->wrappedMaster);
++        PasscodeEntry *device = next->find(kUidShared, false);
++        if (!device) device = next->add(kUidShared, false);
++        if (!device || !wrapMaster(cb, newPrepared, masterKey_, *device) || !storeLocked(cb, *next)) {
+             return kStatusError;
+         }
+-        next.clear();
+         if (PasscodeEntry *device = slot_.find(kUidShared, false)) {
+             device->unlockedNow = true;
+             device->everUnlocked = true;
+@@ -1145,14 +1220,18 @@ public:
+         Match match;
+         const int32_t rc = openMasterLocked(kUidShared, oldPrepared, nullptr, cb, verifiedMaster, match);
+         if (rc != kStatusSuccess) return rc;
++        ScopedSlotImage next(cb);
++        if (!next.valid()) {
++            aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
++            return kStatusNoMemory;
++        }
+         uint8_t devKek[kKeyBytes];
+         deriveKekFromDevice(cb, devKek);
+-        SlotImage next = slot_;
+-        next.flags &= ~kSlotFlagHasPasscode;
+-        SlotImage::drop(next.find(kUidShared, false));
+-        const bool ok = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster) && storeLocked(cb, next);
++        *next = slot_;
++        next->flags &= ~kSlotFlagHasPasscode;
++        SlotImage::drop(next->find(kUidShared, false));
++        const bool ok = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next->wrappedMaster) && storeLocked(cb, *next);
+         aks_crypto::wipeMemory(devKek, sizeof devKek);
+-        next.clear();
+         if (!ok) {
+             aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
+             return kStatusError;
+@@ -1172,11 +1251,12 @@ public:
+     int32_t enrollOwnershipTag(const uint8_t tag[kVerifierBytes], const KeybagCallbacks &cb) {
+         if (!initialized_ || corrupted_) return kStatusNotPermitted;
+         if (!tag || !cb.writeSlot) return kStatusBadArgument;
+-        SlotImage next = slot_;
+-        next.flags |= kSlotFlagHasOwnership;
+-        memcpy(next.ownershipTag, tag, kVerifierBytes);
+-        const bool ok = storeLocked(cb, next);
+-        next.clear();
++        ScopedSlotImage next(cb);
++        if (!next.valid()) return kStatusNoMemory;
++        *next = slot_;
++        next->flags |= kSlotFlagHasOwnership;
++        memcpy(next->ownershipTag, tag, kVerifierBytes);
++        const bool ok = storeLocked(cb, *next);
+         if (!ok) return kStatusError;
+         hasOwnership_ = true;
+         return kStatusSuccess;
+@@ -1273,13 +1353,18 @@ public:
+     }
+ 
+     // Validates a serialized 4 KiB slot image (magic, version, SHA-256) for aks_load_bag.
+-    static bool validateSlotBlob(const uint8_t *blob, size_t blobLen) {
++    static bool validateSlotBlob(const uint8_t *blob, size_t blobLen, const KeybagCallbacks &cb) {
+         if (!blob || blobLen != kSlotSize) return false;
+-        SlotImage img;
+-        const bool ok = img.decode(blob);
+-        img.clear();
+-        return ok;
++        ScopedSlotImage img(cb);
++        if (!img.valid()) return false;
++        return img->decode(blob);
++    }
++#if defined(NATIVE_AKS_HOST_TEST)
++    static bool validateSlotBlob(const uint8_t *blob, size_t blobLen) {
++        KeybagCallbacks emptyCb;
++        return validateSlotBlob(blob, blobLen, emptyCb);
+     }
++#endif
+ 
+ private:
+     static uint32_t remainingSec(const PasscodeEntry &e, const KeybagCallbacks &cb) {
+@@ -1304,9 +1389,10 @@ private:
+         PasscodeEntry *entry = slot_.find(uid, false);
+         ++entry->failedAttempts;
+         startBackoff(*entry, cb);
+-        SlotImage next = slot_;
+-        (void)storeLocked(cb, next);
+-        next.clear();
++        ScopedSlotImage next(cb);
++        if (!next.valid()) return;
++        *next = slot_;
++        (void)storeLocked(cb, *next);
+     }
+ };
+ 
 diff --git a/NativeKeyStoreKeybagFile.h b/NativeKeyStoreKeybagFile.h
 index 025b9e2..9bd1d9b 100644
 --- a/NativeKeyStoreKeybagFile.h
@@ -127,3 +662,99 @@ index 025b9e2..9bd1d9b 100644
          }
      }
      if (!err) {
+diff --git a/NativeKeyStoreRefKey.h b/NativeKeyStoreRefKey.h
+index 69e6700..a081ea1 100644
+--- a/NativeKeyStoreRefKey.h
++++ b/NativeKeyStoreRefKey.h
+@@ -171,7 +171,8 @@ template <typename Fn>
+ inline bool dictWalk(DerView dict, Fn &&fn) {
+     DerView body;
+     if (!readExactTlv(dict, kTagSet, body)) return false;
+-    DerView seenKeys[kMaxDictEntries];
++    uint32_t seenOff[kMaxDictEntries];
++    uint32_t seenLen[kMaxDictEntries];
+     size_t seenCount = 0;
+     size_t at = 0;
+     while (at < body.len) {
+@@ -188,9 +189,11 @@ inline bool dictWalk(DerView dict, Fn &&fn) {
+         if (!readTlv(entryBody, keyTag, keyStr, keyLen) || keyTag != kTagUtf8) return false;
+         if (seenCount >= kMaxDictEntries) return false;
+         for (size_t i = 0; i < seenCount; ++i) {
+-            if (viewEq(seenKeys[i], keyStr)) return false;
++            if (viewEq({body.data + seenOff[i], seenLen[i]}, keyStr)) return false;
+         }
+-        seenKeys[seenCount++] = keyStr;
++        seenOff[seenCount] = static_cast<uint32_t>(keyStr.data - body.data);
++        seenLen[seenCount] = static_cast<uint32_t>(keyStr.len);
++        ++seenCount;
+         DerView valSlice{entryBody.data + keyLen, entryBody.len - keyLen};
+         if (!readTlv(valSlice, valTag, valBody, valLen) || keyLen + valLen != entryBody.len) {
+             return false;
+@@ -497,7 +500,9 @@ inline int32_t parseRefKeyBlob(const CryptoOps &crypto, DerView blob, ParsedRefK
+ }
+ 
+ inline int32_t buildRefKeyBlob(const CryptoOps &crypto, int64_t keyClass, int64_t keyType, DerView ed,
+-                               uint8_t keyIdOut[kRefKeyIdSize], DerBuf &blobOut) {
++                               uint8_t keyIdOut[kRefKeyIdSize], DerBuf &blobOut,
++                               uint8_t *outerScratch, size_t outerScratchCap) {
++    if (!outerScratch || outerScratchCap < 1024u) return kReturnNoSpace;
+     if (keyType != kKeyTypeSym) return kReturnUnsupported;
+     if (int32_t r = checkKeyClass(keyClass, kReturnBadArgument)) return r;
+     if (int32_t r = checkAcl(ed, nullptr)) return r;
+@@ -532,13 +537,12 @@ inline int32_t buildRefKeyBlob(const CryptoOps &crypto, int64_t keyClass, int64_
+     }
+ 
+     // Outer dict contains "rk" and optional "ed".
+-    uint8_t outerScratch[1024];
+     DictEntrySpec outerSpecs[2];
+     size_t outerCount = 0;
+     outerSpecs[outerCount++] = {"rk", innerRk.view()};
+     if (ed.data) outerSpecs[outerCount++] = {"ed", ed};
+     blobOut.reset();
+-    if (!writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, sizeof outerScratch)) {
++    if (!writeSortedDict(blobOut, outerSpecs, outerCount, outerScratch, outerScratchCap)) {
+         return kReturnNoSpace;
+     }
+     return kReturnSuccess;
+@@ -633,9 +637,16 @@ inline int32_t unsealPayload(const CryptoOps &crypto, const ParsedRefKey &rk,
+ 
+ // ---- Selector 43 multiplexer ----------------------------------------------------------------
+ 
++constexpr size_t kRefKeyWorkScratchBytes = 1024u + 1024u + kMaxPlaintextSize + 64u;
++
+ inline int32_t handleRefKeyMethod(const CryptoOps &crypto, int32_t /*keybagHandle*/,
+-                                  const uint8_t *in, size_t inLen, DerBuf &out) {
++                                  const uint8_t *in, size_t inLen, DerBuf &out,
++                                  uint8_t *workScratch, size_t workScratchCap) {
+     out.reset();
++    if (!workScratch || workScratchCap < kRefKeyWorkScratchBytes) return kReturnNoSpace;
++    uint8_t *outerScratch = workScratch;
++    uint8_t *blobRaw = workScratch + 1024u;
++    uint8_t *cipherRaw = blobRaw + 1024u;
+     const DerView req{in, inLen};
+     if (!dictValidate(req)) return kReturnBadArgument;
+ 
+@@ -651,7 +662,7 @@ inline int32_t handleRefKeyMethod(const CryptoOps &crypto, int32_t /*keybagHandl
+         if (!dictFind(req, "kt", ktDer) || !readInt(ktDer, keyType)) return kReturnBadArgument;
+         if (!findExternalData(req, edDer)) return kReturnBadArgument;
+         uint8_t keyId[kRefKeyIdSize];
+-        int32_t rc = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, out);
++        int32_t rc = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, out, outerScratch, 1024u);
+         wipeBytes(keyId, sizeof keyId);
+         return rc;
+     }
+@@ -691,11 +702,9 @@ inline int32_t handleRefKeyMethod(const CryptoOps &crypto, int32_t /*keybagHandl
+         if (int32_t r = checkAcl(edDer, "oe")) return r;
+ 
+         uint8_t keyId[kRefKeyIdSize];
+-        uint8_t blobRaw[1024];
+-        uint8_t cipherRaw[kMaxPlaintextSize + 64];
+-        DerBuf blobDer{blobRaw, sizeof blobRaw};
+-        DerBuf cipherDer{cipherRaw, sizeof cipherRaw};
+-        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer);
++        DerBuf blobDer{blobRaw, 1024u};
++        DerBuf cipherDer{cipherRaw, kMaxPlaintextSize + 64u};
++        int32_t r = buildRefKeyBlob(crypto, keyClass, keyType, edDer, keyId, blobDer, outerScratch, 1024u);
+         if (!r) r = sealPayload(crypto, keyClass, keyId, plain, cipherDer);
+         wipeBytes(keyId, sizeof keyId);
+         if (r) return r;
