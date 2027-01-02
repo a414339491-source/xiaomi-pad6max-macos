@@ -387,6 +387,7 @@ static bool ungateDispCcClocks();
 static bool enterDsiUlps();
 static void exitDsiUlps();
 static volatile uint32_t gRecoverSkipBacklight = 0u;
+static YudiMmioGateState gMmioGate = {1u, 0u, 0u, 0u};
 
 int doRecover() {
     if (!gPanel.tlmm.va || !gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.dmaBuf.va)
@@ -552,7 +553,6 @@ static uint32_t gStandbySavedIntf2 = 1u;
 static uint32_t gStandbyConsecFail = 0u;
 static uint32_t gDispCcSavedMask = 0u;
 static bool     gDispCcMaskCaptured = false;
-static YudiMmioGateState gMmioGate = {1u, 0u, 0u, 0u};
 static bool     gDsiInUlps = false;
 static bool     gBiasPinsReady = false;
 static bool     gBiasCut = false;

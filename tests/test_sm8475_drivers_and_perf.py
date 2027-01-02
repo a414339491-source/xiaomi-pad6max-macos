@@ -1036,7 +1036,12 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("sheng_display_standby_mmio_enter", vb_cpp)
         self.assertIn("sheng_display_standby_mmio_exit", vb_cpp)
         self.assertIn("if (prev == val) return;", vb_cpp)
-        # R3-01: mmioReady=1 MUST precede yudi_dpu_vblank_suspend(false) in both doRecover() and exitPanelStandby()
+        # R3-01: mmioReady=1 MUST precede yudi_dpu_vblank_suspend(false) in both doRecover() and exitPanelStandby(),
+        # and gMmioGate must be declared before doRecover() so clang++ arm64e compiles cleanly without undeclared identifier.
+        self.assertLess(
+            esd_cpp2.index("static YudiMmioGateState gMmioGate"),
+            esd_cpp2.index("int doRecover()"),
+        )
         rec_start = esd_cpp2.index("int doRecover()")
         rec_end = esd_cpp2.index("enum PanelStandbyState", rec_start)
         rec_fn = esd_cpp2[rec_start:rec_end]
@@ -1051,6 +1056,93 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             exit_fn.index("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);"),
             exit_fn.index("if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);"),
         )
+        # Freestanding arm64e-apple-macos15 compile regression guard (no -Wno-unused-function, -Wframe-larger-than=1024 -Werror)
+        with tempfile.TemporaryDirectory(prefix="yudi-esd-arm64e-") as td:
+            inc = Path(td) / "inc"
+            for d in ("IOKit", "kern", "mach", "pexpert"):
+                (inc / d).mkdir(parents=True)
+            (inc / "mach/vm_param.h").write_text("#pragma once\n#include <stdint.h>\n#define PAGE_SIZE 16384u\n", encoding="utf-8")
+            (inc / "mach/mach_time.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef struct { uint32_t numer; uint32_t denom; } mach_timebase_info_data_t;\n"
+                'extern "C" uint64_t mach_absolute_time(void);\n'
+                'extern "C" void clock_timebase_info(mach_timebase_info_data_t *);\n',
+                encoding="utf-8",
+            )
+            (inc / "kern/clock.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                'extern "C" void nanoseconds_to_absolutetime(uint64_t, uint64_t *);\n'
+                'extern "C" void absolutetime_to_nanoseconds(uint64_t, uint64_t *);\n'
+                'extern "C" void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *);\n'
+                "#define NSEC_PER_MSEC 1000000u\n#define NSEC_PER_USEC 1000u\n",
+                encoding="utf-8",
+            )
+            (inc / "kern/sched_prim.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef void *event_t;\ntypedef int wait_result_t;\ntypedef void *thread_t;\n"
+                "enum { THREAD_UNINT = 0, THREAD_ABORTSAFE = 1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2 };\n"
+                'extern "C" wait_result_t assert_wait(event_t, int);\n'
+                'extern "C" wait_result_t assert_wait_deadline(event_t, int, uint64_t);\n'
+                'extern "C" wait_result_t thread_block(void *);\n'
+                'extern "C" void clear_wait(thread_t, wait_result_t);\n'
+                'extern "C" void thread_wakeup(event_t);\n'
+                "#define THREAD_CONTINUE_NULL ((void *)0)\n",
+                encoding="utf-8",
+            )
+            (inc / "kern/thread.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef void *thread_t;\ntypedef void (*thread_continue_t)(void *, int);\ntypedef int kern_return_t;\n"
+                "#define KERN_SUCCESS 0\n"
+                'extern "C" thread_t current_thread(void);\n'
+                'extern "C" void thread_set_thread_name(thread_t, const char *);\n'
+                'extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);\n'
+                'extern "C" void thread_deallocate(thread_t);\n',
+                encoding="utf-8",
+            )
+            (inc / "pexpert/pexpert.h").write_text(
+                '#pragma once\nextern "C" int PE_parse_boot_argn(const char *, void *, int);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOLib.h").write_text(
+                "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+                "typedef int32_t IOReturn;\ntypedef uint32_t IOOptionBits;\n"
+                "typedef uint64_t IOPhysicalAddress;\ntypedef uint64_t IOByteCount;\ntypedef uint64_t IOVirtualAddress;\n"
+                "enum { kIODirectionInOut = 0, kIOMapInhibitCache = 0x400, kIOMapWriteCombineCache = 0x200, kIOMapAnywhere = 1 };\n"
+                'extern "C" void IOLog(const char *, ...);\n'
+                'extern "C" void IOSleep(unsigned);\n'
+                'extern "C" void IODelay(unsigned);\n'
+                'extern "C" int snprintf(char *, size_t, const char *, ...);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOLocks.h").write_text(
+                "#pragma once\nstruct IOLock;\n"
+                'extern "C" IOLock *IOLockAlloc(void);\n'
+                'extern "C" void IOLockLock(IOLock *);\n'
+                'extern "C" void IOLockUnlock(IOLock *);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOMemoryDescriptor.h").write_text(
+                "#pragma once\n#include <IOKit/IOLib.h>\n"
+                "class IOMemoryMap { public: IOVirtualAddress getVirtualAddress(); void release(); };\n"
+                "class IOMemoryDescriptor { public:\n"
+                "  static IOMemoryDescriptor *withPhysicalAddress(IOPhysicalAddress, IOByteCount, IOOptionBits);\n"
+                "  IOMemoryMap *map(IOOptionBits = 0);\n"
+                "  IOMemoryMap *createMappingInTask(void *, IOVirtualAddress, IOOptionBits, IOByteCount = 0, IOByteCount = 0);\n"
+                "  void release();\n"
+                "};\nextern void *kernel_task;\n",
+                encoding="utf-8",
+            )
+            esd_obj = Path(td) / "YudiPanelEsd.o"
+            subprocess.run(
+                [
+                    "xcrun", "clang++", "-std=c++17", "-target", "arm64e-apple-macos15",
+                    "-O2", "-fno-exceptions", "-fno-rtti", "-mgeneral-regs-only",
+                    "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024",
+                    "-I", str(inc), "-I", str(REPO / "package"),
+                    "-c", str(REPO / "package/YudiPanelEsd.cpp"), "-o", str(esd_obj),
+                ],
+                check=True,
+            )
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("unixnu_dpu_ubwc_scanout", stg)
