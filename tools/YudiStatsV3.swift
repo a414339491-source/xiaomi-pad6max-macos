@@ -757,15 +757,24 @@ enum YudiProblemReport {
 
         // 4. Concurrent bounded subprocess pipe reader with > 2 MB synthetic stdout + 100 KB stderr
         let pipeRes = YudiSubprocess.runBounded(
-            executable: "/usr/bin/python3",
-            arguments: ["-c", "import sys; sys.stdout.write('A'*2200000); sys.stdout.flush(); sys.stderr.write('E'*100000); sys.stderr.flush()"],
+            executable: "/bin/sh",
+            arguments: [
+                "-c",
+                "set -e; export LC_ALL=C; (/bin/dd if=/dev/zero bs=10000 count=10 2>/dev/null | /usr/bin/tr '\\000' 'E' >&2) & p=$!; /bin/dd if=/dev/zero bs=10000 count=220 2>/dev/null | /usr/bin/tr '\\000' 'A'; wait \"$p\"",
+            ],
             maxStdoutBytes: 1_500_000,
             maxStderrBytes: 65_536,
             timeoutSeconds: 15.0
         )
         if pipeRes.status != 0 || pipeRes.timedOut { return fail("bounded pipe test failed status=\(pipeRes.status) timedOut=\(pipeRes.timedOut)") }
-        if !pipeRes.truncated || pipeRes.stdoutText.utf8.count > 1_500_000 {
+        if !pipeRes.truncated || pipeRes.stdoutText.utf8.count != 1_500_000 {
             return fail("bounded pipe failed to cap stdout: truncated=\(pipeRes.truncated) len=\(pipeRes.stdoutText.utf8.count)")
+        }
+        if pipeRes.stderrText.utf8.count != 65_536 {
+            return fail("bounded pipe failed to cap stderr: len=\(pipeRes.stderrText.utf8.count)")
+        }
+        if !pipeRes.stdoutText.utf8.allSatisfy({ $0 == 65 }) || !pipeRes.stderrText.utf8.allSatisfy({ $0 == 69 }) {
+            return fail("bounded pipe unexpected payload bytes")
         }
 
         print("YudiStats --self-test-diag: PASS")
