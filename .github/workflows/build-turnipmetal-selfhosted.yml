@@ -151,7 +151,7 @@ jobs:
           git -C yudi-port-lab checkout --force "$TARGET_SHA"
           git -C yudi-port-lab clean -fdx
 
-          TURNIP_SHA="9800a18bd7751120d14d04333ea1735c7b4d87b3"
+          TURNIP_SHA="20f51840c8c2849e208c6e60def9065c5ec51d14"
           if [ ! -d TurnipMetal-build-src/.git ]; then
             rm -rf TurnipMetal-build-src
             git_retry git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal-build-src

@@ -947,6 +947,8 @@ final class SystemStatsModel: ObservableObject {
     private var lastSensorLux: Int = -1
     private var autoBrightPauseUntil: CFAbsoluteTime = 0
     private var cachedPlatformSvc: io_service_t = 0
+    private var cachedAudioSvc: io_service_t = 0
+    private var lastSyncedSpeakerAngle: Int = -1
 
     private var caffeinateProc: Process?
     private var timer: Timer?
@@ -1028,6 +1030,10 @@ final class SystemStatsModel: ObservableObject {
         if cachedPlatformSvc != 0 {
             IOObjectRelease(cachedPlatformSvc)
             cachedPlatformSvc = 0
+        }
+        if cachedAudioSvc != 0 {
+            IOObjectRelease(cachedAudioSvc)
+            cachedAudioSvc = 0
         }
     }
 
@@ -1254,6 +1260,36 @@ final class SystemStatsModel: ObservableObject {
         return 0
     }
 
+    private func currentActiveDisplayAngle() -> Int {
+        let raw = CGDisplayRotation(CGMainDisplayID())
+        if raw.isFinite {
+            let norm = ((Int(raw.rounded()) % 360) + 360) % 360
+            if norm == 0 || norm == 90 || norm == 180 || norm == 270 {
+                return norm
+            }
+        }
+        let fallback = readDisplayAngle()
+        let norm = ((fallback % 360) + 360) % 360
+        return (norm == 0 || norm == 90 || norm == 180 || norm == 270) ? norm : 0
+    }
+
+    private func syncSpeakerRotation(_ angle: Int) {
+        guard angle == 0 || angle == 90 || angle == 180 || angle == 270 else { return }
+        if cachedAudioSvc == 0 {
+            cachedAudioSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ShengAudio"))
+        }
+        guard cachedAudioSvc != 0 else { return }
+        if angle == lastSyncedSpeakerAngle { return }
+        let kr = IORegistryEntrySetCFProperty(cachedAudioSvc, "YudiSpeakerRotation" as CFString, NSNumber(value: angle))
+        if kr == KERN_SUCCESS {
+            lastSyncedSpeakerAngle = angle
+        } else {
+            IOObjectRelease(cachedAudioSvc)
+            cachedAudioSvc = 0
+            lastSyncedSpeakerAngle = -1
+        }
+    }
+
     private func applyDisplayAngle(_ angle: Int) {
         loadMonitorPanel()
         guard let mgrCls = NSClassFromString("MPDisplayMgr") as? NSObject.Type else { return }
@@ -1269,7 +1305,9 @@ final class SystemStatsModel: ObservableObject {
                let method = class_getInstanceMethod(type(of: d), setOriSel) {
                 let imp = unsafeBitCast(method_getImplementation(method), to: SetOriIMP.self)
                 imp(d, setOriSel, Int32(angle))
+                self.lastRotateTime = CFAbsoluteTimeGetCurrent()
                 self.displayAngle = angle
+                syncSpeakerRotation(angle)
                 notifyUI()
                 break
             }
@@ -1546,8 +1584,11 @@ final class SystemStatsModel: ObservableObject {
                 sampleBattery()
                 lastBattTime = now
             }
-            displayAngle = readDisplayAngle()
         }
+        if (now - lastRotateTime) >= 0.8 {
+            displayAngle = currentActiveDisplayAngle()
+        }
+        syncSpeakerRotation(displayAngle)
 
         let fmtSpeed: (Double) -> String = { kb in
             if kb < 0.5 { return "0 K" }

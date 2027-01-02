@@ -4,6 +4,7 @@ KBP_REPLS = [
     ('#include <IOKit/IOService.h>',
      '#include <IOKit/IOService.h>\n'
      '#include <IOKit/IOPlatformExpert.h>\n'
+     '#include <IOKit/IOMessage.h>\n'
      '#define YUDI_STANDBY_WITH_BOOTARG 1\n'
      '#include "YudiStandbyPolicy.h"'),
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
@@ -17,6 +18,7 @@ KBP_REPLS = [
      '    if (IOService *plat = IOService::getPlatform()) {\n'
      '        plat->setProperty("YudiKeyboardAttached", attached ? kOSBooleanTrue : kOSBooleanFalse);\n'
      '        plat->setProperty("YudiKeyboardHall", (uint64_t)hallMask, 32);\n'
+     '        plat->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("YudiKeyboardAttached"));\n'
      '    }\n'
      '}'),
     ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
@@ -491,16 +493,25 @@ KBP_REPLS = [
      '    IOLog("[YUDI-KBD] serving att=%d probed=%d\\n", kb->attached ? 1 : 0, gKbdProbed ? 1 : 0);\n'
      '    serve();\n'
      '}'),
+    ('    kb->hid = createHid();\n'
+     '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);',
+     '    if (!kb->hid) kb->hid = createHid();\n'
+     '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);'),
     ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
      '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;',
      '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
      '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;\n'
      '    publishCoverAttachment(true, (uint32_t)(native_keyboard_stats[9] & 3));'),
     ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
-     '    if (IOService *hid = kb->hid) {',
+     '    if (IOService *hid = kb->hid) {\n'
+     '        kb->hid = nullptr;\n'
+     '        hid->terminate();\n'
+     '        hid->release();\n'
+     '    }',
      '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
-     '    publishCoverAttachment(false, (uint32_t)(native_keyboard_stats[9] & 3));\n'
-     '    if (IOService *hid = kb->hid) {'),
+     '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);\n'
+     '    releaseInputs();\n'
+     '    publishCoverAttachment(false, (uint32_t)(native_keyboard_stats[9] & 3));'),
     ('void readHall() {\n'
      '    Keyboard *kb = gKb;\n'
      '    const bool wasLid = kb->lid;\n'
@@ -508,7 +519,12 @@ KBP_REPLS = [
      '    kb->tablet = !level(PinTablet);\n'
      '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
      '    publishLid(kb->lid, kb->lid != wasLid);\n'
-     '    const bool enabled = !kb->lid && !kb->tablet;',
+     '    const bool enabled = !kb->lid && !kb->tablet;\n'
+     '    if (enabled == kb->inputEnabled) return;\n'
+     '    kb->inputEnabled = enabled;\n'
+     '    native_keyboard_stats[10] = enabled;\n'
+     '    if (!enabled) releaseInputs();\n'
+     '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);',
      'void readHall() {\n'
      '    if (!gKbdUseHall) return;\n'
      '    Keyboard *kb = gKb;\n'
@@ -518,7 +534,12 @@ KBP_REPLS = [
      '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
      '    publishCoverAttachment(kb->attached, (uint32_t)(native_keyboard_stats[9] & 3));\n'
      '    publishLid(kb->lid, kb->lid != wasLid);\n'
-     '    const bool enabled = !kb->lid && !kb->tablet;'),
+     '    const bool enabled = !kb->lid && !kb->tablet;\n'
+     '    if (enabled == kb->inputEnabled) return;\n'
+     '    kb->inputEnabled = enabled;\n'
+     '    native_keyboard_stats[10] = enabled;\n'
+     '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);\n'
+     '    if (!enabled) releaseInputs();'),
     ('void publishLid(bool closed, bool changed) {\n'
      '    __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);\n'
      '    if (changed) IOLog(kLidLog, closed ? "closed" : "open");\n'
