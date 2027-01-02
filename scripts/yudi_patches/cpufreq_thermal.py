@@ -178,10 +178,16 @@ CF_REPLS = [
      '            curRecMask = effectiveRecMask;\n'
      '            __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);\n'
      '        }'),
+    ('extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));',
+     'extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));\n'
+     'extern volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
+     'bool sheng_dp_is_active(void) __attribute__((weak_import));\n'
+     'void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));'),
     ('    for (;;) {\n'
      '        IOSleep(fastPoll ? 8 : 16);',
      '    for (;;) {\n'
-     '        const bool panelOffLoop = (&native_legacy_panel_off &&\n'
+     '        const bool extDispOn = (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) || (&sheng_dp_is_active && sheng_dp_is_active());\n'
+     '        const bool panelOffLoop = !extDispOn && (&native_legacy_panel_off &&\n'
      '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
      '        IOSleep(panelOffLoop ? yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_CPUFREQ_MS, YUDI_SB_OPT_CPUFREQ_MS) : (fastPoll ? 8u : (quietPoll ? 32u : 16u)));'),
     ('            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
@@ -409,7 +415,8 @@ CF_REPLS = [
      '        ++count;\n'
      '    }\n'
      '    if (gMemBcm.mm0.found) {\n'
-     '        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+     '        const bool extDispOn = (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) || (&sheng_dp_is_active && sheng_dp_is_active());\n'
+     '        const bool panelOff = !extDispOn && (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
      '        mm0Vote = panelOff ? 0u : 0x3fffu;\n'
      '        addrs[count] = gMemBcm.mm0.address;\n'
      '        vcds[count] = gMemBcm.mm0.vcd;\n'
@@ -559,6 +566,24 @@ CF_REPLS = [
      '                }\n'
      '            }\n'
      '            if (want > cur[d]) {'),
+    ('    auto gpuSubmitCount = [&]() -> uint32_t {\n'
+     '        if (&native_adreno_submit_count) return native_adreno_submit_count();\n'
+     '        if (!&native_adreno_method_stats) return 0;\n'
+     '        return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];\n'
+     '    };',
+     '    auto gpuSubmitCount = [&]() -> uint32_t {\n'
+     '        uint32_t total = 0;\n'
+     '        if (&native_adreno_submit_count) total = native_adreno_submit_count();\n'
+     '        else if (&native_adreno_method_stats) total = native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];\n'
+     '        if (&sheng_ext_display_stats) {\n'
+     '            uint32_t e[12] = {};\n'
+     '            sheng_ext_display_stats(e);\n'
+     '            total += e[8];\n'
+     '        }\n'
+     '        return total;\n'
+     '    };'),
+    ('        if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats)) {',
+     '        if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats || &sheng_ext_display_stats)) {'),
     ('    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,\n'
      '        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\\n",\n'
      '        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,\n'

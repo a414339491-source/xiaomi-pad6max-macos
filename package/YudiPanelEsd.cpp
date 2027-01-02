@@ -7,6 +7,7 @@
 // (matching stock DisplayDxe.efi 0x1250c..0x12544), resumes video mode, kicks KTZ8866, and reloads touch FW.
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -31,6 +32,9 @@ extern "C" void yudi_touch_request_reload(void) __attribute__((weak_import));
 extern "C" void yudi_touch_check_alive(void) __attribute__((weak_import));
 extern "C" void yudi_dpu_vblank_suspend(bool suspend) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
 // [0] state (0=awake,1=sleeping,2=asleep,3=waking,4=faulted), [1] sleeps, [2] wakes, [3] fails,
 // [4] mode (0=off,1=1C,2=1D+DISP_CC,3=1E+bias), [5] last_err, [6] clk_gated_now, [7] clk_gate_ops
@@ -162,6 +166,7 @@ struct PanelEsdState {
     MmioWin intf2;
     MmioWin dispCc;
     MmioWin dmaBuf;
+    IOLock *dispCcLock = nullptr;
     uint32_t enabled = 0;
     uint32_t started = 0;
     uint32_t recoveries = 0;
@@ -643,7 +648,7 @@ static void exitDsiUlps() {
     yudi_panel_ulps_stats[2] = yudi_panel_ulps_stats[2] + 1u;
 }
 
-static bool ungateDispCcClocks() {
+static bool ungateDispCcClocksLocked() {
     if (!gDispCcClocksGated || !gPanel.dispCc.va) {
         gDispCcClocksGated = false;
         yudi_panel_standby_stats[6] = 0u;
@@ -666,7 +671,24 @@ static bool ungateDispCcClocks() {
     return allOk;
 }
 
+static bool ungateDispCcClocks() {
+    if (gPanel.dispCcLock) IOLockLock(gPanel.dispCcLock);
+    const bool ok = ungateDispCcClocksLocked();
+    if (gPanel.dispCcLock) IOLockUnlock(gPanel.dispCcLock);
+    return ok;
+}
+
+static inline bool externalDpActive() {
+    return ((&native_external_display_active != nullptr) &&
+            __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0u) ||
+           ((&sheng_dp_dpu_is_active != nullptr) && sheng_dp_dpu_is_active()) ||
+           ((&sheng_dp_is_active != nullptr) && sheng_dp_is_active());
+}
+
 static bool gateDispCcClocks() {
+    if (gPanel.dispCcLock) IOLockLock(gPanel.dispCcLock);
+    struct Unlocker { ~Unlocker() { if (gPanel.dispCcLock) IOLockUnlock(gPanel.dispCcLock); } } guard;
+    if (externalDpActive()) return false;
     if (!gPanel.dispCc.va || gDispCcClocksGated) return gDispCcClocksGated;
     // Safety precondition: MDSS_GDSC must be powered on (bit 31) and AHB active (CLK_OFF bit 31 == 0).
     const uint32_t gdsc = rd32(gPanel.dispCc.va, kDispCcMdssGdsc);
@@ -830,9 +852,10 @@ static bool enterPanelStandby() {
     }
 
     // 5. Stage 1D (yudi-panel-standby >= 2): enter Dual-DSI PHY ULPS (HPG) before gating SM8475 DISP_CC branch clocks.
+    //    NEVER gate DISP_CC clocks while external DP (CTL_1/INTF_0) is active (clamshell / external monitor).
     bool ulpsOk = false;
     bool gatedOk = false;
-    if (gStandbyEnabled >= 2u) {
+    if (gStandbyEnabled >= 2u && !externalDpActive()) {
         ulpsOk = enterDsiUlps();
         gatedOk = gateDispCcClocks();
         if (!gatedOk && ulpsOk) {
@@ -1133,8 +1156,20 @@ void panelEsdWorker(void *, wait_result_t) {
 
 } // namespace
 
+extern "C" bool yudi_panel_ensure_mdss_clocks(void) {
+    if (gPanel.dispCcLock) IOLockLock(gPanel.dispCcLock);
+    const bool wasGated = gDispCcClocksGated;
+    const bool ok = wasGated ? ungateDispCcClocksLocked() : true;
+    if (gPanel.dispCcLock) IOLockUnlock(gPanel.dispCcLock);
+    if (wasGated && ok) {
+        IOLog("[YUDI-PANEL] ungated DISP_CC clocks for external DP hotplug\n");
+    }
+    return ok;
+}
+
 extern "C" void yudi_panel_esd_start(void) {
-    if (gPanel.started) return;
+    if (__atomic_exchange_n(&gPanel.started, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    if (!gPanel.dispCcLock) gPanel.dispCcLock = IOLockAlloc();
     unsigned en = 0; // Read-only ESD monitor by default; panel-esd=1 enables GPIO ESD recovery, panel-esd=2 adds PWM_OUT=0 recovery
     (void)PE_parse_boot_argn("panel-esd", &en, sizeof(en));
     gPanel.enabled = en;
@@ -1174,7 +1209,6 @@ extern "C" void yudi_panel_esd_start(void) {
     }
     armEsdRisingLatch(kPinEsd0);
     armEsdRisingLatch(kPinEsd1);
-    gPanel.started = 1u;
     thread_t th = nullptr;
     if (kernel_thread_start(panelEsdWorker, nullptr, &th) == KERN_SUCCESS && th)
         thread_deallocate(th);

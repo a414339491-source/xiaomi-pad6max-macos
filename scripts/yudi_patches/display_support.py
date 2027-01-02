@@ -51,9 +51,8 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 /* Compatibility shims for UniXNU main (strong definitions so LC_DYLD_CHAINED_FIXUPS has 0 imports).
  * Note: sheng_system_sleeping is owned by ShengSleep.cpp; sheng_display_standby_* are owned by YudiPanelEsd.cpp;
  * sheng_dpu_vblank_* are owned by YudiDpuVblank.cpp; native_dpu_ubwc_* / native_dpu_set_scanout_slot are owned
- * by YudiDpu81Backend.cpp. */
+ * by YudiDpu81Backend.cpp; native_external_display_active is owned by ShengExternalDisplay.cpp. */
 /* arm64_platform_idle_enter_hook / arm64_platform_idle_resume_hook are provided by patches/xnu-12377/sheng-psci-idle.patch in osfmk/arm64/cpu.c. */
-extern "C" volatile uint32_t native_external_display_active = 0;
 extern "C" void sheng_gpu_note_display_wait(void) {}
 /* Optional planar IOSurface & DSI backlight hooks referenced by GopFramebuffer@94af491. */
 extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) { return 0; }
