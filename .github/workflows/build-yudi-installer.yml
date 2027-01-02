@@ -291,7 +291,7 @@ jobs:
           krel = sys.argv[2]
           mod_dir = root / "lib/modules" / krel
           keep = set()
-          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "apfs"):
+          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "apfs", "qcom_q6v5_pas", "qcom_sysmon", "qcom_battmgr", "ucsi_glink"):
               out = subprocess.check_output(
                   ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mod],
                   text=True,
@@ -326,10 +326,14 @@ jobs:
           print(f"Kept {len(keep)} required kernel modules (pruned {removed} unused modules)")
           PY
           depmod -b "$ROOT" "$KREL"
-          # Hard CI gate: verify zero missing dependencies for Wi-Fi, Touch, and APFS!
+          # Hard CI gate: verify zero missing dependencies for Wi-Fi, Touch, Battery, and APFS!
           modprobe -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
           modprobe -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
           modprobe -d "$ROOT" -S "$KREL" --show-depends apfs
+          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_q6v5_pas
+          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_sysmon
+          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_battmgr
+          modprobe -d "$ROOT" -S "$KREL" --show-depends ucsi_glink
           du -sh "$ROOT/lib/modules/$KREL"
 
           # Standard redistributable linux-firmware WCN6855 hw2.0/hw2.1 Wi-Fi + regulatory.db (decompressed)
@@ -358,11 +362,17 @@ jobs:
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/yudi_bt_patcher.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_disk.py installer/backend/yudi_ota_common.py installer/backend/yudi_super_lp.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/yudi_bt_patcher.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          cp tools/yudi-ota.py "$ROOT/opt/yudi/yudi-ota.py"
+          chmod 0755 "$ROOT/opt/yudi/yudi-ota.py"
           cp -a installer/backend/qca_bt_tools "$ROOT/opt/yudi/"
           chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
-          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/yudi_identity.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
+          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/yudi_hidpi.py scripts/patch_yudi_adt.py scripts/yudi_identity.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py scripts/pure_zstd.py scripts/yudi_start_image.py "$ROOT/opt/yudi/scripts/"
+          # Build & stage YudiStartStage (YDSTART1 ARM64 boot switcher)
+          sh scripts/build_yudi_start_stage.sh "$ROOT/opt/yudi/start.bin"
+          # Ensure cropped QR LVGL bitmap header exists
+          test -f installer/ui/qq_qr_bitmap.h
 
           # Pure-Python UniXNU XnuPrelink (pinned commit 6a8a3639 -> XnuPrelink 0ac4483f) + macOS 27.3 26C5035r profile
           git clone https://github.com/UniXNU/UniXNU.git /tmp/UniXNU
@@ -398,9 +408,13 @@ jobs:
           root = pathlib.Path(sys.argv[1])
           ver = sys.argv[2]
           pb = root / "opt/yudi/prebuilts"
-          for req in ("boot_slot.py", "yudi_assemble.py", "yudi_bt_patcher.py", "yudi_data_seed.py", "yudi_setup.py", "mkbootimg_v4.py"):
+          for req in ("boot_slot.py", "yudi_disk.py", "yudi_ota_common.py", "yudi_super_lp.py", "yudi_assemble.py", "yudi_bt_patcher.py", "yudi_data_seed.py", "yudi_setup.py", "mkbootimg_v4.py", "start.bin"):
               assert (root / "opt/yudi" / req).is_file(), f"Missing /opt/yudi/{req}"
+          assert (root / "opt/yudi/scripts/yudi_start_image.py").is_file(), "Missing /opt/yudi/scripts/yudi_start_image.py"
+          assert (root / "opt/yudi/scripts/pure_zstd.py").is_file(), "Missing /opt/yudi/scripts/pure_zstd.py"
           assert (root / "opt/yudi/qca_bt_tools/native_macos27.py").is_file(), "Missing qca_bt_tools/native_macos27.py"
+          assert (root / "opt/yudi/scripts/yudi_hidpi.py").is_file(), "Missing /opt/yudi/scripts/yudi_hidpi.py"
+          assert (root / "opt/yudi/scripts/build_yudi_v15_addon.py").is_file(), "Missing build_yudi_v15_addon.py"
           asm_txt = (root / "opt/yudi/yudi_assemble.py").read_text(encoding="utf-8")
           assert "<32sQQII32s40s" in asm_txt, "SHNGROOT v2 128-byte layout missing in yudi_assemble.py"
           assert "--vroot-key" in asm_txt, "VROOTKEY injection missing in yudi_assemble.py"
@@ -497,7 +511,53 @@ jobs:
           printf 'root:x:0:\n' > "$ROOT/etc/group"
           ln -sf /run/resolv.conf "$ROOT/etc/resolv.conf"
 
-          # Pack initramfs.cpio.gz
+          # 1. Pack slim OTA initramfs (excluding bulky offline /opt/yudi/prebuilts/) and wrap into /opt/yudi/setup.pongfat1
+          #    so fresh dual-boot installs embed a compact, yudi.wish=-patchable YDSTART1 setup payload (< 192 MiB total!).
+          (cd "$ROOT" && find . ! -path './opt/yudi/prebuilts' ! -path './opt/yudi/prebuilts/*' | sort | cpio -o -H newc --quiet | gzip -9 > /tmp/out/initramfs-ota.cpio.gz)
+          mkdir -p /tmp/fat-ota/EFI/UniXNU/Payloads
+          cp /tmp/out/Image /tmp/fat-ota/EFI/UniXNU/Payloads/Image
+          cp /tmp/out/initramfs-ota.cpio.gz /tmp/fat-ota/EFI/UniXNU/Payloads/initramfs.cpio.gz
+          cp /tmp/out/sm8475-xiaomi-yudi.dtb /tmp/fat-ota/EFI/UniXNU/Payloads/sm8475-xiaomi-yudi.dtb
+          cat > /tmp/fat-ota/EFI/UniXNU/unixnu.toml <<'TOML'
+          version = 1
+          [boot]
+          timeout = 0
+          default = "installer"
+          [kits]
+          autoload = false
+          [[entry]]
+          id = "installer"
+          title = "Xiaomi Pad 6 Max 14 macOS Installer (Linux 6.13)"
+          type = "linux"
+          path = "Payloads/Image"
+          dtb = "Payloads/sm8475-xiaomi-yudi.dtb"
+          initrd = "Payloads/initramfs.cpio.gz"
+          args = "rdinit=/init console=tty0 panic=30 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1 yudi.wish=                "
+          TOML
+          python3 - <<'PY'
+          import os, pathlib, struct, subprocess, zlib
+          stage = pathlib.Path("/tmp/fat-ota")
+          total_content = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+          size_mib = max(48, ((total_content // (1024 * 1024)) + 8 + 7) // 8 * 8)
+          fat_path = pathlib.Path("/tmp/out/setup-ota.fat")
+          fat_path.unlink(missing_ok=True)
+          env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
+          subprocess.run(
+              ["mformat", "-C", "-F", "-T", str(size_mib * 2048), "-v", "YUDIOTA", "-N", "59554449", "-i", str(fat_path), "::"],
+              env=env, check=True, stdout=subprocess.DEVNULL,
+          )
+          for entry in sorted(stage.iterdir()):
+              subprocess.run(["mcopy", "-i", str(fat_path), "-s", "-Q", "-m", str(entry), "::/"], env=env, check=True)
+          fat_bytes = fat_path.read_bytes()
+          assert b"yudi.wish=                " in fat_bytes, "setup.pongfat1 missing fixed-width yudi.wish slot"
+          hdr = bytearray(4096)
+          struct.pack_into("<8sIIQI", hdr, 0, b"PONGFAT1", 1, 4096, len(fat_bytes), zlib.crc32(fat_bytes) & 0xFFFFFFFF)
+          out_pf = pathlib.Path("/tmp/initramfs/opt/yudi/setup.pongfat1")
+          out_pf.write_bytes(bytes(hdr) + fat_bytes)
+          print(f"Staged slim OTA {out_pf} ({out_pf.stat().st_size / 1048576:.1f} MiB)")
+          PY
+
+          # 2. Pack full standalone initramfs.cpio.gz (includes offline prebuilts + staged setup.pongfat1)
           (cd "$ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -9 > /tmp/out/initramfs.cpio.gz)
           ls -lh /tmp/out/initramfs.cpio.gz
 
@@ -523,7 +583,7 @@ jobs:
           path = "Payloads/Image"
           dtb = "Payloads/sm8475-xiaomi-yudi.dtb"
           initrd = "Payloads/initramfs.cpio.gz"
-          args = "rdinit=/init console=tty0 panic=30 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1"
+          args = "rdinit=/init console=tty0 panic=30 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1 yudi.wish=                "
           TOML
           python3 - <<'PY'
           import gzip, hashlib, os, pathlib, struct, subprocess, sys, zlib

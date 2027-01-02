@@ -631,6 +631,39 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
         "  }\n"
         "  unmap_all(&m);\n"
         "}\n\n"
+        "int boot_reset_next(int target, char *text, size_t cap) {\n"
+        "  struct reset_maps m;\n"
+        "  uint8_t before = 0, after = 0;\n"
+        "  if (!ns_known_target((unsigned)target)) {\n"
+        "    if (text && cap) snprintf(text, cap, \"next: invalid target %d\", target);\n"
+        "    return -1;\n"
+        "  }\n"
+        "  int rc = open_maps(&m, 1);\n"
+        "  if (rc || m.f.owner != m.a.ee) {\n"
+        "    if (text && cap) snprintf(text, cap, \"next: open rc=%d owner=%d\", rc, m.f.owner);\n"
+        "    unmap_all(&m);\n"
+        "    return rc ? rc : 5;\n"
+        "  }\n"
+        "  rc = br_set_next_target(m.obs, m.chn, &m.a, m.f.apid, target, &before, &after);\n"
+        "  if (!rc) {\n"
+        "    __atomic_store_n(&boot_reset_bootloader_marked, target == NS_FASTBOOT ? 1 : 0, __ATOMIC_RELEASE);\n"
+        "  }\n"
+        "  if (text && cap) snprintf(text, cap, \"next: target=%d sdam48 %02x->%02x rc=%d\", target, before, after, rc);\n"
+        "  unmap_all(&m);\n"
+        "  return rc;\n"
+        "}\n\n"
+        "int boot_reset_next_read(void) {\n"
+        "  struct reset_maps m;\n"
+        "  int val = -2;\n"
+        "  if (open_maps(&m, 0) == 0) {\n"
+        "    struct br_ns_ctx ctx = {m.obs, NULL, &m.a, m.f.apid};\n"
+        "    const struct ns_cells cells = {br_ns_read_cb, NULL, &ctx};\n"
+        "    val = ns_get(&cells);\n"
+        "    if (val == NS_NONE && __atomic_load_n(&boot_reset_bootloader_marked, __ATOMIC_ACQUIRE)) val = NS_FASTBOOT;\n"
+        "  }\n"
+        "  unmap_all(&m);\n"
+        "  return val;\n"
+        "}\n\n"
         "// The arbiter and the SDAM cell, read only.",
     ),
     (
@@ -837,6 +870,7 @@ BOOT_DIAG_EXPORT_C = """\
 #include <stdint.h>
 #include <string.h>
 #include "AksDiagExport.h"
+#include "NextStart.h"
 
 volatile uint32_t boot_diag_files = 0;
 volatile uint32_t boot_diag_alloc = 0;
@@ -996,25 +1030,39 @@ extern uint32_t yudi_h264_ok __attribute__((weak_import));
 extern uint32_t yudi_h264_err __attribute__((weak_import));
 extern uint32_t yudi_h264_sessions __attribute__((weak_import));
 extern uint32_t yudi_h264_active __attribute__((weak_import));
+extern uint32_t yudi_hevc_ok __attribute__((weak_import));
+extern uint32_t yudi_hevc_err __attribute__((weak_import));
+extern uint32_t yudi_hevc_sessions __attribute__((weak_import));
+extern uint32_t yudi_hevc_active __attribute__((weak_import));
+extern uint32_t yudi_vp9_ok __attribute__((weak_import));
+extern uint32_t yudi_vp9_err __attribute__((weak_import));
+extern uint32_t yudi_vp9_sessions __attribute__((weak_import));
+extern uint32_t yudi_vp9_active __attribute__((weak_import));
 
-/* Probe readiness precedes firmware boot. Only count visible H.264 pictures
- * returned by Iris, and expose failures even if VT could not register. */
+/* Probe readiness precedes firmware boot. Count visible pictures returned by
+ * Iris for H.264, HEVC and VP9, and expose failures even if VT could not register. */
 static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char buf[256];
+  char buf[512];
   const volatile int32_t *v = native_video_stats;
   int n = snprintf(buf, sizeof(buf),
       "vpu=%d rc=%d vt=%u h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u "
+      "hevc_ok=%u hevc_err=%u hevc_sessions=%u hevc_active=%u "
+      "vp9_ok=%u vp9_err=%u vp9_sessions=%u vp9_active=%u "
       "core=%d last_error=%d recoveries=%d",
       v ? v[0] : 0, v ? v[1] : 0, YUDI_LOAD32(vt_paravirt_stage),
       YUDI_LOAD32(yudi_h264_ok), YUDI_LOAD32(yudi_h264_err),
       YUDI_LOAD32(yudi_h264_sessions), YUDI_LOAD32(yudi_h264_active),
+      YUDI_LOAD32(yudi_hevc_ok), YUDI_LOAD32(yudi_hevc_err),
+      YUDI_LOAD32(yudi_hevc_sessions), YUDI_LOAD32(yudi_hevc_active),
+      YUDI_LOAD32(yudi_vp9_ok), YUDI_LOAD32(yudi_vp9_err),
+      YUDI_LOAD32(yudi_vp9_sessions), YUDI_LOAD32(yudi_vp9_active),
       v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0);
   if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
   return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, yudi_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264 decoder output counts");
+            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264/HEVC/VP9 decoder output counts");
 
 extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));
 
@@ -1207,6 +1255,90 @@ static int yudi_sleep_status_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern_yudi, OID_AUTO, sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             yudi_sleep_status_sysctl, "A", "SM8475 platform s2idle sleep readiness and wake source counters");
+
+extern int boot_reset_next(int target, char *text, size_t cap) __attribute__((weak_import));
+extern int boot_reset_next_read(void) __attribute__((weak_import));
+extern volatile uint32_t yudi_ufs_boot_layout __attribute__((weak_import));
+
+static const char *yudi_next_start_name(int v) {
+  switch (v) {
+    case NS_NONE:     return "none";
+    case NS_MACOS:    return "macos";
+    case NS_ANDROID:  return "android";
+    case NS_SETUP:    return "setup";
+    case NS_MENU:     return "menu";
+    case NS_FASTBOOT: return "fastboot";
+    default:          return "unknown";
+  }
+}
+
+static int yudi_next_start_parse(const char *s) {
+  if (!s || !s[0]) return -1;
+  if (!strcmp(s, "none") || !strcmp(s, "0")) return NS_NONE;
+  if (!strcmp(s, "macos") || !strcmp(s, "1")) return NS_MACOS;
+  if (!strcmp(s, "android") || !strcmp(s, "2")) return NS_ANDROID;
+  if (!strcmp(s, "setup") || !strcmp(s, "3")) return NS_SETUP;
+  if (!strcmp(s, "menu") || !strcmp(s, "4")) return NS_MENU;
+  if (!strcmp(s, "fastboot") || !strcmp(s, "5")) return NS_FASTBOOT;
+  return -1;
+}
+
+static int yudi_next_start_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[32];
+  const int cur = &boot_reset_next_read ? boot_reset_next_read() : NS_NONE;
+  snprintf(buf, sizeof(buf), "%s", yudi_next_start_name(cur));
+  if (!req->newptr) {
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+  }
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newlen == 0 || req->newlen >= sizeof(buf)) return EINVAL;
+  memset(buf, 0, sizeof(buf));
+  const int in_err = SYSCTL_IN(req, buf, req->newlen);
+  if (in_err) return in_err;
+  buf[sizeof(buf) - 1] = 0;
+  size_t n = strlen(buf);
+  while (n > 0 && (buf[n - 1] == '\\n' || buf[n - 1] == '\\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+  const int target = yudi_next_start_parse(buf);
+  if (target < 0) return EINVAL;
+  if (!&boot_reset_next) return ENOTSUP;
+  char msg[96];
+  msg[0] = 0;
+  const int rc = boot_reset_next(target, msg, sizeof(msg));
+  IOLog("[YUDI-NEXTSTART] set %s (%d) rc=%d (%s)\\n", yudi_next_start_name(target), target, rc, msg);
+  return rc ? EIO : 0;
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, next_start, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_next_start_sysctl, "A", "Root-only: set PMK8350 SDAM NextStart target (none|macos|android|setup|menu|fastboot)");
+
+static int yudi_boot_layout_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const uint32_t lv = &yudi_ufs_boot_layout ? __atomic_load_n(&yudi_ufs_boot_layout, __ATOMIC_ACQUIRE) : 0u;
+  const char *label = lv == 2u ? "dualboot" : (lv == 1u ? "single" : "unknown");
+  return SYSCTL_OUT(req, label, strlen(label) + 1);
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, boot_layout, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_boot_layout_sysctl, "A", "Detected UFS root layout (dualboot|single|unknown)");
+
+extern int yudi_audio_set_rotation(uint32_t degrees) __attribute__((weak_import));
+extern uint32_t yudi_audio_get_rotation(void) __attribute__((weak_import));
+
+static int yudi_speaker_rotation_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&yudi_audio_get_rotation) return ENOTSUP;
+  int value = (int)yudi_audio_get_rotation();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 270) return EINVAL;
+  if (!&yudi_audio_set_rotation) return ENOTSUP;
+  if (yudi_audio_set_rotation((uint32_t)value) != 0) return EINVAL;
+  return 0;
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, speaker_rotation, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_speaker_rotation_sysctl, "I", "CS35L43 8-speaker stereo rotation angle in degrees (0|90|180|270)");
 
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1893,6 +2025,8 @@ def stage_device(
             shutil.copy2(f, yudi_dev / "package" / f.name)
     for extra in (
         "AksDiagExport.h",
+        "BootResetCore.h",
+        "NextStart.h",
         "FairPlayIdentity.cpp",
         "FairPlayIdentity.h",
         "BootWatchdogPolicy.c",

@@ -6,8 +6,8 @@
  *      with 10 C single-sample glitch rejection and fail-safe fallback to ADSP battery temperature.
  *   2. [MONITOR-BAT]: 12-step hysteresis map -> ADSP BATT_CHG_CTRL_LIM (prop 10, level 0..15).
  *   3. [SIC-BAT] / [CHG-ONLY-SIC-BAT] / [TGAME-SIC-BAT]: incremental PID controller -> ADSP
- *      BATT_CONSTANT_CURRENT (prop 12, 300..22000 mA in uA).
- *   4. Pack JEITA & USB-C NTC safety backstops + disconnect reset (level = 0, FCC = 22 A).
+ *      BATT_CONSTANT_CURRENT (prop 12, 300..10000 mA in uA on yudi 2S/67W).
+ *   4. Pack JEITA & USB-C NTC safety backstops + disconnect reset (level = 0, FCC unmanaged).
  *
  * Pure freestanding C11/C++17 header: integer-only arithmetic, zero heap allocations, all constant
  * tables placed in __DATA_CONST,__const for kernel builds. */
@@ -29,7 +29,7 @@ extern "C" {
 enum {
     SHENG_CT_TEMP_NONE           = (int32_t)(-2147483647 - 1),
     SHENG_CT_POLL_MS             = 2000u,
-    SHENG_CT_FCC_DEFAULT_UA      = 22000000u,
+    SHENG_CT_FCC_DEFAULT_UA      = 10000000u, /* yudi 2S/67W host ceiling; ADSP still clamps */
     SHENG_CT_FCC_MIN_UA          = 300000u,
     SHENG_CT_FCC_QUANT_UA        = 100000u, /* 100 mA quantization step */
     SHENG_CT_FCC_DEADBAND_UA     = 200000u, /* 200 mA deadband to prevent GLINK chatter */
@@ -102,7 +102,7 @@ typedef struct {
     uint32_t sic_fcc_ua;        /* internal continuous PID output in uA */
     uint32_t applied_fcc_ua;    /* last quantized FCC sent to ADSP */
     uint8_t applied_level;      /* last thermal level sent to ADSP */
-    uint8_t need_reset_send;    /* 1 after disconnect until reset (0, 22A) is emitted */
+    uint8_t need_reset_send;    /* 1 after disconnect until reset (level 0, FCC unmanaged) is emitted */
 } ShengChargeThermal;
 
 typedef struct {
@@ -112,7 +112,7 @@ typedef struct {
     uint8_t jeita_tier;
     uint8_t usb_hot;
     uint8_t thermal_level;      /* 0..15 for BATT_CHG_CTRL_LIM (prop 10) */
-    uint32_t fcc_ua;            /* 300000..22000000 for BATT_CONSTANT_CURRENT (prop 12) */
+    uint32_t fcc_ua;            /* 300000..10000000 for BATT_CONSTANT_CURRENT (prop 12) */
     uint8_t write_due;          /* 1 if ADSP properties should be updated */
 } ShengCtOutput;
 
@@ -134,11 +134,11 @@ static const ShengCtMonitorStep kShengCtMonitorBat[SHENG_CT_MONITOR_LEVELS] SHEN
 
 /* Official sheng [SIC-BAT] table (thermal-normal.conf, 9 tiers). */
 static const ShengCtSicStep kShengCtSicNormal[SHENG_CT_SIC_NORMAL_LEVELS] SHENG_CT_RO_CONST = {
-    { 15000, 14000,     0,        0,      0, 0, 22000u, 22000u },
-    { 33500, 29000, 34700,        0,      0, 0, 22000u, 22000u },
-    { 35500, 34500, 36000, 10650000, 670000, 0, 22000u,  7300u },
-    { 38500, 37500, 39200, 10650000, 670000, 0, 20000u,  7100u },
-    { 39500, 39000, 40000, 10650000, 670000, 0, 18000u,  5000u },
+    { 15000, 14000,     0,        0,      0, 0, 10000u, 10000u },
+    { 33500, 29000, 34700,        0,      0, 0, 10000u, 10000u },
+    { 35500, 34500, 36000, 10650000, 670000, 0, 10000u,  7300u },
+    { 38500, 37500, 39200, 10650000, 670000, 0, 10000u,  7100u },
+    { 39500, 39000, 40000, 10650000, 670000, 0, 10000u,  5000u },
     { 40500, 39700, 43000, 10650000, 670000, 0, 10000u,  4000u },
     { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
     { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
@@ -147,10 +147,10 @@ static const ShengCtSicStep kShengCtSicNormal[SHENG_CT_SIC_NORMAL_LEVELS] SHENG_
 
 /* Official sheng [CHG-ONLY-SIC-BAT] table (thermal-chg-only.conf, 9 tiers). */
 static const ShengCtSicStep kShengCtSicChgOnly[SHENG_CT_SIC_CHGONLY_LEVELS] SHENG_CT_RO_CONST = {
-    { 15000, 14000,     0,        0,      0, 0, 22000u, 22000u },
-    { 33500, 29000, 34500,        0,      0, 0, 18000u, 18000u },
-    { 35500, 34500, 37100, 10650000, 670000, 0, 16000u,  7300u },
-    { 38500, 37500, 39200, 10650000, 670000, 0, 12000u,  7100u },
+    { 15000, 14000,     0,        0,      0, 0, 10000u, 10000u },
+    { 33500, 29000, 34500,        0,      0, 0, 10000u, 10000u },
+    { 35500, 34500, 37100, 10650000, 670000, 0, 10000u,  7300u },
+    { 38500, 37500, 39200, 10650000, 670000, 0, 10000u,  7100u },
     { 39500, 39000, 40000, 10650000, 670000, 0,  6900u,  3500u },
     { 40500, 39700, 42800, 10650000, 670000, 0,  3600u,  3600u },
     { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
@@ -160,12 +160,12 @@ static const ShengCtSicStep kShengCtSicChgOnly[SHENG_CT_SIC_CHGONLY_LEVELS] SHEN
 
 /* Official sheng [TGAME-SIC-BAT] table (thermal-tgame.conf, 10 tiers). */
 static const ShengCtSicStep kShengCtSicTgame[SHENG_CT_SIC_TGAME_LEVELS] SHENG_CT_RO_CONST = {
-    { 15000, 14000,     0,        0,      0, 0, 22000u, 22000u },
-    { 28000, 25000,     0,        0,      0, 0, 22000u, 22000u },
-    { 30000, 29000,     0,        0,      0, 0, 22000u, 22000u },
-    { 34000, 32500, 35500,        0,      0, 0, 22000u, 22000u },
-    { 36000, 35000, 37500, 10650000, 670000, 0, 22000u, 18000u },
-    { 38000, 37500, 39000, 10650000, 670000, 0, 18000u,  1000u },
+    { 15000, 14000,     0,        0,      0, 0, 10000u, 10000u },
+    { 28000, 25000,     0,        0,      0, 0, 10000u, 10000u },
+    { 30000, 29000,     0,        0,      0, 0, 10000u, 10000u },
+    { 34000, 32500, 35500,        0,      0, 0, 10000u, 10000u },
+    { 36000, 35000, 37500, 10650000, 670000, 0, 10000u, 10000u },
+    { 38000, 37500, 39000, 10650000, 670000, 0, 10000u,  1000u },
     { 41000, 40000, 42500, 10650000, 670000, 0,  4000u,  2500u },
     { 45500, 44500, 45500, 10650000, 670000, 0,  2800u,  2000u },
     { 46500, 46000, 46500, 10650000, 670000, 0,  2000u,  1000u },
@@ -309,14 +309,14 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     out->fcc_ua = SHENG_CT_FCC_DEFAULT_UA;
     out->write_due = 0u;
 
-    /* Disconnect: reset internal state and release ADSP back to level=0, FCC=22 A once. */
+    /* Disconnect: reset and return FCC to ADSP firmware (0 = unmanaged). Never raise current. */
     if (!in->external) {
         const int had_control = st->active || st->need_reset_send ||
                                 st->applied_level != 0u || st->applied_fcc_ua != SHENG_CT_FCC_DEFAULT_UA;
         sheng_ct_init(st);
         if (had_control) {
             out->thermal_level = 0u;
-            out->fcc_ua = SHENG_CT_FCC_DEFAULT_UA;
+            out->fcc_ua = 0u;
             out->write_due = 1u;
         }
         return;

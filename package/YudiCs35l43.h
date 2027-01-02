@@ -55,7 +55,9 @@ extern "C" {
 enum { YCs35Write = 1, YCs35Update = 2, YCs35Read = 3, YCs35DelayMs = 4 };
 typedef struct { uint8_t op; uint32_t reg, mask, value; } YCs35Step;
 
-unsigned ycs35_init_program(YCs35Step *out, unsigned slot, unsigned gain_db);
+unsigned ycs35_init_program_rot(YCs35Step *out, unsigned amp, unsigned gain_db, unsigned degrees);
+unsigned ycs35_init_program(YCs35Step *out, unsigned amp, unsigned gain_db);
+unsigned ycs35_slot_program(YCs35Step *out, unsigned slot);
 unsigned ycs35_power_up_program(YCs35Step *out);
 unsigned ycs35_power_down_program(YCs35Step *out);
 unsigned ycs35_status_program(YCs35Step *out);

@@ -288,10 +288,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 name += 4;
                 size_t nlen = strlen(name);
                 if (nlen == 12 && !strncmp(name, "hpbtfw", 6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name + 8, ".tlv")) return true;
-                if (nlen == 13 && !strncmp(name, "hmtbtfw", 7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name + 9, ".tlv")) return true;
+                if (nlen == 15 && !strncmp(name, "wcnhpbtfw", 9) && hex_digit(name[9]) && hex_digit(name[10]) && !strcmp(name + 11, ".tlv")) return true;
                 const char *nv = NULL;
-                if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
-                else if (!strncmp(name, "hmtnv", 5) && nlen >= 11 && hex_digit(name[5]) && hex_digit(name[6])) nv = name + 7;
+                if (!strncmp(name, "wcnhpnv", 7) && nlen >= 13 && hex_digit(name[7]) && hex_digit(name[8])) nv = name + 9;
+                else if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
                 if (!nv) return false;
                 if (nv[0] == 'g') nv++;
                 if (!strcmp(nv, ".bin")) return true;
@@ -315,8 +315,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 assert(firmware_name("qca/hpnv21g.301"));
                 assert(firmware_name("qca/hpnv21.b111"));
                 assert(firmware_name("qca/hpnv21.ba0"));
-                assert(firmware_name("qca/hmtbtfw20.tlv"));
-                assert(firmware_name("qca/hmtnv20.bin"));
+                assert(firmware_name("qca/wcnhpbtfw21.tlv"));
+                assert(firmware_name("qca/wcnhpnv21g.bin"));
+                assert(!firmware_name("qca/hmtbtfw20.tlv"));
+                assert(!firmware_name("qca/hmtnv20.bin"));
                 assert(!firmware_name("qca/../etc/passwd"));
                 assert(!firmware_name("hpbtfw21.tlv"));
                 assert(!firmware_name("qca/hpbtfw21.bin"));
@@ -934,7 +936,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         batt_py = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
         self.assertNotIn("sheng_battmgr_set_thermal_ua", batt_py)
         self.assertIn("sheng_battmgr_set_thermal_level(&bm, ctOut.thermal_level);", batt_py)
-        self.assertIn("sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);", batt_py)
+        self.assertIn("sheng_battmgr_set_fcc_ua(&bm, fccUa);", batt_py)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)
@@ -1017,16 +1019,13 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("qcom_camera_prepare_smmu_only", cam_py)
         self.assertTrue((REPO / "tools/tuning/install_yudi_hidpi.sh").is_file())
         v15_py = (REPO / "scripts/build_yudi_v15_addon.py").read_text(encoding="utf-8")
-        self.assertIn("DisplayProductID-756e6b6e", v15_py)
+        self.assertIn("DisplayProductID-a00e", v15_py)
+        self.assertNotIn("DisplayProductID-756e6b6e", v15_py.split("def assemble(", 1)[1])
         self.assertIn("STRIPPED_LEGACY_PLISTS", v15_py)
         self.assertIn("org.unixnu.yudi-display-p3.plist", v15_py)
         self.assertIn("org.unixnu.ShaderCache.register.plist", v15_py)
         self.assertIn("org.unixnu.spotlight-off.plist", v15_py)
-        self.assertIn("00000f00000009600000000900a00000", v15_py)
-        self.assertIn("00000d20000008340000000900a00000", v15_py)
-        self.assertIn("00000b40000007080000000900a00000", v15_py)
-        self.assertIn("00000a00000006400000000900a00000", v15_py)
-        self.assertIn("00000800000005000000000900a00000", v15_py)
+        self.assertIn("yudi_hidpi", v15_py)
         pbtn = (REPO / "tools/yudi-powerbtn.c").read_text(encoding="utf-8")
         self.assertIn("maybe_start_virtual_keyboard", pbtn)
         prewarm = (REPO / "tools/tuning/yudi-prewarm.sh").read_text(encoding="utf-8")
@@ -1762,6 +1761,122 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 check=True,
             )
             subprocess.run([str(exe_gcc)], check=True)
+
+    def test_dpu81_pcc_pac_discriminators_and_keyboard_patches(self) -> None:
+        import struct
+        import sys
+        sys.path.insert(0, str(REPO / "scripts"))
+        from yudi_patches import apply_replacements
+        from yudi_patches.keyboard import KBP_REPLS
+
+        bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        # Extract SipHash-2-4 discriminator() from build-yudi-legacy-display-27.py and verify slots 307/309/314/343
+        m = re.search(r"def discriminator\(name\):.*?\n    return .*?\n", bld, re.S)
+        self.assertIsNotNone(m, "discriminator() not found in build-yudi-legacy-display-27.py")
+        ns: dict[str, object] = {"struct": struct}
+        exec(m.group(0), ns)
+        disc = ns["discriminator"]
+        expected = {
+            (307, "opaque307_106766", "EPv"): 0xA6AF,
+            (309, "opaque309_70797", "EjPA3_A3_Ky"): 0x8901,
+            (314, "opaque314_12393", "Ej"): 0x15D0,
+            (343, "opaque343_100630", "EPvjj"): 0x0DF3,
+        }
+        for (slot, name, suffix), want in expected.items():
+            mangled = f"_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
+            self.assertEqual(disc(mangled), want, f"PAC mismatch on slot {slot} ({mangled})")
+
+        # Verify build-yudi-legacy-display-27.py registers 309/314 and wires all 4 weak PCC hooks
+        for needle in (
+            "abi['methods']['setMatrix'] = 309",
+            "abi['methods']['setBrightnessCorrection'] = 314",
+            "abi['names']['setMatrix'] = ['opaque309_70797', 'EjPA3_A3_Ky']",
+            "abi['names']['setBrightnessCorrection'] = ['opaque314_12393', 'Ej']",
+            "yudi_dpu81_set_night_shift_matrix",
+            "yudi_dpu81_set_brightness_correction",
+            "yudi_dpu81_set_swap_color_matrix",
+            "yudi_dpu81_set_gamma_table",
+        ):
+            self.assertIn(needle, bld)
+
+        # Verify keyboard cover detach/attach & property-change notifications
+        kc = (REPO / "package/YudiKeyboardCover.cpp").read_text(encoding="utf-8")
+        self.assertIn("#include <IOKit/IOMessage.h>", kc)
+        self.assertIn("yudi_mt_reset(&mt, now, &batch)", kc)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("keyboard-cover-attached"))', kc)
+
+        kbp_joined = "\n".join(new for _, new in KBP_REPLS)
+        self.assertIn("#include <IOKit/IOMessage.h>", kbp_joined)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("YudiKeyboardAttached"))', kbp_joined)
+        self.assertIn("if (!kb->hid) kb->hid = createHid();", kbp_joined)
+        self.assertIn("releaseInputs();", kbp_joined)
+        self.assertIn("if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);", kbp_joined)
+
+        # Self-contained Track C anchor check against pinned UniXNU-sheng@632d260 attachCover/detachCover/readHall snippets
+        sample_kbp = (
+            '#include <IOKit/IOService.h>\n'
+            'extern "C" const uint8_t native_keyboard_firmware[];\n'
+            'extern "C" const uint32_t native_keyboard_firmware_size;\n'
+            'void attachCover() {\n'
+            '    kb->hid = createHid();\n'
+            '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);\n'
+            '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+            '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;\n'
+            '}\n'
+            'void detachCover() {\n'
+            '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+            '    if (IOService *hid = kb->hid) {\n'
+            '        kb->hid = nullptr;\n'
+            '        hid->terminate();\n'
+            '        hid->release();\n'
+            '    }\n'
+            '}\n'
+            'void readHall() {\n'
+            '    Keyboard *kb = gKb;\n'
+            '    const bool wasLid = kb->lid;\n'
+            '    kb->lid = !level(PinLid);\n'
+            '    kb->tablet = !level(PinTablet);\n'
+            '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+            '    publishLid(kb->lid, kb->lid != wasLid);\n'
+            '    const bool enabled = !kb->lid && !kb->tablet;\n'
+            '    if (enabled == kb->inputEnabled) return;\n'
+            '    kb->inputEnabled = enabled;\n'
+            '    native_keyboard_stats[10] = enabled;\n'
+            '    if (!enabled) releaseInputs();\n'
+            '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);\n'
+            '    kb->service.statePending = true;\n'
+            '}\n'
+        )
+        track_c_repls = [
+            pair for pair in KBP_REPLS
+            if pair[0].startswith((
+                "#include <IOKit/IOService.h>",
+                'extern "C" const uint8_t native_keyboard_firmware[];',
+                "    kb->hid = createHid();",
+                "    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);",
+                "    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);",
+                "void readHall() {",
+            ))
+        ]
+        self.assertEqual(len(track_c_repls), 6)
+        out = apply_replacements(sample_kbp, track_c_repls, "KeyboardProbe.cpp (Track C)")
+        self.assertIn("#include <IOKit/IOMessage.h>", out)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("YudiKeyboardAttached"))', out)
+        self.assertIn("if (!kb->hid) kb->hid = createHid();", out)
+        self.assertNotIn("hid->terminate();", out)
+        # P1-1 regression: sheng_keyboard_cover_enable MUST strictly precede releaseInputs() in both detachCover() and readHall()
+        detach_body = out[out.index("void detachCover()"):out.index("void readHall()")]
+        self.assertLess(
+            detach_body.index("sheng_keyboard_cover_enable(kb->hid, false);"),
+            detach_body.index("releaseInputs();"),
+            "detachCover() must disable cover (triggering yudi_mt_reset) BEFORE releaseInputs()",
+        )
+        hall_body = out[out.index("void readHall()"):]
+        self.assertLess(
+            hall_body.index("sheng_keyboard_cover_enable(kb->hid, enabled);"),
+            hall_body.index("releaseInputs();"),
+            "readHall() must disable cover (triggering yudi_mt_reset) BEFORE releaseInputs()",
+        )
 
 
 if __name__ == "__main__":

@@ -20,10 +20,16 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
 import packed_ramdisk
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+for _scripts_dir in (Path("/opt/yudi/scripts"), _SCRIPTS):
+    if _scripts_dir.is_dir() and str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
 
 OWNER_DATA_UUID = "79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
 TEMPLATE = "System/Library/Templates/Data"
@@ -389,9 +395,29 @@ def _install_open_source_extras(data_root: Path, userland_dir: Path | None) -> i
     if not userland_dir or not userland_dir.is_dir():
         return 0
     installed = 0
-    yudi_stats = userland_dir / "YudiStats.app"
+    yudi_stats = userland_dir / "Applications/YudiStats.app"
+    if not yudi_stats.is_dir():
+        yudi_stats = userland_dir / "YudiStats.app"
     if yudi_stats.is_dir():
         installed += _copy_tree_root(yudi_stats, data_root / "Applications/YudiStats.app")
+        stats_agent = userland_dir / "Library/LaunchAgents/com.yudi.stats.plist"
+        if stats_agent.is_file():
+            agent_bytes = stats_agent.read_bytes()
+        else:
+            agent_bytes = plistlib.dumps(
+                {
+                    "Label": "com.yudi.stats",
+                    "ProgramArguments": ["/Applications/YudiStats.app/Contents/MacOS/YudiStats"],
+                    "RunAtLoad": True,
+                    "LimitLoadToSessionType": "Aqua",
+                    "KeepAlive": {"SuccessfulExit": False},
+                    "ProcessType": "Interactive",
+                    "ThrottleInterval": 5,
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        _write_root(data_root / "Library/LaunchAgents/com.yudi.stats.plist", agent_bytes, 0o644)
+        installed += 1
     sheng_audio = userland_dir / "audio-hal/ShengAudio.driver"
     if sheng_audio.is_dir():
         installed += _copy_tree_root(sheng_audio, data_root / "Library/Audio/Plug-Ins/HAL/ShengAudio.driver")
@@ -415,6 +441,24 @@ def _install_open_source_extras(data_root: Path, userland_dir: Path | None) -> i
     if osk_app.is_dir():
         installed += _copy_tree_root(osk_app, data_root / "Library/Input Methods/UnixNUTouchKeyboard.app")
     return installed
+
+
+def install_hidpi_override(data_root: Path) -> int:
+    """Pre-place the 16:10 5-tier HiDPI override so WindowServer sees it on first boot."""
+    from yudi_hidpi import HIDPI_OVERRIDE_REL, build_hidpi_override_xml
+
+    dest = data_root / HIDPI_OVERRIDE_REL
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stop = data_root / "Library/Displays"
+    cur = dest.parent
+    while True:
+        os.chown(cur, 0, 0)
+        os.chmod(cur, 0o755)
+        if cur == stop or cur == data_root:
+            break
+        cur = cur.parent
+    _write_root(dest, build_hidpi_override_xml(), 0o644)
+    return 1
 
 
 def build_data_seed_from_os_window(
@@ -464,6 +508,7 @@ def build_data_seed_from_os_window(
                 kept, linked = _populate_template(os_mp, data_mp)
                 _add_clean_user_and_settings(os_mp, data_mp)
                 extras = _install_open_source_extras(data_mp, userland_dir)
+                extras += install_hidpi_override(data_mp)
                 sharing = data_mp / "Library/Preferences/com.apple.Sharing.plist"
                 prefs = {}
                 if sharing.is_file():

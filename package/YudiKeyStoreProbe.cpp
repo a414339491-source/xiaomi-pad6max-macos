@@ -22,6 +22,7 @@
 #endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int proc_selfpid(void) __attribute__((weak_import));
+extern "C" void proc_selfname(char *buf, int size) __attribute__((weak_import));
 #if defined(SHENG_HAVE_AKS_IDENTITY_FILE) || defined(SHENG_HAVE_AKS_KEYBAG_FILE)
 extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
@@ -139,6 +140,13 @@ int native_aks_passcode_reset(void) {
         cached = mode;
     }
     return cached;
+}
+int native_aks_caller_is_lastatus(void) {
+    if (!&proc_selfname) return 0;
+    char name[32] = {};
+    proc_selfname(name, (int)sizeof(name));
+    name[sizeof(name) - 1] = '\0';
+    return strcmp(name, "lastatus") == 0 ? 1 : 0;
 }
 #ifdef SHENG_HAVE_AKS_KEYBAG_FILE
 static IOLock *volatile gKeybagLock = nullptr;

@@ -3,8 +3,10 @@
 #define YUDI_DPU81_HOST_TEST 1
 
 #include <assert.h>
+#include <cmath>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../package/YudiDpu81Backend.cpp"
@@ -13,10 +15,13 @@ namespace {
 
 struct MockMmio {
     uint32_t mdss[0x400 / 4] = {};
-    uint32_t mdp[0x50000 / 4] = {};
+    uint32_t mdp[0x83000 / 4] = {};
     bool rejectMdssWrite = false;
     uint32_t ctlFlushAutoClear = 0; // if >0, decrements on CTL_0 FLUSH read and clears at 0
     uint32_t ctlFlushReads = 0;
+    bool corruptPccWrite = false;
+    uint32_t dsppWrites = 0;
+    uint32_t ctlFlushWrites = 0;
     uint64_t ticks = 1000;
     uint32_t barriers = 0;
 };
@@ -52,6 +57,14 @@ void mWrMdp(void *c, uint32_t off, uint32_t v) {
             return;
         }
     }
+    if (off >= yudi_pcc::kDsppBases[0] && off < yudi_pcc::kDsppBases[1] + 0x2000u) {
+        ++m->dsppWrites;
+        if (m->corruptPccWrite && off == yudi_pcc::pccReg(0u, 0x10u)) {
+            m->mdp[off / 4u] = v ^ 0x1234u;
+            return;
+        }
+    }
+    if (off == kCtl0Base + kCtlFlush) ++m->ctlFlushWrites;
     m->mdp[off / 4u] = v;
 }
 uint64_t mNow(void *c) { return ++static_cast<MockMmio *>(c)->ticks; }
@@ -60,9 +73,200 @@ void mBarrier(void *c) { ++static_cast<MockMmio *>(c)->barriers; }
 void resetGlobal(MockMmio &mmio) {
     gDpu81 = Dpu81State{};
     gDpu81.io = {&mmio, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mNow, mBarrier};
+    gHostPanelOff = 0u;
+    gHostStandbyMmioReady = true;
     memset(gUbwcEntries, 0, sizeof(gUbwcEntries));
     memset(gScanoutSlotPa, 0, sizeof(gScanoutSlotPa));
     gUbwcEntryCount = 0u;
+}
+
+uint64_t s3132(double v) {
+    return uint64_t(int64_t(std::llround(v * double(1ull << 32))));
+}
+
+void testDpu81PccCalibration(const NativeDpuBackendOps *ops) {
+    using namespace yudi_pcc;
+
+    // A1. Pure math: near-unity Bradford ramp, grayscale + warm white point
+    Matrix tinyOff{{{kOne - fromMilli(3) - fromMilli(1), fromMilli(3), fromMilli(1)},
+                    {0, fromMilli(992), 0},
+                    {0, -fromMilli(1), fromMilli(986)}}};
+    const Matrix tinyEnc = encode(tinyOff);
+    assert(tinyEnc.m[0][1] == fromMilli(3));
+    assert(tinyEnc.m[0][0] + tinyEnc.m[0][1] + tinyEnc.m[0][2] == kOne);
+
+    const Matrix gray{{{fromMilli(213), fromMilli(715), fromMilli(72)},
+                       {fromMilli(213), fromMilli(715), fromMilli(72)},
+                       {fromMilli(213), fromMilli(715), fromMilli(72)}}};
+    assert(same(encode(gray), gray));
+    const Matrix warmGray = multiply(diagonal(kOne, fromMilli(700), fromMilli(400)), gray);
+    const Matrix warmGrayEnc = encode(warmGray);
+    assert(std::abs((warmGrayEnc.m[0][0] + warmGrayEnc.m[0][1] + warmGrayEnc.m[0][2]) - kOne) <= 2);
+    assert(std::abs((warmGrayEnc.m[1][0] + warmGrayEnc.m[1][1] + warmGrayEnc.m[1][2]) - encodeGain(fromMilli(700))) <= 2);
+    assert(std::abs((warmGrayEnc.m[2][0] + warmGrayEnc.m[2][1] + warmGrayEnc.m[2][2]) - encodeGain(fromMilli(400))) <= 2);
+    for (unsigned c = 0; c < 3; ++c) {
+        assert(std::abs(milli(warmGrayEnc.m[1][c]) - int32_t(std::lround(milli(gray.m[1][c]) * std::pow(0.7, 1.0 / 2.2)))) <= 1);
+        assert(std::abs(milli(warmGrayEnc.m[2][c]) - int32_t(std::lround(milli(gray.m[2][c]) * std::pow(0.4, 1.0 / 2.2)))) <= 1);
+    }
+
+    // A2. Boot DPU 8.1 with PCC disabled at boot (PCC_EN=0, clean zero offsets)
+    MockMmio mmio;
+    mmio.mdss[kMdssUbwcDecHwVer / 4u] = 0x40000000u;
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 1u;
+    mmio.mdp[(kIntf2Base + kIntfTimingEn) / 4u] = 1u;
+    mmio.mdp[(kIntf1Base + kIntfFrameCount) / 4u] = 100u;
+    mmio.mdp[(kIntf2Base + kIntfFrameCount) / 4u] = 100u;
+    resetGlobal(mmio);
+    assert(ops->start(ops->context, 2880u, 1800u, 120u));
+    assert(gDpu81.pccBaseCaptured && !gDpu81.pccBroken);
+
+    // A3. #821 exact register word proofs (firstWords & strongerWords) on both DSPP0 & DSPP1
+    const uint64_t first[9] = {
+        0x00000000e93fd100ull, 0x00000000135c95a0ull, 0x0000000003639998ull,
+        0xffffffffff149e71ull, 0x00000000d906a900ull, 0x0000000000719d4full,
+        0xfffffffffe28c2caull, 0xfffffffff94e0000ull, 0x00000000b7520000ull,
+    };
+    const uint64_t stronger[9] = {
+        0x00000000a6920000ull, 0x000000004fb20000ull, 0x0000000009bc0000ull,
+        0xfffffffffc2a0000ull, 0x0000000061aa0000ull, 0x0000000000ce0000ull,
+        0xfffffffffb600000ull, 0xfffffffff1860000ull, 0x00000000224a0000ull,
+    };
+    const uint32_t firstWords[9] = {
+        0x074a0u, 0x3ff7fu, 0x3fedeu, 0x009afu, 0x076e3u, 0x3fbe0u, 0x001b2u, 0x0003fu, 0x070dfu,
+    };
+    const uint32_t strongerWords[9] = {
+        0x05349u, 0x3fcb3u, 0x3f534u, 0x027d9u, 0x05409u, 0x3de37u, 0x004deu, 0x000b2u, 0x05007u,
+    };
+    const uint64_t unity[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+    const uint64_t blank[9] = {};
+
+    assert(yudi_dpu81_set_night_shift_matrix(first) == 0);
+    for (unsigned d = 0; d < kDsppCount; ++d) {
+        assert((mmio.mdp[pccReg(d, kPccOpMode) / 4u] & kPccEn) == kPccEn);
+        assert(mmio.mdp[(kCtl0Base + kCtlDspp0Flush + 4u * d) / 4u] == kDsppFlushPcc);
+        for (unsigned k = 0; k < 9u; ++k) {
+            assert((mmio.mdp[pccReg(d, 0x10u + 4u * k) / 4u] & kPccWordMask) == firstWords[k]);
+        }
+    }
+    for (unsigned k = 0; k < 9u; ++k) assert(yudi_dpu81_pcc_diag[7u + k] == firstWords[k]);
+
+    assert(yudi_dpu81_set_night_shift_matrix(stronger) == 0);
+    for (unsigned d = 0; d < kDsppCount; ++d) {
+        for (unsigned k = 0; k < 9u; ++k) {
+            assert((mmio.mdp[pccReg(d, 0x10u + 4u * k) / 4u] & kPccWordMask) == strongerWords[k]);
+        }
+    }
+
+    // A4. Out-of-range S31.32 rejected without mutating active state; all-zero blanking preserves state
+    const uint64_t outOfRange[9] = {s3132(-4.5), 0, 0, 0, s3132(1.0), 0, 0, 0, s3132(1.0)};
+    assert(yudi_dpu81_set_night_shift_matrix(outOfRange) == -536870206);
+    assert((mmio.mdp[pccReg(0u, 0x10u) / 4u] & kPccWordMask) == strongerWords[0]);
+    assert(yudi_dpu81_set_night_shift_matrix(blank) == 0);
+    assert((mmio.mdp[pccReg(0u, 0x10u) / 4u] & kPccWordMask) == strongerWords[0]);
+
+    // A5. setBrightnessCorrection scales active matrix; identity resets correction & restores boot PCC_EN=0
+    assert(yudi_dpu81_set_brightness_correction(uint32_t(kOne / 2)) == 0);
+    assert(yudi_dpu81_pcc_diag[5] == uint32_t(kOne / 2));
+    assert((mmio.mdp[pccReg(0u, 0x10u) / 4u] & kPccWordMask) != strongerWords[0]);
+    assert(yudi_dpu81_set_night_shift_matrix(unity) == 0);
+    assert(yudi_dpu81_pcc_diag[5] == uint32_t(kOne));
+    assert((mmio.mdp[pccReg(0u, kPccOpMode) / 4u] & kPccEn) == 0u);
+    assert((mmio.mdp[pccReg(1u, kPccOpMode) / 4u] & kPccEn) == 0u);
+
+    // A6. 120-byte ABI-2 swapSetColorMatrix offset rejection & valid matrix acceptance
+    uint8_t abi2[120] = {};
+    memcpy(abi2 + 24, first, sizeof(first));
+    abi2[0] = 1u; // non-zero pre_offset -> unsupported
+    assert(yudi_dpu81_set_swap_color_matrix(abi2, 0u, 0u) == -536870201);
+    abi2[0] = 0u;
+    abi2[96] = 1u; // non-zero post_offset -> unsupported
+    assert(yudi_dpu81_set_swap_color_matrix(abi2, 0u, 0u) == -536870201);
+    abi2[96] = 0u;
+    assert(yudi_dpu81_set_swap_color_matrix(abi2, 0u, 0u) == 0);
+    assert(yudi_dpu81_pcc_diag[6] == 1u);
+    assert((mmio.mdp[pccReg(0u, 0x10u) / 4u] & kPccWordMask) == firstWords[0]);
+    // Clear slot 0 back to identity
+    memcpy(abi2 + 24, unity, sizeof(unity));
+    assert(yudi_dpu81_set_swap_color_matrix(abi2, 0u, 0u) == 0);
+    assert(yudi_dpu81_pcc_diag[6] == 0u);
+    assert((mmio.mdp[pccReg(0u, kPccOpMode) / 4u] & kPccEn) == 0u);
+
+    // A7. Standby / panel-off & standby_mmio_ready=false zero-MMIO deferral + wake replay
+    gHostPanelOff = 1u;
+    const uint32_t dsppBefore = mmio.dsppWrites;
+    const uint32_t flushBefore = mmio.ctlFlushWrites;
+    assert(yudi_dpu81_set_night_shift_matrix(first) == 0);
+    assert(mmio.dsppWrites == dsppBefore);
+    assert(mmio.ctlFlushWrites == flushBefore);
+    assert(gDpu81.pccDirty);
+    // Also verify standby_mmio_ready=false with panel_off=0 still defers with zero MMIO writes
+    gHostPanelOff = 0u;
+    gHostStandbyMmioReady = false;
+    assert(yudi_dpu81_set_night_shift_matrix(stronger) == 0);
+    assert(mmio.dsppWrites == dsppBefore);
+    assert(mmio.ctlFlushWrites == flushBefore);
+    assert(gDpu81.pccDirty);
+    // Wake + blank(false) replays deferred PCC
+    gHostStandbyMmioReady = true;
+    assert(ops->blank(ops->context, false));
+    assert(!gDpu81.pccDirty);
+    assert((mmio.mdp[pccReg(0u, 0x10u) / 4u] & kPccWordMask) == strongerWords[0]);
+    assert((mmio.mdp[pccReg(1u, 0x10u) / 4u] & kPccWordMask) == strongerWords[0]);
+
+    // A7b. GammaTable fit (dpu-pcc=1 rejects, dpu-pcc=2 fits scaled linear ramps & applies)
+    uint32_t gammaTbl[kGammaWords] = {};
+    for (unsigned k = 0; k < kGammaEntries; ++k) {
+        gammaTbl[1u + k] = k * 256u;                          // R = 1.0
+        gammaTbl[1u + kGammaChannelWords + k] = k * 192u;     // G = 0.75
+        gammaTbl[1u + 2u * kGammaChannelWords + k] = k * 128u;// B = 0.50
+    }
+    assert(yudi_dpu81_set_gamma_table(gammaTbl, uint32_t(sizeof(gammaTbl))) == -536870201);
+    gDpu81.pccMode = 2u;
+    assert(yudi_dpu81_set_night_shift_matrix(unity) == 0);
+    assert(yudi_dpu81_set_gamma_table(gammaTbl, uint32_t(sizeof(gammaTbl))) == 0);
+    assert((mmio.mdp[pccReg(0u, kPccCoef[0][0]) / 4u] & kPccWordMask) == 0x8000u);
+    assert((mmio.mdp[pccReg(0u, kPccCoef[1][1]) / 4u] & kPccWordMask) == 0x6000u);
+    assert((mmio.mdp[pccReg(0u, kPccCoef[2][2]) / 4u] & kPccWordMask) == 0x4000u);
+    // Restore neutral gamma & mode=1
+    for (unsigned k = 0; k < kGammaEntries; ++k) {
+        gammaTbl[1u + k] = k * 256u;
+        gammaTbl[1u + kGammaChannelWords + k] = k * 256u;
+        gammaTbl[1u + 2u * kGammaChannelWords + k] = k * 256u;
+    }
+    assert(yudi_dpu81_set_gamma_table(gammaTbl, uint32_t(sizeof(gammaTbl))) == 0);
+    assert((mmio.mdp[pccReg(0u, kPccOpMode) / 4u] & kPccEn) == 0u);
+    gDpu81.pccMode = 1u;
+
+    // A8. Interleaved present + setMatrix + pollLatched: pendingFlushMask MUST NEVER include kCtlFlushDspp
+    native_dpu::LayerDesc layer{};
+    layer.active = true;
+    layer.format = native_dpu::kFmtBgra8;
+    layer.stride = 0x2d00u;
+    layer.iova = 0x14000000u;
+    layer.geom = {0u, 0u, 2880u, 1800u, 0u, 0u, 2880u, 1800u};
+    assert(ops->presentWithBackground(ops->context, &layer, 1u, 0xff000000u, false, nullptr));
+    const uint32_t savedMask = gDpu81.pendingFlushMask;
+    assert(savedMask != 0u && (savedMask & kCtlFlushDspp) == 0u);
+    assert(yudi_dpu81_set_night_shift_matrix(stronger) == 0);
+    assert(gDpu81.pendingFlushMask == savedMask);
+    assert((mmio.mdp[(kCtl0Base + kCtlFlush) / 4u] & kCtlFlushDspp) != 0u);
+    // Even if hardware hasn't cleared kCtlFlushDspp yet, clearing pipe/LM bits lets pollLatched succeed!
+    mmio.mdp[(kCtl0Base + kCtlFlush) / 4u] = kCtlFlushDspp;
+    assert(ops->pollLatched(ops->context, nullptr));
+    assert(gDpu81.pendingFlushMask == 0u);
+
+    // A9. Corrupt readback triggers rollback and 3-strike pccBroken lockout
+    mmio.corruptPccWrite = true;
+    const uint32_t prevApplies = gDpu81.pccApplies;
+    for (unsigned strike = 1u; strike <= 3u; ++strike) {
+        const uint64_t *m = (strike & 1u) ? first : unity;
+        assert(yudi_dpu81_set_night_shift_matrix(m) == 0);
+        assert(gDpu81.pccFailCount == strike);
+        assert(gDpu81.pccApplies == prevApplies);
+    }
+    assert(gDpu81.pccBroken && yudi_dpu81_pcc_diag[3] == 1u);
+    assert(yudi_dpu81_set_night_shift_matrix(first) == -536870201);
+    mmio.corruptPccWrite = false;
 }
 
 } // namespace
@@ -219,7 +423,7 @@ int main() {
     assert(ops->blank(ops->context, false));
     assert(ops->frameCounter(ops->context) == 420u);
 
-    // 9. Live 4-layer CTL_0 -> External DP CTL_1 DMA2/3 pipe handover + QoS skip + 4-layer recovery
+    // 7. Live 4-layer CTL_0 -> External DP CTL_1 DMA2/3 pipe handover + QoS skip + 4-layer recovery
     native_dpu::LayerDesc fourLayers[4] = {};
     for (unsigned i = 0; i < 4u; ++i) {
         fourLayers[i].active = true;
@@ -235,7 +439,7 @@ int main() {
     const uint32_t extFetchBits = pipeFetchActiveBit(6u) | pipeFetchActiveBit(7u);
     assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == extFetchBits);
 
-    // 9a. Fail-closed CTL_FLUSH timeout while INTF_1 active: acquire returns false and restores state cleanly.
+    // 7a. Fail-closed CTL_FLUSH timeout while INTF_1 active: acquire returns false and restores state cleanly.
     const uint32_t preTimeoutPlanCount = gDpu81.lastPlan.count;
     const uint32_t preTimeoutFlushMask = gDpu81.pendingFlushMask;
     mmio.ctlFlushAutoClear = 0u;
@@ -245,7 +449,7 @@ int main() {
     assert(gDpu81.pendingFlushMask == preTimeoutFlushMask);
     assert(ops->canScanout(ops->context, fourLayers, 4u));
 
-    // 9a2. Clamshell / internal panel standby (INTF_1 timing engine off): acquire succeeds immediately without VSync wait!
+    // 7a2. Clamshell / internal panel standby (INTF_1 timing engine off): acquire succeeds immediately without VSync wait!
     mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 0u;
     mmio.ctlFlushAutoClear = 0u;
     assert(yudi_dpu81_acquire_external_pipes(true));
@@ -254,7 +458,7 @@ int main() {
     assert(yudi_dpu81_acquire_external_pipes(false));
     mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 1u;
 
-    // 9b. Successful handover: re-present 4 layers, then acquire external pipes with bounded CTL_FLUSH latch.
+    // 7b. Successful handover: re-present 4 layers, then acquire external pipes with bounded CTL_FLUSH latch.
     assert(ops->presentWithBackground(ops->context, fourLayers, 4u, 0xff000000u, false, nullptr));
     assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == extFetchBits);
     mmio.ctlFlushAutoClear = 3u;
@@ -268,14 +472,14 @@ int main() {
     assert(ops->presentWithBackground(ops->context, fourLayers, 3u, 0xff000000u, false, nullptr));
     assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == 0u);
 
-    // 9c. applySm8475AllPipesQos must NOT touch pipes 6..7 (DMA2/3) while external DP owns them!
+    // 7c. applySm8475AllPipesQos must NOT touch pipes 6..7 (DMA2/3) while external DP owns them!
     mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] = 0xdeadbeefu;
     mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] = 0xcafebabeu;
     applySm8475AllPipesQos(gDpu81);
     assert(mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] == 0xdeadbeefu);
     assert(mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] == 0xcafebabeu);
 
-    // 9d. Release external pipes -> 4-layer internal composition and all-8-pipe QoS restored!
+    // 7d. Release external pipes -> 4-layer internal composition and all-8-pipe QoS restored!
     assert(yudi_dpu81_acquire_external_pipes(false));
     assert(!gDpu81.externalPipesReserved);
     assert(ops->canScanout(ops->context, fourLayers, 4u));
@@ -283,6 +487,9 @@ int main() {
     assert(mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] == 0x03ffffffu);
     assert(mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] == 0x03ffffffu);
 
-    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + v404-busy + intf-fc + lm_blend-400 + ubwc4 + ubw0 + v2 + ext-pipe-handover)\n");
+    // 8. DPU 8.1 DSPP_0/DSPP_1 PCC calibration suite (#797 / #821)
+    testDpu81PccCalibration(ops);
+
+    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + v404-busy + intf-fc + lm_blend-400 + ubwc4 + ubw0 + v2 + ext-pipe-handover + pcc-821)\n");
     return 0;
 }

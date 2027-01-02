@@ -183,11 +183,126 @@ static void test_jump_after_gap_retires_and_avoids_slot_reuse(void) {
     printf("PASS: test_jump_after_gap_retires_and_avoids_slot_reuse\n");
 }
 
+static void test_burst_two_finger_scroll_spacing_and_post_idle_zero_lag(void) {
+    struct yudi_mt st;
+    memset(&st, 0, sizeof(st));
+    struct yudi_mt_batch out;
+    uint8_t pkt[WN8030_TOUCHPAD_REPORT] = {0};
+    pkt[0] = WN8030_TOUCHPAD_ID;
+
+    /* Touch down at t=500 -> ts=500 */
+    set_finger(pkt, 0, 1, 1, 1000, 900);
+    set_finger(pkt, 1, 1, 2, 1400, 900);
+    pkt[WN8030_TOUCHPAD_REPORT - 1] = 2;
+    assert(yudi_mt_report(&st, pkt, 500, &out) == 1);
+    assert(decode_ts21(out.data[0]) == 500u);
+
+    /* Burst moves arriving at t=500, 501, 502 -> spaced by 8 ms (508, 516, 524) */
+    const uint32_t arrivals[3] = {500u, 501u, 502u};
+    const uint32_t expected[3] = {508u, 516u, 524u};
+    for (unsigned i = 0; i < 3; ++i) {
+        set_finger(pkt, 0, 1, 1, 1000, (uint16_t)(900 + (i + 1) * 40));
+        set_finger(pkt, 1, 1, 2, 1400, (uint16_t)(900 + (i + 1) * 40));
+        assert(yudi_mt_report(&st, pkt, arrivals[i], &out) == 1);
+        assert(decode_ts21(out.data[0]) == expected[i]);
+    }
+
+    /* Lift at t=503 -> retirement at 532, 4-byte empty trailer at 533 */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = WN8030_TOUCHPAD_ID;
+    assert(yudi_mt_report(&st, pkt, 503, &out) == 2);
+    assert(out.length[0] == 4 + 9 * 2);
+    assert(decode_ts21(out.data[0]) == 532u);
+    assert(out.length[1] == 4);
+    assert(decode_ts21(out.data[1]) == 533u);
+    assert(st.fingers_down == 0);
+
+    /* Post-idle single tap at t=600 -> zero lag (ts == 600, not 541) */
+    set_finger(pkt, 0, 1, 3, 1200, 800);
+    pkt[WN8030_TOUCHPAD_REPORT - 1] = 1;
+    assert(yudi_mt_report(&st, pkt, 600, &out) == 1);
+    assert(decode_ts21(out.data[0]) == 600u);
+    printf("PASS: test_burst_two_finger_scroll_spacing_and_post_idle_zero_lag\n");
+}
+
+static void test_reset_discards_partial_stage_and_retires_active_scroll(void) {
+    struct yudi_mt st;
+    memset(&st, 0, sizeof(st));
+    struct yudi_mt_batch out;
+    uint8_t pkt[WN8030_TOUCHPAD_REPORT] = {0};
+    pkt[0] = WN8030_TOUCHPAD_ID;
+
+    /* Start active 2-finger scroll */
+    set_finger(pkt, 0, 1, 1, 800, 700);
+    set_finger(pkt, 1, 1, 2, 1200, 700);
+    pkt[WN8030_TOUCHPAD_REPORT - 1] = 2;
+    assert(yudi_mt_report(&st, pkt, 100, &out) == 1);
+    assert(st.fingers_down == 2);
+
+    /* Begin partial 5-finger staging (packet 1 of 2, not yet committed) */
+    set_finger(pkt, 0, 1, 1, 2000, 1500);
+    set_finger(pkt, 1, 1, 2, 2100, 1500);
+    set_finger(pkt, 2, 1, 3, 2200, 1500);
+    pkt[WN8030_TOUCHPAD_REPORT - 1] = 5;
+    assert(yudi_mt_report(&st, pkt, 104, &out) == 0);
+    assert(st.staged_packets_left == 1 && st.staged_count == 3);
+
+    /* Cover detaches mid-staging: must discard staged partial packet AND retire only the 2 active slots at their last stationary coords */
+    assert(yudi_mt_reset(&st, 105, &out) == 2);
+    assert(st.staged_packets_left == 0 && st.staged_count == 0);
+    assert(st.fingers_down == 0 && st.buttons == 0);
+    assert(out.length[0] == 4 + 9 * 2);
+    struct decoded_contact c0, c1;
+    decode_contact(out.data[0] + 4, &c0);
+    decode_contact(out.data[0] + 4 + 9, &c1);
+    assert(c0.cstate == 7 && c1.cstate == 7);
+    /* Verify stationary retirement (no jump to 2000,1500 from discarded staged packet) */
+    assert(c0.phys_x < 0 && c1.phys_x < 0);
+    assert(out.length[1] == 4);
+    assert(decode_ts21(out.data[0]) == 108u && decode_ts21(out.data[1]) == 109u);
+
+    /* Calling reset when already idle returns 0 and clears ts_started */
+    assert(yudi_mt_reset(&st, 200, &out) == 0);
+    assert(st.ts_started == 0);
+    printf("PASS: test_reset_discards_partial_stage_and_retires_active_scroll\n");
+}
+
+static void test_timestamp_wraparound_u32_and_21bit(void) {
+    struct yudi_mt st;
+    memset(&st, 0, sizeof(st));
+    struct yudi_mt_batch out;
+    uint8_t pkt[WN8030_TOUCHPAD_REPORT] = {0};
+    pkt[0] = WN8030_TOUCHPAD_ID;
+
+    /* 21-bit ts21 wrap across 0x1fffff -> 0x000007 */
+    set_finger(pkt, 0, 1, 1, 500, 500);
+    pkt[WN8030_TOUCHPAD_REPORT - 1] = 1;
+    assert(yudi_mt_report(&st, pkt, 0x1ffffcu, &out) == 1);
+    assert(decode_ts21(out.data[0]) == 0x1ffffcu);
+    set_finger(pkt, 0, 1, 1, 520, 500);
+    assert(yudi_mt_report(&st, pkt, 0x1ffffdu, &out) == 1);
+    assert(decode_ts21(out.data[0]) == 0x000004u);
+
+    /* 32-bit uint32_t ms wrap across 0xfffffffcu -> 0x00000004u */
+    memset(&st, 0, sizeof(st));
+    set_finger(pkt, 0, 1, 1, 500, 500);
+    assert(yudi_mt_report(&st, pkt, 0xfffffffcu, &out) == 1);
+    assert(st.last_ts21 == 0xfffffffcu);
+    set_finger(pkt, 0, 1, 1, 510, 500);
+    assert(yudi_mt_report(&st, pkt, 0xfffffffdu, &out) == 1);
+    assert(st.last_ts21 == 0x00000004u);
+    assert(decode_ts21(out.data[0]) == 0x000004u);
+    printf("PASS: test_timestamp_wraparound_u32_and_21bit\n");
+}
+
 int main(void) {
     test_single_finger_bounds_and_release();
     test_five_finger_split_reassembly();
     test_single_wide_five_finger_packet();
     test_jump_after_gap_retires_and_avoids_slot_reuse();
-    printf("ALL 4 YudiTrackpadMtFrame host tests PASSED!\n");
+    test_burst_two_finger_scroll_spacing_and_post_idle_zero_lag();
+    test_reset_discards_partial_stage_and_retires_active_scroll();
+    test_timestamp_wraparound_u32_and_21bit();
+    printf("ALL 7 YudiTrackpadMtFrame host tests PASSED!\n");
     return 0;
 }

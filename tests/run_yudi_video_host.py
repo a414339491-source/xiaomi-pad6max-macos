@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from yudi_patches import apply_replacements
 from yudi_patches.video_venus import (
-    IRIS_SESSION_VPU2_REPLS, IRIS_MEDIA_VPU2_REPLS,
+    IRIS_SESSION_VPU2_REPLS, IRIS_MEDIA_VPU2_REPLS, IRIS_BUFFERS_VPU2_REPLS,
     VTHOST_VPU2_REPLS, VTHOST_DELIVERY_REPLS,
 )
 
@@ -53,6 +53,12 @@ CHECK_PACKETS = """
         }
 """
 
+COUNTERS = (
+    'extern "C" { extern uint32_t yudi_h264_ok, yudi_h264_err, yudi_h264_active, yudi_h264_sessions;'
+    ' extern uint32_t yudi_hevc_ok, yudi_hevc_err, yudi_hevc_active, yudi_hevc_sessions;'
+    ' extern uint32_t yudi_vp9_ok, yudi_vp9_err, yudi_vp9_active, yudi_vp9_sessions; }\n'
+)
+
 
 def guest_test(iris):
     text = (iris / "tests/vthost_host.cpp").read_text()
@@ -66,15 +72,25 @@ def guest_test(iris):
     return apply_replacements(text[:start] + text[end:], [
         (av1, "!" + av1),
         ("ALL 4 DECODE", "YUDI 3 DECODE"),
-        ("struct FwSession {", 'extern "C" { extern uint32_t yudi_h264_ok, yudi_h264_err, yudi_h264_active, yudi_h264_sessions; }\n'
-                              "struct FwSession {\n    unsigned outputStep = 0;"),
+        ("struct FwSession {", COUNTERS + "struct FwSession {\n    unsigned outputStep = 0;"),
         (switch, CHECK_PACKETS + switch),
         (depth, "            if (fw.codec != HFI_CODEC_DECODE_AVC)\n    " + depth),
-        ("    /* 2c. H.264 Decode", "    CHECK(!yudi_h264_ok && !yudi_h264_err && !yudi_h264_sessions);\n    /* 2c. H.264 Decode"),
-        ("    /* 2d. HEVC Decode", "    CHECK(yudi_h264_ok == 2 && !yudi_h264_err && yudi_h264_sessions == 1 && !yudi_h264_active);\n    /* 2d. HEVC Decode"),
-        ("    /* 3c.", "    CHECK(yudi_h264_ok == 2 && !yudi_h264_err && yudi_h264_sessions == 1 && !yudi_h264_active);\n    /* 3c."),
-        ("    CHECK(vt_host_errors == 0);", "    CHECK(vt_host_errors == 0);\n"
-         "    CHECK(yudi_h264_ok == 3 && !yudi_h264_err && yudi_h264_sessions == 2 && !yudi_h264_active);"),
+        ("    /* 2b. VP9 Decode",
+         "    CHECK(!yudi_h264_ok && !yudi_hevc_ok && !yudi_vp9_ok);\n    /* 2b. VP9 Decode"),
+        ("    /* 2c. H.264 Decode",
+         "    CHECK(yudi_vp9_ok == 4 && !yudi_vp9_err && yudi_vp9_sessions == 2 && !yudi_vp9_active);\n"
+         "    /* 2c. H.264 Decode"),
+        ("    /* 2d. HEVC Decode",
+         "    CHECK(yudi_h264_ok == 2 && !yudi_h264_err && yudi_h264_sessions == 1 && !yudi_h264_active);\n"
+         "    /* 2d. HEVC Decode"),
+        ("    /* 3c.",
+         "    CHECK(yudi_hevc_ok == 4 && !yudi_hevc_err && yudi_hevc_sessions == 2 && !yudi_hevc_active);\n"
+         "    CHECK(yudi_h264_ok == 2 && yudi_vp9_ok == 4);\n    /* 3c."),
+        ("    CHECK(vt_host_errors == 0);",
+         "    CHECK(vt_host_errors == 0);\n"
+         "    CHECK(yudi_h264_ok == 3 && !yudi_h264_err && yudi_h264_sessions == 2 && !yudi_h264_active);\n"
+         "    CHECK(!yudi_hevc_active && !yudi_vp9_active && yudi_hevc_sessions == 2 && yudi_vp9_sessions == 2);"),
+        ("sz[3] == 96 && sz[4] == 8192", "sz[3] == 96 && sz[4] == 4096"),
     ], "vthost_host.cpp")
 
 
@@ -85,6 +101,7 @@ def run(iris, out):
         if hashlib.sha256((linux / path).read_bytes()).hexdigest() != digest:
             raise ValueError(f"untrusted or stale Linux source: {path}")
     for path, patches in (("src/IrisSession.c", IRIS_SESSION_VPU2_REPLS),
+                          ("src/IrisBuffers.c", IRIS_BUFFERS_VPU2_REPLS),
                           ("kernel/IrisMedia.cpp", IRIS_MEDIA_VPU2_REPLS),
                           ("kernel/VtHost.cpp", VTHOST_VPU2_REPLS + VTHOST_DELIVERY_REPLS)):
         src = iris / path
@@ -104,7 +121,7 @@ def run(iris, out):
         subprocess.run([*cc, *flags, *extra, "-c", src, "-o", dest], check=True)
         return dest
 
-    common = [compile_obj(src) for src in (deps / "iris_vpu_buffer.c", iris / "src/IrisBuffers.c",
+    common = [compile_obj(src) for src in (deps / "iris_vpu_buffer.c", out / "IrisBuffers.c",
               iris / "src/IrisHfi.c", out / "IrisSession.c", out / "IrisMedia.cpp")]
     for name, objs in [
         ("roundtrip", [compile_obj(out / "VtHost.cpp"), compile_obj(guest)]),
@@ -114,6 +131,14 @@ def run(iris, out):
         subprocess.run(["clang++", *sanitize, "-pthread", *common, *objs, "-o", out / name], check=True)
         subprocess.run([out / name], check=True, timeout=90)
         print(f"{name}: PASS", flush=True)
+
+    buffers = out / "buffers"
+    subprocess.run(["clang", "-O1", "-g", "-Wall", "-Werror", "-Wno-unused-parameter",
+                    *sanitize, *(f"-I{d}" for d in includes),
+                    out / "IrisBuffers.c", deps / "iris_vpu_buffer.c",
+                    ROOT / "tests/yudi_video_buffer_host_test.c", "-o", buffers], check=True)
+    subprocess.run([buffers], check=True, timeout=30)
+    print("buffers: PASS", flush=True)
 
 
 if __name__ == "__main__":

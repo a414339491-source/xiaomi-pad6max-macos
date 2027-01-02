@@ -8,19 +8,66 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import lzma
 import os
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
-SCRATCH = Path("/Users/apple/.gemini/antigravity/scratch")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRATCH = REPO_ROOT.parent
 RC3 = SCRATCH / "assets/flashable-26C5035r/v1.1.0-rc3-turnip"
 V102_DIR = SCRATCH / "yudi-oneclick-release/github-v1.0.2"
 DEFAULT_OUT = SCRATCH / "yudi-oneclick-release/github-v1.1.0"
+DEFAULT_REPO = "a414339491-source/xiaomi-pad6max-macos"
+
+
+def write_ota_manifest(
+    out_dir: Path,
+    version: str,
+    *,
+    kernel_pkg: Path,
+    boot_pkg: Path,
+    userland_pkg: Path,
+    installer_img: Path | None = None,
+    repo: str = DEFAULT_REPO,
+    changelog: str = "Dual-boot YDSTART1 + 5-preset GPT + lossless in-system OTA",
+) -> Path:
+    """Emit schema-validated yudi-ota-manifest.json (yudi-ota-manifest/1) alongside prebuilt archives."""
+    tag = version if version.startswith("v") else f"v{version}"
+    ver_num = version.lstrip("v")
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+
+    def entry(p: Path) -> dict:
+        return {
+            "url": f"{base}/{p.name}",
+            "sha256": sha256_file(p),
+            "size": p.stat().st_size,
+        }
+
+    assets: dict[str, dict] = {
+        "prebuilt_kernel": entry(kernel_pkg),
+        "prebuilt_boot": entry(boot_pkg),
+        "prebuilt_userland": entry(userland_pkg),
+    }
+    if installer_img is not None and installer_img.is_file():
+        assets["installer"] = entry(installer_img)
+    manifest = {
+        "schema": "yudi-ota-manifest/1",
+        "version": ver_num,
+        "device": "yudi",
+        "changelog": changelog,
+        "mirrors": ["https://ghfast.top/", "https://gh-proxy.org/", ""],
+        "assets": assets,
+    }
+    out_path = out_dir / "yudi-ota-manifest.json"
+    out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_path
 
 
 def macho_pagesize(data: bytes) -> int | None:
@@ -139,6 +186,9 @@ def main() -> int:
             tf.extractall(b_stage)
         shutil.copy2(bootshim, b_stage / "BootShim.bin")
         shutil.copy2(uefi_fd, b_stage / "SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd")
+        start_bin = REPO_ROOT / "firmware" / "StartStage" / "prebuilt" / "start.bin"
+        if start_bin.is_file():
+            shutil.copy2(start_bin, b_stage / "start.bin")
         assert (b_stage / "yudi-base.adt").is_file(), "Missing yudi-base.adt"
         boot_tgz = out / f"yudi-prebuilt-boot-{ver}.tar.gz"
         with tarfile.open(boot_tgz, "w:gz") as tf:
@@ -190,9 +240,21 @@ def main() -> int:
         u_stage.mkdir()
         with tarfile.open(v102_userland, "r:gz") as tf:
             tf.extractall(u_stage)
-        # Upgrade YudiStats.app v4.0, 16K ShengAudio.driver, yudi-sleepd + plist
+        # Upgrade YudiStats.app (16K-signed + Aqua LaunchAgent), 16K ShengAudio.driver, yudi-sleepd + plist
         shutil.rmtree(u_stage / "YudiStats.app", ignore_errors=True)
-        shutil.copytree(yudi_stats, u_stage / "YudiStats.app")
+        shutil.rmtree(u_stage / "Applications/YudiStats.app", ignore_errors=True)
+        if (yudi_stats / "Contents/MacOS/YudiStats").is_file():
+            (u_stage / "Applications").mkdir(parents=True, exist_ok=True)
+            shutil.copytree(yudi_stats, u_stage / "Applications/YudiStats.app")
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from build_yudi_stats import build_launch_agent_plist
+        (u_stage / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
+        (u_stage / "Library/LaunchAgents/com.yudi.stats.plist").write_bytes(build_launch_agent_plist())
+        bio_bin = RC3 / "xnu-unpacked/yudi-biometricd"
+        if bio_bin.is_file():
+            (u_stage / "libexec").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bio_bin, u_stage / "libexec/biometrickitd")
+            os.chmod(u_stage / "libexec/biometrickitd", 0o755)
         shutil.rmtree(u_stage / "audio-hal", ignore_errors=True)
         shutil.copytree(sheng_audio, u_stage / "audio-hal")
         shutil.copy2(sleepd_bin, u_stage / "yudi-sleepd")
@@ -209,8 +271,6 @@ def main() -> int:
         # Add open-source 16K BlueTool (from QcaBluetooth/userland/BlueTool.c; NEVER Apple bluetoothd!)
         bt_addon = RC3 / "turnip-ramtest/desktop-addon-rc3-turnip-sw.bin"
         assert bt_addon.is_file(), f"Missing {bt_addon}"
-        import sys
-        sys.path.insert(0, str(SCRATCH / "yudi-port-lab/scripts"))
         from build_yudi_v15_addon import read_addon
         for ename, mode, body in read_addon(bt_addon):
             if ename in ("sbin/BlueTool", "sbin/QcaBluetooth.runtime"):
@@ -219,6 +279,17 @@ def main() -> int:
                 dst.write_bytes(body)
                 os.chmod(dst, mode)
         assert (u_stage / "sbin/BlueTool").is_file(), "Missing open-source 16K sbin/BlueTool"
+        # Stage in-macOS OTA CLI & release metadata
+        ota_src = REPO_ROOT / "tools" / "yudi-ota.py"
+        if ota_src.is_file():
+            (u_stage / "sbin").mkdir(exist_ok=True)
+            shutil.copy2(ota_src, u_stage / "sbin" / "yudi-ota")
+            os.chmod(u_stage / "sbin" / "yudi-ota", 0o755)
+        (u_stage / "etc").mkdir(exist_ok=True)
+        (u_stage / "etc" / "yudi-release.json").write_text(
+            json.dumps({"version": ver.lstrip("v"), "device": "yudi", "channel": "stable"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         # Re-sign any 4K open-source Mach-O (unixnu-absentd, yudi-powerbtn) to 16K!
         macho_count = 0
         for f in sorted(u_stage.rglob("*")):
@@ -243,7 +314,8 @@ def main() -> int:
         sums_lines.append(f"{sha256_file(p)}  {p.name}")
     sums_path = out / "PREBUILT-SHA256SUMS"
     sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
-    print(f"\nWrote {sums_path}:\n" + sums_path.read_text())
+    manifest_path = write_ota_manifest(out, ver, kernel_pkg=kernel_zst, boot_pkg=boot_tgz, userland_pkg=userland_tgz)
+    print(f"\nWrote {sums_path} and {manifest_path}:\n" + sums_path.read_text())
     return 0
 
 

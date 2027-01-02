@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#include "YudiDpuPcc.h"
 
 #ifndef YUDI_DPU81_HOST_TEST
 #include <IOKit/IOLib.h>
@@ -29,6 +30,11 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+#else
+static volatile uint32_t gHostPanelOff = 0u;
+static bool gHostStandbyMmioReady = true;
 #endif
 
 namespace {
@@ -487,6 +493,21 @@ struct Dpu81State {
     uint32_t multiLayerFlips = 0u;
     uint32_t ubwcErrorEvents = 0u;
     uint32_t ubwcLastErrMask = 0u;
+
+    // DPU 8.1 DSPP_0/DSPP_1 PCC color calibration state (True Tone / Night Shift / Color Filters).
+    uint32_t pccMode = 1u;
+    bool pccEncode = true;
+    bool pccNegative = true;
+    bool pccBaseCaptured = false;
+    bool pccDirty = false;
+    bool pccBroken = false;
+    uint32_t pccFailCount = 0u;
+    uint32_t pccApplies = 0u;
+    yudi_pcc::NightShift nightShift{};
+    yudi_pcc::State pccState{};
+    yudi_pcc::PanelPcc basePcc{};
+    yudi_pcc::PanelPcc lastPcc{};
+    uint32_t pccReadback[9] = {};
 };
 
 Dpu81State gDpu81;
@@ -791,6 +812,131 @@ void programMixersAndCtl0(Dpu81State &st, const FramePlan &plan, uint32_t backgr
     st.pendingFlushMask |= flushMask;
 }
 
+bool dpu81PccHwAwake(const Dpu81State &st) {
+#ifndef YUDI_DPU81_HOST_TEST
+    if (&native_legacy_panel_off &&
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    if (&sheng_display_standby_mmio_ready && !sheng_display_standby_mmio_ready()) {
+        return false;
+    }
+#else
+    if (__atomic_load_n(&gHostPanelOff, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (!gHostStandbyMmioReady) return false;
+#endif
+    const uint32_t en1 = st.io.rdMdp(st.io.cookie, kIntf1Base + kIntfTimingEn);
+    const uint32_t en2 = st.io.rdMdp(st.io.cookie, kIntf2Base + kIntfTimingEn);
+    return ((en1 & 1u) != 0u) && ((en2 & 1u) != 0u);
+}
+
+void dpu81WritePanelPccAndFlush(Dpu81State &st, const yudi_pcc::PanelPcc &prog) {
+    for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+        if (!((prog.dspps >> d) & 1u)) continue;
+        for (unsigned o = 0; o < 3u; ++o)
+            for (unsigned i = 0; i < 3u; ++i)
+                st.io.wrMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccCoef[o][i]), prog.dspp[d].words.w[o][i]);
+        st.io.wrMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccOpMode), prog.dspp[d].enabled ? yudi_pcc::kPccEn : 0u);
+    }
+    st.io.barrier(st.io.cookie);
+    for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+        if ((prog.dspps >> d) & 1u)
+            st.io.wrMdp(st.io.cookie, kCtl0Base + yudi_pcc::kCtlDspp0Flush + 4u * d, yudi_pcc::kDsppFlushPcc);
+    }
+    st.io.barrier(st.io.cookie);
+    // Never mutate st.pendingFlushMask with kCtlFlushDspp so frame-latch polling stays isolated.
+    st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlFlush, st.pendingFlushMask | yudi_pcc::kCtlFlushDspp);
+    st.io.barrier(st.io.cookie);
+}
+
+bool dpu81ApplyPccLocked(Dpu81State &st, bool forceReplay) {
+    if (st.pccMode == 0u || st.pccBroken) return false;
+    if (!st.started || st.blanked || !st.io.rdMdp || !st.io.wrMdp || !dpu81PccHwAwake(st)) {
+        st.pccDirty = true;
+        return false;
+    }
+
+    if (!st.pccBaseCaptured) {
+        yudi_pcc::PanelPcc cap{};
+        cap.dspps = (1u << yudi_pcc::kDsppCount) - 1u;
+        for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+            const bool en = (st.io.rdMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccOpMode)) & yudi_pcc::kPccEn) != 0u;
+            for (unsigned c = 0; c < 3u; ++c) {
+                if (st.io.rdMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccConstOffset[c])) != 0u) {
+                    st.pccBroken = true;
+                    st.pccDirty = false;
+                    yudiDpu81SyncDiag();
+                    return false;
+                }
+            }
+            cap.dspp[d].enabled = en;
+            for (unsigned o = 0; o < 3u; ++o)
+                for (unsigned i = 0; i < 3u; ++i)
+                    cap.dspp[d].words.w[o][i] =
+                        st.io.rdMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccCoef[o][i])) & yudi_pcc::kPccWordMask;
+        }
+        st.basePcc = cap;
+        st.lastPcc = cap;
+        st.pccBaseCaptured = true;
+    }
+
+    const yudi_pcc::PanelPcc wanted = yudi_pcc::buildPanelPcc(
+        st.basePcc, st.nightShift, st.pccState, st.pccEncode, st.pccNegative);
+    if (!forceReplay && yudi_pcc::same(wanted, st.lastPcc)) {
+        st.pccDirty = false;
+        return true;
+    }
+
+    for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+        if (!((wanted.dspps >> d) & 1u)) continue;
+        for (unsigned o = 0; o < 3u; ++o)
+            for (unsigned i = 0; i < 3u; ++i)
+                st.io.wrMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccCoef[o][i]), wanted.dspp[d].words.w[o][i]);
+        st.io.wrMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccOpMode), wanted.dspp[d].enabled ? yudi_pcc::kPccEn : 0u);
+    }
+    st.io.barrier(st.io.cookie);
+
+    bool ok = true;
+    uint32_t rb0[9] = {};
+    for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+        if (!((wanted.dspps >> d) & 1u)) continue;
+        const uint32_t enRb = st.io.rdMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccOpMode));
+        if (((enRb & yudi_pcc::kPccEn) != 0u) != wanted.dspp[d].enabled) ok = false;
+        for (unsigned i = 0; i < 3u; ++i) {
+            for (unsigned o = 0; o < 3u; ++o) {
+                const uint32_t w = st.io.rdMdp(st.io.cookie, yudi_pcc::pccReg(d, yudi_pcc::kPccCoef[o][i])) & yudi_pcc::kPccWordMask;
+                if (d == 0u) rb0[i * 3u + o] = w;
+                if (w != wanted.dspp[d].words.w[o][i]) ok = false;
+            }
+        }
+    }
+
+    if (ok) {
+        for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+            if ((wanted.dspps >> d) & 1u)
+                st.io.wrMdp(st.io.cookie, kCtl0Base + yudi_pcc::kCtlDspp0Flush + 4u * d, yudi_pcc::kDsppFlushPcc);
+        }
+        st.io.barrier(st.io.cookie);
+        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlFlush, st.pendingFlushMask | yudi_pcc::kCtlFlushDspp);
+        st.io.barrier(st.io.cookie);
+        st.lastPcc = wanted;
+        st.pccDirty = false;
+        ++st.pccApplies;
+        for (unsigned k = 0; k < 9u; ++k) st.pccReadback[k] = rb0[k];
+        yudiDpu81SyncDiag();
+        return true;
+    }
+
+    ++st.pccFailCount;
+    dpu81WritePanelPccAndFlush(st, st.lastPcc);
+    if (st.pccFailCount >= 3u) {
+        st.pccBroken = true;
+        st.pccDirty = false;
+    }
+    yudiDpu81SyncDiag();
+    return false;
+}
+
 bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<Dpu81State *>(ctx);
     if (!st) return false;
@@ -890,6 +1036,7 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->hasLayout = false;
     st->pendingFlushMask = 0u;
     (void)st->busy.clearAll();
+    (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
     yudiDpu81SyncDiag();
     hwUnlock();
 
@@ -1010,6 +1157,9 @@ bool dpu81PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers, 
     if (anyUbwc) ++st->ubwcFlips;
     if (st->lastPlan.activeLayerCount >= 2u) ++st->multiLayerFlips;
     ++st->presents;
+    if (st->pccDirty && !st->blanked) {
+        (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
+    }
     if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
     yudiDpu81SyncDiag();
     hwUnlock();
@@ -1036,6 +1186,8 @@ bool dpu81Blank(void *ctx, bool blankOn) {
     } else {
         st->hasLayout = false;
         st->blanked = false;
+        st->pccDirty = true;
+        (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
     }
     yudiDpu81SyncDiag();
     hwUnlock();
@@ -1166,6 +1318,9 @@ volatile int32_t yudi_dpu81_stats[8];
 // [0] ready, [1] decVer, [2] mdss144, [3] ctrl2, [4] pred,
 // [5] ubwcFlips, [6] uerrEvents, [7] lastErr, [8] regEntries, [9] hbb
 volatile uint32_t yudi_dpu81_ubwc_diag[10];
+// [0] mode, [1] applies, [2] fails, [3] broken, [4] enMask, [5] correctionQ16,
+// [6] fnMask, [7..15] last DSPP0 readback words +0x10..+0x30
+volatile uint32_t yudi_dpu81_pcc_diag[16];
 // Shared with hw.unixnu_dpu_ubwc_scanout sysctl in BootDiagExport.c (0=off, 1=apps, 2=all)
 volatile int32_t native_dpu9_ubwc_mode = 0;
 
@@ -1188,6 +1343,124 @@ void yudiDpu81SyncDiag(void) {
     yudi_dpu81_ubwc_diag[7] = gDpu81.ubwcLastErrMask;
     yudi_dpu81_ubwc_diag[8] = __atomic_load_n(&gUbwcEntryCount, __ATOMIC_RELAXED);
     yudi_dpu81_ubwc_diag[9] = gDpu81.hbb;
+
+    uint32_t enMask = 0u;
+    for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
+        if (((gDpu81.lastPcc.dspps >> d) & 1u) && gDpu81.lastPcc.dspp[d].enabled) {
+            enMask |= (1u << d);
+        }
+    }
+    yudi_dpu81_pcc_diag[0] = gDpu81.pccMode;
+    yudi_dpu81_pcc_diag[1] = gDpu81.pccApplies;
+    yudi_dpu81_pcc_diag[2] = gDpu81.pccFailCount;
+    yudi_dpu81_pcc_diag[3] = gDpu81.pccBroken ? 1u : 0u;
+    yudi_dpu81_pcc_diag[4] = enMask;
+    yudi_dpu81_pcc_diag[5] = gDpu81.nightShift.correction();
+    yudi_dpu81_pcc_diag[6] = gDpu81.pccState.functions();
+    for (unsigned k = 0; k < 9u; ++k) yudi_dpu81_pcc_diag[7u + k] = gDpu81.pccReadback[k];
+}
+
+int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) {
+    constexpr int kOk = 0;
+    constexpr int kBadArg = -536870206;
+    constexpr int kUnsup = -536870201;
+    if (!raw) return kBadArg;
+    hwLock();
+    if (gDpu81.pccMode == 0u || gDpu81.pccBroken) {
+        hwUnlock();
+        return kUnsup;
+    }
+    const auto res = gDpu81.nightShift.setMatrix(raw);
+    if (res == yudi_pcc::NightShift::Input::invalid) {
+        hwUnlock();
+        return kBadArg;
+    }
+    if (res == yudi_pcc::NightShift::Input::blank) {
+        hwUnlock();
+        return kOk;
+    }
+    gDpu81.pccDirty = true;
+    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    return kOk;
+}
+
+int yudi_dpu81_set_brightness_correction(uint32_t scale_q16) {
+    constexpr int kOk = 0;
+    constexpr int kUnsup = -536870201;
+    hwLock();
+    if (gDpu81.pccMode == 0u || gDpu81.pccBroken) {
+        hwUnlock();
+        return kUnsup;
+    }
+    gDpu81.nightShift.setCorrection(scale_q16);
+    gDpu81.pccDirty = true;
+    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    return kOk;
+}
+
+int yudi_dpu81_set_swap_color_matrix(const void *matrix_abi2, uint32_t function, uint32_t arg) {
+    constexpr int kOk = 0;
+    constexpr int kBadArg = -536870206;
+    constexpr int kUnsup = -536870201;
+    hwLock();
+    const bool hasPcc = (gDpu81.pccMode >= 1u && !gDpu81.pccBroken);
+    uint64_t raw[9] = {};
+    const auto action = yudi_pcc::planSwapColorMatrix(
+        matrix_abi2, /*hasOffsets=*/true, hasPcc, function, arg, raw);
+    if (action == yudi_pcc::SwapColorMatrixAction::unsupported) {
+        hwUnlock();
+        return kUnsup;
+    }
+    if (action == yudi_pcc::SwapColorMatrixAction::noopIdentity) {
+        hwUnlock();
+        return kOk;
+    }
+    if (function >= yudi_pcc::State::kFunctions || arg != 0u) {
+        hwUnlock();
+        return kUnsup;
+    }
+    const auto decoded = yudi_pcc::decodeS3132(raw, /*acceptSignMagnitude=*/true);
+    if (!decoded.ok) {
+        hwUnlock();
+        return kBadArg;
+    }
+    gDpu81.pccState.setMatrix(function, decoded.m);
+    gDpu81.pccDirty = true;
+    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    return kOk;
+}
+
+int yudi_dpu81_set_gamma_table(const void *table, uint32_t byte_len) {
+    constexpr int kOk = 0;
+    constexpr int kBadArg = -536870206;
+    constexpr int kUnsup = -536870201;
+    hwLock();
+    if (gDpu81.pccMode < 2u || gDpu81.pccBroken) {
+        hwUnlock();
+        return kUnsup;
+    }
+    if (!table || byte_len < yudi_pcc::kGammaWords * sizeof(uint32_t)) {
+        hwUnlock();
+        return kBadArg;
+    }
+    const auto fit = yudi_pcc::fitGamma(
+        static_cast<const uint32_t *>(table), byte_len / uint32_t(sizeof(uint32_t)));
+    if (!fit.ok) {
+        hwUnlock();
+        return kUnsup;
+    }
+    gDpu81.pccState.setGamma(fit.m);
+    gDpu81.pccDirty = true;
+    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    return kOk;
 }
 
 bool native_dpu_ubwc_ready(void) {
@@ -1403,12 +1676,33 @@ bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc
 
 void sheng_dpu9_backend_probe(void) {
 #ifndef YUDI_DPU81_HOST_TEST
+    if (!gUbwcLock) gUbwcLock = IOLockAlloc();
+    if (!gHwLock) gHwLock = IOLockAlloc();
+
+    unsigned pccMode = 1u;
+    if (PE_parse_boot_argn("dpu-pcc", &pccMode, sizeof(pccMode))) {
+        gDpu81.pccMode = (pccMode <= 2u) ? pccMode : 1u;
+    } else {
+        gDpu81.pccMode = 1u;
+    }
+    unsigned pccEncode = 1u;
+    if (PE_parse_boot_argn("dpu-pcc-encode", &pccEncode, sizeof(pccEncode))) {
+        gDpu81.pccEncode = (pccEncode != 0u);
+    } else {
+        gDpu81.pccEncode = true;
+    }
+    unsigned pccNeg = 1u;
+    if (PE_parse_boot_argn("dpu-pcc-negative", &pccNeg, sizeof(pccNeg))) {
+        gDpu81.pccNegative = (pccNeg != 0u);
+    } else {
+        gDpu81.pccNegative = true;
+    }
+    yudiDpu81SyncDiag();
+
     unsigned enabled = 1u;
     if (PE_parse_boot_argn("dpu81", &enabled, sizeof(enabled)) && enabled == 0u) return;
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
-    if (!gUbwcLock) gUbwcLock = IOLockAlloc();
-    if (!gHwLock) gHwLock = IOLockAlloc();
     unsigned ubwcMode = 0u;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);

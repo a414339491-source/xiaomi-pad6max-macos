@@ -20,21 +20,30 @@ Licensing by Directory
 
 Upstream Projects & Credits
 ---------------------------
-- UniXNU (`https://github.com/UniXNU/UniXNU`, `UniXNU-sm8550-common`):
-  DarwinBoot, XNU integration, Adreno/Turnip/Metal and keyboard/touch plumbing.
-- UniXNU-sheng software AWDL (`WifiAwdl*.{h,cpp}`, ShengEthernet awdl0) and
-  Snapdragon8Elite-Hackintosh / mccding identity notes (10-char serial, MLB,
-  Wi-Fi ROM, NVV3 NVRAM): format and daemon-enablement references only.
-  SM8750 / WCN7860 registers and firmware are not used on yudi / SM8475.
-- Project-Silicium / mu_qcom / EDK2 (TianoCore):
+- UniXNU (`https://github.com/UniXNU/UniXNU`, `UniXNU/UniXNU-sheng`):
+  DarwinBoot, XNU integration, Adreno/Turnip/Metal, software AWDL, and keyboard/touch plumbing.
+- yzddmr6 (`https://github.com/yzddmr6/onepluspad-2pro-macos`):
+  On-tablet LVGL installer architecture, `boot_slot.py` A/B slot-successful safety protocol, and SDAM NextStart design.
+- fangjiejiee (`https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos`):
+  SM8475 StartStage freestanding boot switcher, dual-boot GPT `disk.py`, and `ShengUfs/RootLayout.h` `"macos"` discovery reference.
+- mccding (`https://github.com/mccding/RecognizeMe-piano`, `Snapdragon8Elite-Hackintosh`):
+  Face ID bridge concepts and identity/NVRAM format notes.
+- zus12873 (`https://github.com/zus12873/unixnu-huanmeng`):
+  Community UniXNU tablet bring-up references and testing insights.
+- Droid-VM (`https://github.com/Droid-VM/macOS-DroidVM`) & CrossDarwin (`https://github.com/CrossDarwin`):
+  Cross-platform Darwin / ARM64 macOS tooling references.
+- Project-Silicium / mu_qcom / TianoCore EDK2:
   Qualcomm SM8475 UEFI base and PrePi/MemoryInitPeiLib architecture.
 - sm8450-mainline Linux contributors:
-  SM8475 / Xiaomi `yudi` hardware register maps, DTS topology, and panel/touch
-  reference documentation.
+  SM8475 / Xiaomi `yudi` hardware register maps, DTS topology, and panel/touch reference documentation.
 - Mesa 3D / Freedreno Turnip:
   Vulkan driver for Adreno 7xx GPUs.
+- LVGL (`https://github.com/lvgl/lvgl`):
+  Embedded touchscreen GUI engine for the on-tablet installer.
 - Apple Open Source (APSL-2.0):
   XNU kernel and IONetworkingFamily open-source distributions.
+- Maintainer: a414339491-source (`https://github.com/a414339491-source/xiaomi-pad6max-macos`)
+  Community & bug feedback QQ Group: 513350424 (小米pad6max onMac 交流群).
 
 Non-Distribution Statement
 --------------------------

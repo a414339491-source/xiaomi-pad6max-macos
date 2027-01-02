@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 #define SHENG_FPC_MAX_IDENTITIES 5u
-#define SHENG_FPC_ENROLL_STEPS   25u
+#define SHENG_FPC_ENROLL_STEPS   26u
 
 typedef struct {
     int fd;
@@ -49,6 +49,7 @@ int sheng_fpc_ensure_ready(sheng_fpc_client *c);
 int sheng_fpc_cancel(sheng_fpc_client *c);
 
 /* Enrollment (caller holds the operation lock). */
+uint32_t sheng_fpc_enroll_total_steps(const sheng_fpc_client *c);
 int sheng_fpc_prepare_enroll(sheng_fpc_client *c, int32_t *ta_status);
 int sheng_fpc_end_enroll(sheng_fpc_client *c, uint32_t *fid, int32_t *ta_status);
 
