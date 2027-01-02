@@ -412,6 +412,41 @@ def patch_waiter_registration(source: Path) -> None:
     source.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def patch_final_status(source: Path) -> None:
+    text = source.read_text(encoding="utf-8")
+    start = "void fencePass(bool periodic)\n{"
+    end = "void fenceCall("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected fence pass boundaries in {source}")
+    first, last = text.index(start), text.index(end, text.index(start))
+    body = text[first:last]
+    early = "        if(st || !batch.acquire_count)break;"
+    publish = """        if(st || !batch.acquire_count) {
+            publishSharedStatus();
+            break;
+        }"""
+    tail = """        (void)g.submit->finishRetireCompleted(batch);
+        publishSharedStatus();"""
+    final = """        (void)g.submit->finishRetireCompleted(batch);
+        // The first IRQ can change the status flags outside g.lock.
+        const bool refresh=!batch.more && !g.interrupts;
+        publishSharedStatus();"""
+    exit_old = """        if(!batch.more)break;
+    }
+    publishSharedStatus();"""
+    exit_new = """        if(!batch.more) {
+            if(refresh)publishSharedStatus();
+            break;
+        }
+    }"""
+    if all(body.count(x) == 1 for x in (publish, final, exit_new)):
+        return
+    if any(body.count(x) != 1 for x in (early, tail, exit_old)) or body.count("publishSharedStatus();") != 2:
+        raise RuntimeError(f"Unexpected status publication in {source}")
+    body = body.replace(exit_old, exit_new)
+    source.write_text(text[:first] + body.replace(early, publish).replace(tail, final) + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -424,6 +459,7 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
     publish = submit.with_name("NativeAdrenoPublish.cpp")
     if publish.is_file():
         patch_waiter_registration(publish)
+        patch_final_status(publish)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
