@@ -319,6 +319,39 @@ def patch_retire_blocked(submit: Path) -> None:
     submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
 
 
+def patch_pending_lookup(submit: Path) -> None:
+    header = submit.with_suffix(".h")
+    decl = "    Job *find(uint32_t fence);"
+    signature = "bool NativeAdrenoSubmit::hasRetiringFenceAtOrBefore(uint32_t fence) const\n{"
+    match = "        if(job.active && job.fence==fence) {\n            if(job.retiring)return true;"
+    lookup = "    if(hasRetiringFenceAtOrBefore(fence))return true;\n    const Job *const job=find(fence);"
+    edits = (
+        (header, decl, decl + "\n    bool retiringWithTarget(uint32_t fence,const Job *&target) const;"),
+        (submit, signature, signature + """
+    const Job *target=nullptr;
+    return retiringWithTarget(fence,target);
+}
+bool NativeAdrenoSubmit::retiringWithTarget(uint32_t fence,const Job *&target) const
+{
+    target=nullptr;"""),
+        (submit, match, match.replace("if(job.retiring)", "target=&job;\n            if(job.retiring)")),
+        (submit, lookup, """    // Reuse the first active match within this locked query only.
+    const Job *job=nullptr;
+    if(retiringWithTarget(fence,job))return true;"""),
+    )
+    sources = {p: p.read_text(encoding="utf-8") for p in (header, submit)}
+    for path, old, new in edits:
+        text = sources[path]
+        if text.count(new) == 1 and text.count(old) == new.count(old):
+            continue
+        if text.count(old) != 1 or new in text:
+            raise RuntimeError(f"Unexpected pending fence lookup in {path}")
+        sources[path] = text.replace(old, new)
+    for path, text in sources.items():
+        if text != path.read_text(encoding="utf-8"):
+            path.write_text(text, encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -326,6 +359,7 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
         patch_retire_ring(submit)
         patch_retire_progress(submit)
         patch_retire_blocked(submit)
+        patch_pending_lookup(submit)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
