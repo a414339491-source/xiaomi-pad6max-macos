@@ -39,12 +39,13 @@ static void testDeviceClassification() {
 }
 
 static void testRules() {
-    // Every row of the rules, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 32; ++bits) {
+    // Exhaustive 256-state truth table (6 booleans x 4 touchKeyboard states).
+    for (unsigned bits = 0; bits < 64; ++bits) {
         for (const auto touchKeyboard : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
-            const bool switchControl = bits & 1, keyboard = bits & 2, loginWindow = bits & 4, locked = bits & 8, touchOnLock = bits & 16;
+            const bool switchControl = bits & 1, keyboard = bits & 2, coverUnknown = bits & 4;
+            const bool loginWindow = bits & 8, locked = bits & 16, touchOnLock = bits & 32;
             OskTarget want;
-            if (switchControl) want = {OSK_LEAVE, false, OSK_LEAVE};
+            if (switchControl || (coverUnknown && !keyboard)) want = {OSK_LEAVE, false, OSK_LEAVE};
             else if (keyboard) want = {OSK_OFF, false, OSK_OFF};
             else if (loginWindow) want = {OSK_LEAVE, false, OSK_ON};
             else if (locked && touchKeyboard != OSK_TOUCH_THERE) want = {OSK_ON, false, OSK_ON};
@@ -52,12 +53,31 @@ static void testRules() {
             else if (locked) want = {OSK_LEAVE, false, OSK_ON};
             else if (touchKeyboard == OSK_TOUCH_FAILED) want = {OSK_ON, false, OSK_ON};
             else want = {OSK_ON, false, OSK_OFF};
-            const OskTarget target = osk_target({switchControl, keyboard, loginWindow, locked, touchKeyboard, touchOnLock});
+            const OskFacts now = {switchControl, keyboard, coverUnknown, loginWindow, locked, touchKeyboard, touchOnLock};
+            const OskTarget target = osk_target(now);
             assert(target.touch == want.touch && target.lockScreen == want.lockScreen && target.system == want.system);
-            // Without a keyboard there is always one on the screen when a password is to be typed, and never both.
-            if (!switchControl && !keyboard && (loginWindow || locked)) assert(target.lockScreen != (target.system == OSK_ON));
+            // Without a keyboard and once cover state is known, there is always one OSK on login/lock, never both.
+            if (!switchControl && !keyboard && !coverUnknown && (loginWindow || locked))
+                assert(target.lockScreen != (target.system == OSK_ON));
+            // Touch app starts on every unlocked desktop with Switch Control off (even with keyboard attached or coverUnknown).
+            const bool wantApp = !switchControl && !loginWindow && !locked;
+            assert(osk_wants_touch_app(now) == wantApp);
+            OskTouchKeyboard st = OSK_TOUCH_ABSENT;
+            assert(osk_starts_touch(&st, osk_wants_touch_app(now)) == wantApp);
+            assert(st == (wantApp ? OSK_TOUCH_STARTING : OSK_TOUCH_ABSENT));
         }
     }
+    // Physical keyboard attached on unlocked desktop: start app for menu-bar icon, keep auto-raise and system OSK off.
+    for (const auto state : {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_FAILED}) {
+        const OskFacts now = {false, true, false, false, false, state, false};
+        const OskTarget target = osk_target(now);
+        assert(osk_wants_touch_app(now));
+        assert(target.touch == OSK_OFF && !target.lockScreen && target.system == OSK_OFF);
+    }
+    // External keyboard overrides coverUnknown immediately (turns OSK off without waiting 5 s).
+    const OskFacts extWhileUnknown = {false, true, true, true, false, OSK_TOUCH_ABSENT, false};
+    const OskTarget extTarget = osk_target(extWhileUnknown);
+    assert(extTarget.touch == OSK_OFF && extTarget.system == OSK_OFF);
 }
 
 // The daemon starts the touch keyboard once, and only where it is wanted: after a failure the system does.

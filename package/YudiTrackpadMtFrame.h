@@ -20,6 +20,8 @@ extern "C" {
 #define YUDI_MT_MAX_OUT          3u
 #define YUDI_MT_JUMP_COUNTS      300
 #define YUDI_MT_STAGE_TIMEOUT_MS 25u
+#define YUDI_MT_SCAN_PERIOD_MS   8u
+#define YUDI_MT_MAX_AHEAD_MS     64u
 #define YUDI_TP_X_MAX            2880u
 #define YUDI_TP_Y_MAX            1800u
 
@@ -65,6 +67,7 @@ unsigned yudi_mt_report_len(struct yudi_mt *state, const uint8_t *touchpad, uint
                             uint32_t now_ms, struct yudi_mt_batch *out);
 unsigned yudi_mt_report(struct yudi_mt *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
                         uint32_t now_ms, struct yudi_mt_batch *out);
+unsigned yudi_mt_reset(struct yudi_mt *state, uint32_t now_ms, struct yudi_mt_batch *out);
 
 #ifdef __cplusplus
 }
