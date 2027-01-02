@@ -15,6 +15,8 @@ struct MockMmio {
     uint32_t mdss[0x400 / 4] = {};
     uint32_t mdp[0x50000 / 4] = {};
     bool rejectMdssWrite = false;
+    uint32_t ctlFlushAutoClear = 0; // if >0, decrements on CTL_0 FLUSH read and clears at 0
+    uint32_t ctlFlushReads = 0;
     uint64_t ticks = 1000;
     uint32_t barriers = 0;
 };
@@ -32,6 +34,13 @@ void mWrMdss(void *c, uint32_t off, uint32_t v) {
 uint32_t mRdMdp(void *c, uint32_t off) {
     auto *m = static_cast<MockMmio *>(c);
     assert(off < sizeof(m->mdp) && (off & 3u) == 0u);
+    if (off == kCtl0Base + kCtlFlush) {
+        ++m->ctlFlushReads;
+        if (m->ctlFlushAutoClear > 0u) {
+            --m->ctlFlushAutoClear;
+            if (m->ctlFlushAutoClear == 0u) m->mdp[off / 4u] = 0u;
+        }
+    }
     return m->mdp[off / 4u];
 }
 void mWrMdp(void *c, uint32_t off, uint32_t v) {
@@ -210,6 +219,70 @@ int main() {
     assert(ops->blank(ops->context, false));
     assert(ops->frameCounter(ops->context) == 420u);
 
-    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + v404-busy + intf-fc + lm_blend-400 + ubwc4 + ubw0 + v2)\n");
+    // 9. Live 4-layer CTL_0 -> External DP CTL_1 DMA2/3 pipe handover + QoS skip + 4-layer recovery
+    native_dpu::LayerDesc fourLayers[4] = {};
+    for (unsigned i = 0; i < 4u; ++i) {
+        fourLayers[i].active = true;
+        fourLayers[i].iova = 0x10000000u + i * 0x02000000u;
+        fourLayers[i].stride = 2880u * 4u;
+        fourLayers[i].format = native_dpu::kFmtBgra8;
+        fourLayers[i].geom = {0u, 0u, 2880u, 1800u, 0u, 0u, 2880u, 1800u};
+        fourLayers[i].surface = {0x98000000ULL + i * 0x1000000ULL, 0x98100000ULL, 0x98200000ULL,
+                                 fourLayers[i].iova, 5100u, i, 0x98000000ULL + i * 0x1000000ULL};
+    }
+    assert(ops->canScanout(ops->context, fourLayers, 4u));
+    assert(ops->presentWithBackground(ops->context, fourLayers, 4u, 0xff000000u, false, nullptr));
+    const uint32_t extFetchBits = pipeFetchActiveBit(6u) | pipeFetchActiveBit(7u);
+    assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == extFetchBits);
+
+    // 9a. Fail-closed CTL_FLUSH timeout while INTF_1 active: acquire returns false and restores state cleanly.
+    const uint32_t preTimeoutPlanCount = gDpu81.lastPlan.count;
+    const uint32_t preTimeoutFlushMask = gDpu81.pendingFlushMask;
+    mmio.ctlFlushAutoClear = 0u;
+    assert(!yudi_dpu81_acquire_external_pipes(true));
+    assert(!gDpu81.externalPipesReserved);
+    assert(gDpu81.lastPlan.count == preTimeoutPlanCount);
+    assert(gDpu81.pendingFlushMask == preTimeoutFlushMask);
+    assert(ops->canScanout(ops->context, fourLayers, 4u));
+
+    // 9a2. Clamshell / internal panel standby (INTF_1 timing engine off): acquire succeeds immediately without VSync wait!
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 0u;
+    mmio.ctlFlushAutoClear = 0u;
+    assert(yudi_dpu81_acquire_external_pipes(true));
+    assert(gDpu81.externalPipesReserved);
+    assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == 0u);
+    assert(yudi_dpu81_acquire_external_pipes(false));
+    mmio.mdp[(kIntf1Base + kIntfTimingEn) / 4u] = 1u;
+
+    // 9b. Successful handover: re-present 4 layers, then acquire external pipes with bounded CTL_FLUSH latch.
+    assert(ops->presentWithBackground(ops->context, fourLayers, 4u, 0xff000000u, false, nullptr));
+    assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == extFetchBits);
+    mmio.ctlFlushAutoClear = 3u;
+    assert(yudi_dpu81_acquire_external_pipes(true));
+    assert(gDpu81.externalPipesReserved);
+    // DMA2/3 must be detached from CTL_0 FETCH_PIPE_ACTIVE!
+    assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == 0u);
+    // Internal composition is capped at 3 layers (VIG0..3 + DMA0..1); 4-layer must be rejected!
+    assert(!ops->canScanout(ops->context, fourLayers, 4u));
+    assert(ops->canScanout(ops->context, fourLayers, 3u));
+    assert(ops->presentWithBackground(ops->context, fourLayers, 3u, 0xff000000u, false, nullptr));
+    assert((mmio.mdp[(kCtl0Base + kCtlFetchPipeActive) / 4u] & extFetchBits) == 0u);
+
+    // 9c. applySm8475AllPipesQos must NOT touch pipes 6..7 (DMA2/3) while external DP owns them!
+    mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] = 0xdeadbeefu;
+    mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] = 0xcafebabeu;
+    applySm8475AllPipesQos(gDpu81);
+    assert(mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] == 0xdeadbeefu);
+    assert(mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] == 0xcafebabeu);
+
+    // 9d. Release external pipes -> 4-layer internal composition and all-8-pipe QoS restored!
+    assert(yudi_dpu81_acquire_external_pipes(false));
+    assert(!gDpu81.externalPipesReserved);
+    assert(ops->canScanout(ops->context, fourLayers, 4u));
+    applySm8475AllPipesQos(gDpu81);
+    assert(mmio.mdp[(kPipeBases[6] + kSsppDangerLut) / 4u] == 0x03ffffffu);
+    assert(mmio.mdp[(kPipeBases[7] + kSsppDangerLut) / 4u] == 0x03ffffffu);
+
+    printf("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS (4-layer + split-cursor + v404-busy + intf-fc + lm_blend-400 + ubwc4 + ubw0 + v2 + ext-pipe-handover)\n");
     return 0;
 }
