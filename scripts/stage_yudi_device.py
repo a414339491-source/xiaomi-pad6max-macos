@@ -1637,6 +1637,9 @@ archives = [
   "build-yudi-legacy-display-27.py",
   "build-yudi-diag-stubs.py"
 ]
+
+[adt.defaults.u32]
+"no-effaceable-storage" = 1
 """
 
 DEFCONFIG_TXT = """\
@@ -2046,7 +2049,12 @@ def stage_device(
         "LaunchdJobLists.h",
         "ShengVirtualUvc.cpp",
         "ShengUvcProto.h",
+        "PortRole.h",
         "QcomUcsi.h",
+        "ShengDpCore.h",
+        "ShengDp.h",
+        "ShengDp.cpp",
+        "ShengExternalDisplay.cpp",
         "ShengBattmgr.h",
         "ShengBattmgr.c",
         "ShengChargeAuth.h",

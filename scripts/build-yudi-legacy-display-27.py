@@ -926,24 +926,12 @@ require(pure <= set(owned), 'Every original abstract slot is implemented by the 
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
-DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
-text, addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(bindings.items()):
-    if name in DATA:
-        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-(OUT / 'original-bindings.S').write_text(text)
-(OUT / 'original-addresses.S').write_text(addresses)
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-bindings.S', '-o', OUT / 'original-bindings.o'])
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
-# 2. Compile LegacyDisplayProbe, LegacyDisplaySupport27, KeyStoreProbe, NativeKeyStoreEvents, NativeGOPPresenter
+# 2. Compile ShengExternalDisplay (PAC vtable verified), ShengDp, LegacyDisplayProbe, LegacyDisplaySupport27, KeyStoreProbe, NativeKeyStoreEvents, NativeGOPPresenter
 r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 
 
@@ -975,9 +963,10 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
         value = args[i]
         if value == rc['file']:
             cmd.append(str(src))
-        elif value in ('-o', '-MF', '-MT', '-MJ'):
-            if value == '-o':
-                cmd += ['-o', str(dst)]
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
             i += 1
         elif value == '-Xclang' and args[i + 1].startswith('-W'):
             i += 1
@@ -990,6 +979,56 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 
 KITS = ROOT / 'kits/sheng'
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or KITS.resolve().parent)
+
+# Compile ShengDp.o (Type-C DP Alt-Mode + QMP v6 DP PHY + DPU 8.1 CTL_1/INTF_0) and ShengExternalDisplay.o
+# (second IOMobileFramebufferLegacy /arm-io/dispext0, PAC vtable verified against OriginalIOFramebuffer27.json).
+compile_cpp(KITS / 'ShengDp.cpp', OUT / 'ShengDp.o',
+            ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function', '-Wno-unused-const-variable'))
+ext_obj = OUT / 'ShengExternalDisplay.o'
+compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
+            ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
+ext_raw = ext_obj.read_bytes()
+ext_found = object_symbols(ext_raw)
+ext_vt = '__ZTV20ShengExternalDisplay'
+ext_own = ('__ZN20ShengExternalDisplay', '__ZNK20ShengExternalDisplay')
+ext_entries = object_vtable(ext_raw, ext_found, ext_vt, len(slots) + 1)
+require(all(ext_entries[:len(slots)]) and not ext_entries[len(slots)],
+        f'{ext_vt}: exact {len(slots)}-entry IOMobileFramebufferLegacy vtable')
+ext_owned = []
+for i, (name, word) in enumerate(ext_entries[:len(slots)]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+            f'{ext_vt} slot {i} ({name}) signed with IA, address diversity and original diversity {slots[i][1]:#x}')
+    if name.startswith(ext_own):
+        ext_owned.append(i)
+    elif '25IOMobileFramebufferLegacy' in name:
+        require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
+        require(bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                f'{ext_vt} slot {i} ({name}) one original address per name')
+    else:
+        require(i < BASE and slots[i][0] not in family,
+                f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
+require(pure <= set(ext_owned), f'{ext_vt}: every original abstract slot is implemented')
+ext_undef = {n for n, _, k in ext_found if k == 1 and 'IOMobileFramebufferLegacy' in n}
+require(ext_undef <= set(bindings),
+        f'{ext_vt}: every original-class import is bound: ' + ', '.join(sorted(ext_undef - set(bindings))))
+ext_late = OUT / 'ShengExternalDisplay.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
+print(f'ExternalDisplay: {len(ext_owned)} owned, {ext_vt} matches all {len(slots)} original diversities')
+
+# Emit shared IOMobileFramebufferLegacy stubs AFTER both NativeLegacyDisplay and ShengExternalDisplay are verified.
+DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
+text, addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(bindings.items()):
+    if name in DATA:
+        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(OUT / 'original-bindings.S').write_text(text)
+(OUT / 'original-addresses.S').write_text(addresses)
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-bindings.S', '-o', OUT / 'original-bindings.o'])
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 # Set Xiaomi Pad 6 Max 14 (yudi) 14.0" 2880x1800 panel density (242 DPI) + IOLog breadcrumbs + yudi-no-dt-attach=1 bypass
 probe_src = OUT / 'YudiLegacyDisplayProbe.cpp'
 probe_txt = (KITS / 'LegacyDisplayProbe.cpp').read_text()
@@ -1028,12 +1067,77 @@ require('if (sheng_sleep_probe) sheng_sleep_probe();' in probe_txt,
         'LegacyDisplayProbe.cpp missing sheng_sleep_probe call')
 probe_txt = probe_txt.replace(
     'extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));',
-    'extern "C" void sheng_sleep_probe(void);',
+    'extern "C" void sheng_sleep_probe(void);\n'
+    'extern "C" void yudi_panel_esd_start(void);\n'
+    'extern "C" void sheng_dp_probe(void);\n'
+    'extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp");\n'
+    'extern "C" IOService *sheng_external_display_allocate(void);\n'
+    'static IOService *activeExternalDisplay = nullptr, *activeExternalNub = nullptr;\n'
+    'extern "C" void sheng_ext_display_register(void) {\n'
+    '    unsigned dpLvl = 0;\n'
+    '    if (PE_parse_boot_argn("dp", &dpLvl, sizeof dpLvl) && dpLvl >= 3u) sheng_external_display_static_init();\n'
+    '}\n'
+    'extern "C" int sheng_ext_display_probe(void) {\n'
+    '    if (activeExternalDisplay) return 0;\n'
+    '    unsigned dpLvl = 0;\n'
+    '    if (!PE_parse_boot_argn("dp", &dpLvl, sizeof dpLvl) || dpLvl < 3u) return 0;\n'
+    '    IOService *parent = IOService::getResourceService();\n'
+    '    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);\n'
+    '    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }\n'
+    '    IOService *extDisp = sheng_external_display_allocate();\n'
+    '    IOService *extNub = new IOService;\n'
+    '    int rc = -3;\n'
+    '    if (extDisp && extNub && extDisp->init() && extNub->init()) {\n'
+    '        extNub->setName("ShengExternalFramebuffer");\n'
+    '        const char extType[] = "ext-display-subsystem";\n'
+    '        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));\n'
+    '        if (extNub->attach(parent) && extNub->start(parent)) {\n'
+    '            bool extDt = false;\n'
+    '            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {\n'
+    '                extNub->setProperty("external", kOSBooleanTrue);\n'
+    '                extNub->setName("dispext0", gIODTPlane);\n'
+    '                extDt = extNub->attachToParent(dtParent, gIODTPlane);\n'
+    '            }\n'
+    '            SInt32 extScore = 0;\n'
+    '            bool extAttached = false, extStarted = false;\n'
+    '            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {\n'
+    '                extAttached = extDisp->attach(extNub);\n'
+    '                if (extAttached) extStarted = extDisp->start(extNub);\n'
+    '            }\n'
+    '            if (extStarted) {\n'
+    '                activeExternalDisplay = extDisp; activeExternalNub = extNub;\n'
+    '                extDisp = nullptr; extNub = nullptr; rc = 0;\n'
+    '            } else {\n'
+    '                if (extAttached) extDisp->detach(extNub);\n'
+    '                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);\n'
+    '                extNub->stop(parent); extNub->detach(parent);\n'
+    '                rc = extDt ? (extAttached ? -6 : -5) : -4;\n'
+    '            }\n'
+    '        }\n'
+    '        OSSafeReleaseNULL(extTypeData);\n'
+    '    }\n'
+    '    OSSafeReleaseNULL(extDisp); OSSafeReleaseNULL(extNub); OSSafeReleaseNULL(dtParent);\n'
+    '    return rc;\n'
+    '}',
     1,
 )
 probe_txt = probe_txt.replace(
     'if (sheng_sleep_probe) sheng_sleep_probe();',
-    'sheng_sleep_probe();',
+    'sheng_sleep_probe();\n    yudi_panel_esd_start();\n    sheng_dp_probe();',
+    1,
+)
+require('native_legacy_display_static_init();' in probe_txt,
+        'LegacyDisplayProbe.cpp missing native_legacy_display_static_init call')
+probe_txt = probe_txt.replace(
+    'native_legacy_display_static_init();',
+    'native_legacy_display_static_init();\n    sheng_ext_display_register();',
+    1,
+)
+require('finishUnitScalePolicy(true);' in probe_txt,
+        'LegacyDisplayProbe.cpp missing finishUnitScalePolicy(true)')
+probe_txt = probe_txt.replace(
+    'finishUnitScalePolicy(true);',
+    'finishUnitScalePolicy(true);\n                        (void)sheng_ext_display_probe();',
     1,
 )
 # Pull SM8475 YudiFingerprintProbe.o strongly; keep fingerprint=1 opt-in inside the probe.
@@ -1156,7 +1260,7 @@ support.write_text(LEGACY_DISPLAY_SUPPORT_CPP)
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
 keystore_src = KITS / 'YudiKeyStoreProbe.cpp' if (KITS / 'YudiKeyStoreProbe.cpp').is_file() else KITS / 'KeyStoreProbe.cpp'
-compile_cpp(keystore_src, OUT / 'KeyStoreProbe.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/AppleKeyStoreState'), '-DXNU_TARGET_OS_OSX=1'))
+compile_cpp(keystore_src, OUT / 'KeyStoreProbe.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/AppleKeyStoreState'), '-DXNU_TARGET_OS_OSX=1', '-Wframe-larger-than=1024'))
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
@@ -1580,7 +1684,34 @@ sleep_h = sleep_h.replace(
     1,
 )
 (SLEEP_OUT / 'ShengSleep.h').write_text(sleep_h)
-compile_cpp(KITS / 'ShengSleep.cpp', SLEEP_OUT / 'ShengSleep.o',
+sleep_src = SLEEP_OUT / 'ShengSleep.cpp'
+sleep_txt = (KITS / 'ShengSleep.cpp').read_text()
+if 'sheng_dp_sleep_quiesce' not in sleep_txt:
+    require('extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));' in sleep_txt,
+            'ShengSleep.cpp missing sheng_buttons_sleep_check declaration')
+    sleep_txt = sleep_txt.replace(
+        'extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));',
+        'extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));\n'
+        'extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));\n'
+        'extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));',
+        1,
+    )
+    require('case kIOMessageSystemWillSleep:\n' in sleep_txt,
+            'ShengSleep.cpp missing kIOMessageSystemWillSleep')
+    sleep_txt = sleep_txt.replace(
+        'case kIOMessageSystemWillSleep:\n',
+        'case kIOMessageSystemWillSleep:\n        if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();\n',
+        1,
+    )
+    require('case kIOMessageSystemHasPoweredOn: {\n' in sleep_txt,
+            'ShengSleep.cpp missing kIOMessageSystemHasPoweredOn')
+    sleep_txt = sleep_txt.replace(
+        'case kIOMessageSystemHasPoweredOn: {\n',
+        'case kIOMessageSystemHasPoweredOn: {\n        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();\n',
+        1,
+    )
+sleep_src.write_text(sleep_txt)
+compile_cpp(sleep_src, SLEEP_OUT / 'ShengSleep.o',
             ('-I', str(SLEEP_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
 print('Sleep: compiled SM8475 ShengSleep.o (lid GPIO 10, reserved GPIOs 28..31 & 36..39 skipped)')
 
@@ -1666,9 +1797,24 @@ usb_header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={usb_abi["instance_size
 xhci_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json').read_text())
 xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
 xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
+# SM8475 QcomDwc3Xhci interrupter 1+ polling & doorbell barrier overrides (macOS 26C5035r verified slots):
+for _slot, _spec in (
+    (390, {'name': 'isochronousFilterInterrupt', 'returns': 'bool', 'parameters': 'IOFilterInterruptEventSource *'}),
+    (391, {'name': 'isochronousInterrupt', 'returns': 'void', 'parameters': 'IOInterruptEventSource *,int'}),
+    (393, {'name': 'ioInterrupt', 'returns': 'void', 'parameters': 'IOInterruptEventSource *,int'}),
+    (398, {'name': 'ringDoorbell', 'returns': 'IOReturn', 'parameters': 'uint32_t,uint32_t'}),
+):
+    if _slot in xhci_methods:
+        xhci_methods[_slot] = {**xhci_methods[_slot], **_spec}
 xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
               {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
-xhci_header = '// Generated from reviewed AppleUSBXHCI fixture\n#pragma once\n#include <IOKit/IOService.h>\n'
+xhci_header = (
+    '// Generated from reviewed AppleUSBXHCI fixture\n'
+    '#pragma once\n'
+    '#include <IOKit/IOService.h>\n'
+    'class IOFilterInterruptEventSource;\n'
+    'class IOInterruptEventSource;\n'
+)
 for slot, macro in xhci_names.items():
     xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
 xhci_header += f'''class AppleUSBXHCI : public IOService {{
@@ -1723,7 +1869,11 @@ usb_probe_txt = (KITS / 'UsbProbe.cpp').read_text()
 usb_probe_txt = usb_probe_txt.replace(
     'extern "C" void qcom_dwc3_host_load(int);',
     'extern "C" void qcom_dwc3_host_load(int);\n'
-    'extern "C" void yudi_usb_cdc_run(void);\n'
+    'extern "C" bool qcom_dwc3_bring_up_beside(void);\n'
+    'extern "C" bool qcom_dwc3_publish_beside(int (*)(void), int (*)(void));\n'
+    'extern "C" void yudi_usb_cdc_start_async(void);\n'
+    'extern "C" int yudi_usb_cdc_pause(void);\n'
+    'extern "C" int yudi_usb_cdc_resume(void);\n'
     'extern "C" int boot_reset_probe(char *, unsigned);\n'
     'extern "C" int boot_reset_mark_bootloader(char *, unsigned);',
     1
@@ -1741,9 +1891,21 @@ usb_probe_txt = usb_probe_txt.replace(
     '        IOLog("[YUDI-FASTBOOT] probe=%d (%s) mark=%d (%s)\\n", prc, pbuf, mrc, mbuf);\n'
     '    }\n'
     '    IOSleep(usbDelay);\n'
-    '    unsigned yudiCdc = 0;\n'
-    '    if (PE_parse_boot_argn("yudi-cdc", &yudiCdc, sizeof yudiCdc) && yudiCdc) {\n'
-    '        yudi_usb_cdc_run();\n'
+    '    unsigned yudiCdc = 0, usbEnabled = 0;\n'
+    '    PE_parse_boot_argn("yudi-cdc", &yudiCdc, sizeof yudiCdc);\n'
+    '    PE_parse_boot_argn("usb", &usbEnabled, sizeof usbEnabled);\n'
+    '    if (yudiCdc) {\n'
+    '        yudi_usb_cdc_start_async();\n'
+    '        if (usbEnabled && qcom_dwc3_bring_up_beside()) {\n'
+    '            qcom_dwc3_host_load((int)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI"));\n'
+    '            void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n'
+    '            if (handle) {\n'
+    '                qcom_dwc3_static_init();\n'
+    '                if (!OSMetaClass::postModLoad(handle)) {\n'
+    '                    (void)qcom_dwc3_publish_beside(&yudi_usb_cdc_pause, &yudi_usb_cdc_resume);\n'
+    '                }\n'
+    '            }\n'
+    '        }\n'
     '        thread_terminate(current_thread());\n'
     '    }\n',
     1
@@ -2121,7 +2283,7 @@ print('Seven-track build: ADSP+CDSP NPU (PAS 1+18) + Battery + Audio + Wi-Fi + B
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive,
-     late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
+     late, ext_late, OUT / 'ShengDp.o', OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o', AES_OUT / 'FairPlayIdentity.o',

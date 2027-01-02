@@ -525,6 +525,9 @@ jobs:
             "build-yudi-legacy-display-27.py",
             "build-yudi-diag-stubs.py"
           ]
+
+          [adt.defaults.u32]
+          "no-effaceable-storage" = 1
           TOML
 
           cat > yudi-device/configs/yudi_macos27_defconfig <<'CFG'
@@ -555,6 +558,15 @@ jobs:
       - name: Configure and fetch XNU 12377.121.6 + macOS 26C5035r feeds
         working-directory: UniXNU
         run: |
+          AKS_SHA="25b0619fcd700be9e3d0289c7a6b7404a6f69df5"
+          if [ -e drivers/AppleKeyStoreState/.git ]; then
+            git -C drivers/AppleKeyStoreState reset --hard HEAD >/dev/null 2>&1 || true
+            git -C drivers/AppleKeyStoreState clean -fdx >/dev/null 2>&1 || true
+            if ! git -C drivers/AppleKeyStoreState cat-file -e "${AKS_SHA}^{commit}" 2>/dev/null; then
+              git -C drivers/AppleKeyStoreState fetch --depth=1 origin "$AKS_SHA" || git -C drivers/AppleKeyStoreState fetch origin main
+            fi
+            git -C drivers/AppleKeyStoreState checkout --force "$AKS_SHA"
+          fi
           python3 - <<'PY'
           from pathlib import Path
           prof = Path("profiles/os/macos-27.3-26C5035r/profile.toml")
@@ -575,8 +587,11 @@ jobs:
               prof.write_text(ptxt.replace(anchor, extra, 1))
               print("Patched macOS 27.3 profile.toml with USB NCM & Ethernet roots")
           PY
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
           ./unixnu defconfig yudi_macos27_defconfig -D ../yudi-device --os macos-27
           ./unixnu fetch --os macos-27
+          test "$(git -C drivers/AppleKeyStoreState rev-parse HEAD)" = "$AKS_SHA"
+          test -f drivers/AppleKeyStoreState/NativeKeyStoreSecureToken.h
           python3 - <<'PY'
           from pathlib import Path
           # SM8475 (yudi) UFS SMMU stream ID is 0xe0 (yudi-capep-0x213.dtb: iommus = <&apps_smmu 0xe0 0x0>)

@@ -103,7 +103,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " text-fixup5=dyld_shared_cache_arm64e.01,30b7370,48c301b4a8fa4139f57b00f988000037,680000b5a84ac67908c3f936f57b00f9"
     " text-fixup6=dyld_shared_cache_arm64e.01,30b7380,a82435d0,03000014"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 dpu-ubwc=2 sheng-video=1 vt-paravirt=1 log-video=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 adsp=2 battery=1 audio=5 audio-smmu=1"
-    " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-e-min=691 cpufreq-mem-bcm=1 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 armcpu-spi-ipi=1 armcpu-self-ipi=1 charge-auth=1 usb-sdp-ma=900"
+    " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-e-min=691 cpufreq-mem-bcm=1 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 armcpu-spi-ipi=1 armcpu-self-ipi=1 charge-auth=1 usb-sdp-ma=900 usb=1 dp=3"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX

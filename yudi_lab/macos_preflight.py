@@ -91,7 +91,7 @@ def parse_toml_subset(text: str) -> Dict[str, Any]:
             section_name = cleaned[1:-1].strip()
             target = root
             for part in section_name.split("."):
-                part = part.strip()
+                part = part.strip().strip('"').strip("'")
                 if part not in target or not isinstance(target[part], dict):
                     target[part] = {}
                 target = target[part]
@@ -218,6 +218,10 @@ def audit_macos_board(
     policy_mode = board.get("policy", {}).get("root_verification_mode")
     if policy_mode != "owner-signed-root-policies":
         errors.append(f"unexpected policy.root_verification_mode: {policy_mode!r}")
+
+    no_eff = board.get("adt", {}).get("defaults", {}).get("u32", {}).get("no-effaceable-storage")
+    if no_eff != 1:
+        errors.append(f"adt.defaults.u32.no-effaceable-storage must be 1 (got {no_eff!r})")
 
     if passed_gates != len(HARD_GATES_11):
         first_fail = next(g["gate"] for g in gate_results if g["status"] != "PASS")

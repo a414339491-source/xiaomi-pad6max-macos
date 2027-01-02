@@ -165,9 +165,12 @@ int main(void) {{
         ath_txt = (ROOT / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
         self.assertIn("YUDI_TX_RING_CAP 2048u", ath_txt)
 
-        aks_patch = ROOT / "patches/applekeystore/01-pr10-macos27-keybag-passcode-classes.patch"
+        aks_patch = ROOT / "patches/applekeystore/02-keybag-offstack-slot-io.patch"
         self.assertTrue(aks_patch.is_file())
-        self.assertIn("AfterFirstUnlock (3, 7, 10)", aks_patch.read_text(encoding="utf-8"))
+        self.assertIn("class ScopedSlotImage", aks_patch.read_text(encoding="utf-8"))
+        st_patch = ROOT / "patches/applekeystore/05-software-securetoken.patch"
+        self.assertTrue(st_patch.is_file())
+        self.assertIn("NativeKeyStoreSecureToken.h", st_patch.read_text(encoding="utf-8"))
 
         vfs_patch = ROOT / "patches/xnu-12377/sheng-launchd-removable-view.patch"
         self.assertTrue(vfs_patch.is_file())

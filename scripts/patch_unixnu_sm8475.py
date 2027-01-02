@@ -762,66 +762,156 @@ def patch_outside_window_cache_sync(unixnu: Path) -> None:
                 print(f"Patched cached {caches_c} (UniXNU PR #388 by-address cache sync)")
 
 
-def patch_apple_keystore_pr10(unixnu: Path) -> None:
-    """Apply upstream UniXNU/AppleKeyStoreState PR #10 and off-stack slot I/O patches.
+AKS_PINNED_SHA = "25b0619fcd700be9e3d0289c7a6b7404a6f69df5"
 
-    - 01-pr10-macos27-keybag-passcode-classes.patch: fixes `mapProtectionClass()` missing class 10 (cku)
-      and 11 (dku) and mis-mapped 7..9, selector 9 scalar passcode copyin, selector 42 ACM handle guard,
-      and uptime backoff deadline so macOS 27.3 Apple Account & App Store sign-in succeed with `aks-keybag=1`.
-    - 02-keybag-offstack-slot-io.patch: moves 4 KiB slot encode/zero buffers in `persistLocked()`,
-      `reset()`, `writeSlot(sz == 0u)`, and 3.5 KiB `refKeyCall()` output buffer off the 16 KiB kernel stack
-      to prevent arm64 kernel stack overflow during first-boot keybag creation and passcode commits.
+
+def _patch_aks_components_toml(unixnu: Path) -> bool:
+    comp_toml = unixnu / "components.toml"
+    if not comp_toml.is_file():
+        return False
+    text = comp_toml.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r'(id\s*=\s*"AppleKeyStoreState"[\s\S]*?\brevision\s*=\s*")([0-9a-f]{40})(")',
+        re.MULTILINE,
+    )
+    m = pattern.search(text)
+    if not m or m.group(2) == AKS_PINNED_SHA:
+        return False
+    new_text = pattern.sub(rf'\g<1>{AKS_PINNED_SHA}\g<3>', text, count=1)
+    comp_toml.write_text(new_text, encoding="utf-8")
+    print(f"Pinned {comp_toml} AppleKeyStoreState revision {m.group(2)[:8]} -> {AKS_PINNED_SHA[:8]}")
+    return True
+
+
+def _patch_build_arm_driver_frame_guard(unixnu: Path) -> bool:
+    drv_py = unixnu / "scripts" / "build-arm-driver.py"
+    if not drv_py.is_file():
+        return False
+    text = drv_py.read_text(encoding="utf-8")
+    if "NativeKeyStoreEvents" in text and "-Wframe-larger-than=1024" in text:
+        return False
+    anchor = "if component=='NativeOfflineGPU':"
+    guard_block = (
+        "if component == 'NativeKeyStoreEvents':\n"
+        "    command += ['-Wframe-larger-than=1024']\n"
+    )
+    if anchor in text:
+        new_text = text.replace(anchor, guard_block + anchor, 1)
+    else:
+        anchor2 = "(out / 'compile-command.json').write_text("
+        if anchor2 not in text:
+            return False
+        new_text = text.replace(anchor2, guard_block + anchor2, 1)
+    drv_py.write_text(new_text, encoding="utf-8")
+    print(f"Patched {drv_py} with -Wframe-larger-than=1024 guard for NativeKeyStoreEvents")
+    return True
+
+
+def patch_apple_keystore_pr10(unixnu: Path) -> None:
+    """Pin UniXNU/AppleKeyStoreState@25b0619f, enforce stack-frame guard, and apply patches 02..05.
+
+    - Pins components.toml AppleKeyStoreState revision to AKS_PINNED_SHA (25b0619f).
+    - Enforces -Wframe-larger-than=1024 on NativeKeyStoreEvents in build-arm-driver.py.
+    - Applies 02-keybag-offstack-slot-io.patch, 03-biometric-acm-match.patch,
+      04-bio-unlock-keybag.patch, and 05-software-securetoken.patch idempotently.
     """
+    applied_any = False
+    if _patch_aks_components_toml(unixnu):
+        applied_any = True
+    if _patch_build_arm_driver_frame_guard(unixnu):
+        applied_any = True
+
     aks_dir = unixnu / "drivers" / "AppleKeyStoreState"
     kb_h = aks_dir / "NativeKeyStoreKeybag.h"
-    kbf_h = aks_dir / "NativeKeyStoreKeybagFile.h"
-    ev_cpp = aks_dir / "NativeKeyStoreEvents.cpp"
     if not kb_h.is_file():
         return
+
+    # If drivers/AppleKeyStoreState is a git checkout on an older SHA (e.g. f08daaa),
+    # advance it cleanly to AKS_PINNED_SHA (never clobbering a dirty worktree).
+    if (aks_dir / ".git").exists():
+        head_proc = subprocess.run(
+            ["git", "-C", str(aks_dir), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+        head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        if head and head != AKS_PINNED_SHA:
+            dirty_proc = subprocess.run(
+                ["git", "-C", str(aks_dir), "status", "--porcelain"],
+                capture_output=True, text=True, check=True,
+            )
+            if dirty_proc.stdout.strip():
+                raise RuntimeError(
+                    f"{aks_dir} is at {head[:12]} (expected {AKS_PINNED_SHA[:12]}) with local modifications; "
+                    "refusing to reset dirty tree."
+                )
+            has_commit = subprocess.run(
+                ["git", "-C", str(aks_dir), "cat-file", "-e", f"{AKS_PINNED_SHA}^{{commit}}"],
+                capture_output=True, check=False,
+            )
+            if has_commit.returncode != 0:
+                fetch_rc = subprocess.run(
+                    ["git", "-C", str(aks_dir), "fetch", "--depth=1", "origin", AKS_PINNED_SHA],
+                    capture_output=True, text=True, check=False,
+                )
+                if fetch_rc.returncode != 0:
+                    raise RuntimeError(
+                        f"AppleKeyStoreState commit {AKS_PINNED_SHA} not present in {aks_dir} and fetch failed: "
+                        f"{fetch_rc.stderr.strip()}"
+                    )
+            subprocess.run(["git", "-C", str(aks_dir), "checkout", "--detach", AKS_PINNED_SHA], check=True)
+            applied_any = True
+            print(f"Checked out {aks_dir} at {AKS_PINNED_SHA[:12]}")
+
     patch_dir = Path(__file__).resolve().parents[1] / "patches" / "applekeystore"
-    applied_any = False
+    kbf_h = aks_dir / "NativeKeyStoreKeybagFile.h"
+    ev_cpp = aks_dir / "NativeKeyStoreEvents.cpp"
+    st_h = aks_dir / "NativeKeyStoreSecureToken.h"
 
-    if "AfterFirstUnlock (3, 7, 10)" not in kb_h.read_text(encoding="utf-8"):
-        patch_01 = patch_dir / "01-pr10-macos27-keybag-passcode-classes.patch"
-        assert patch_01.is_file(), f"Missing AKS PR #10 patch: {patch_01}"
-        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_01)], check=True)
-        applied_any = True
-        print(f"Patched {aks_dir} with AppleKeyStoreState PR #10 (keyclass 6..12 + sel 9/42)")
+    def _is_applied(name: str) -> bool:
+        kb_txt = kb_h.read_text(encoding="utf-8")
+        kbf_txt = kbf_h.read_text(encoding="utf-8") if kbf_h.is_file() else ""
+        ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+        if name == "02-keybag-offstack-slot-io.patch":
+            return (
+                "class ScopedSlotImage" in kb_txt
+                and "IOMallocData(unixnu::aks_keybag::kSlotSize)" in kbf_txt
+                and "kRefKeyWorkScratchBytes" in ev_txt
+            )
+        if name == "03-biometric-acm-match.patch":
+            return "yudi_fp_consume_acm_match" in ev_txt and "verifyPasswordCall" in ev_txt
+        if name == "04-bio-unlock-keybag.patch":
+            return "!isAllZero(bioMasterKey_, kKeyBytes)" in kb_txt
+        if name == "05-software-securetoken.patch":
+            return st_h.is_file() and "native_aks_sync_passcode_from_securetoken" in ev_txt
+        return False
 
-    kb_txt = kb_h.read_text(encoding="utf-8")
-    kbf_txt = kbf_h.read_text(encoding="utf-8") if kbf_h.is_file() else ""
-    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
-    if ("cb.allocScratch(cb.ctx, kSlotSize)" not in kb_txt or
-            "IOMallocData(unixnu::aks_keybag::kSlotSize)" not in kbf_txt or
-            (ev_cpp.is_file() and "native_aks_keybag_alloc_scratch(kOutCap)" not in ev_txt)):
-        patch_02 = patch_dir / "02-keybag-offstack-slot-io.patch"
-        assert patch_02.is_file(), f"Missing AKS off-stack slot I/O patch: {patch_02}"
-        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_02)], check=True)
-        applied_any = True
-        print(f"Patched {aks_dir} with off-stack keybag slot I/O (02-keybag-offstack-slot-io.patch)")
-
-    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
-    if (ev_cpp.is_file() and "args->scalarInput[3] != 0" in ev_txt and
-            "yudi_fp_consume_acm_match" not in ev_txt):
-        patch_03 = patch_dir / "03-biometric-acm-match.patch"
-        assert patch_03.is_file(), f"Missing AKS biometric ACM match patch: {patch_03}"
-        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_03)], check=True)
-        applied_any = True
-        print(f"Patched {aks_dir} with Goodix Touch ID ACM match hook (03-biometric-acm-match.patch)")
-
-    kb_txt = kb_h.read_text(encoding="utf-8")
-    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
-    if (ev_cpp.is_file() and "class KeybagEngine" in kb_txt and
-            "native_aks_encode_state" in ev_txt and
-            ("canBioUnlock" not in kb_txt or "native_aks_bio_unlocked" not in ev_txt)):
-        patch_04 = patch_dir / "04-bio-unlock-keybag.patch"
-        assert patch_04.is_file(), f"Missing AKS bio-unlock patch: {patch_04}"
-        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_04)], check=True)
-        applied_any = True
-        print(f"Patched {aks_dir} with Goodix Touch ID BioUnlock keybag hook (04-bio-unlock-keybag.patch)")
+    patch_names = (
+        "02-keybag-offstack-slot-io.patch",
+        "03-biometric-acm-match.patch",
+        "04-bio-unlock-keybag.patch",
+        "05-software-securetoken.patch",
+    )
+    for name in patch_names:
+        patch_path = patch_dir / name
+        assert patch_path.is_file(), f"Missing AKS patch: {patch_path}"
+        if _is_applied(name):
+            continue
+        chk = subprocess.run(
+            ["git", "apply", "--check", str(patch_path)],
+            cwd=str(aks_dir), capture_output=True, text=True, check=False,
+        )
+        if chk.returncode == 0:
+            subprocess.run(["git", "apply", str(patch_path)], cwd=str(aks_dir), check=True)
+            applied_any = True
+            print(f"Patched {aks_dir} with {name}")
+        else:
+            raise RuntimeError(
+                f"AppleKeyStoreState patch {name} failed to apply cleanly:\n"
+                f"{chk.stderr.strip()}"
+            )
 
     if applied_any:
-        # Invalidate cached AppleKeyStoreState/NativeLegacyDisplay archives and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
+        # Invalidate cached AppleKeyStoreState/NativeLegacyDisplay archives, objects, and staged trees under out/.
         out_dir = unixnu / "out"
         if out_dir.is_dir():
             for arc_pat in ("libAppleKeyStoreState.a", "libNativeLegacyDisplay*.a"):
@@ -834,6 +924,10 @@ def patch_apple_keystore_pr10(unixnu: Path) -> None:
                     if obj.exists() and obj.is_file():
                         obj.unlink()
                         print(f"Cleared cached AKS object {obj}")
+            for tree_aks in list(out_dir.glob("**/tree/drivers/AppleKeyStoreState")):
+                if tree_aks.is_dir():
+                    shutil.rmtree(tree_aks, ignore_errors=True)
+                    print(f"Cleared cached AKS staged tree {tree_aks}")
 
 
 def patch_vmm_hide_1024_and_plus_space(unixnu: Path) -> None:

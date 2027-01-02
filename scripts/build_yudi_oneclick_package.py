@@ -1397,6 +1397,19 @@ def repack_stage_if_needed(stage_dir: Path, size_mib: int) -> tuple[Path, Path]:
         rel = p.resolve().relative_to(SCRATCH.resolve())
         return f"/workspace/yudi/{rel}"
 
+    src_adt = SCRATCH / "assets/flashable-26C5035r/kernel-desktop-10g-pure-id-soc-bt-noisland-vnodes128k.adt"
+    staged_adt = repack_dir / "kernel.macho.adt"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_DIR / "scripts/patch_yudi_adt.py"),
+            str(src_adt),
+            "-o", str(staged_adt),
+            "--no-effaceable-storage",
+        ],
+        check=True,
+    )
+
     env = dict(os.environ, LIMA_HOME=str(SCRATCH / "lima-home"))
     cmd = [
         str(LIMA_BIN), "shell", "yudi-linux", "--",
@@ -1405,7 +1418,7 @@ def repack_stage_if_needed(stage_dir: Path, size_mib: int) -> tuple[Path, Path]:
         "--uefi-fd", vm_path(SCRATCH / "assets/SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"),
         "--stock-dtb", vm_path(SCRATCH / "assets/yudi-stock/yudi-capep-0x213.dtb"),
         "--kernel-macho", vm_path(repack_dir / "kernel.macho"),
-        "--adt", vm_path(SCRATCH / "assets/flashable-26C5035r/kernel-desktop-10g-pure-id-soc-bt-noisland-vnodes128k.adt"),
+        "--adt", vm_path(staged_adt),
         "--root-policies", vm_path(SCRATCH / "assets/vroot-26C5035r/root-policies.bin"),
         "--trustcache", vm_path(SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v16-bt-audio16k-npu-p16384.bin"),
         "--data-ramdisk", vm_path(SCRATCH / "assets/flashable-26C5035r/data-seed/scratch-data.img"),

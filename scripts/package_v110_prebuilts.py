@@ -189,7 +189,28 @@ def main() -> int:
         start_bin = REPO_ROOT / "firmware" / "StartStage" / "prebuilt" / "start.bin"
         if start_bin.is_file():
             shutil.copy2(start_bin, b_stage / "start.bin")
-        assert (b_stage / "yudi-base.adt").is_file(), "Missing yudi-base.adt"
+        base_adt = b_stage / "yudi-base.adt"
+        assert base_adt.is_file(), "Missing yudi-base.adt"
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "patch_yudi_adt.py"),
+                str(base_adt),
+                "-o", str(base_adt),
+                "--fairplay-defaults",
+                "--no-effaceable-storage",
+            ],
+            check=True,
+        )
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import patch_yudi_adt  # noqa: E402
+        adt_root = patch_yudi_adt.parse_adt(base_adt.read_bytes())
+        defaults_node = adt_root.find("/defaults")
+        no_eff_val = next(
+            (v for k, _, v in (defaults_node.properties if defaults_node else []) if k == "no-effaceable-storage"),
+            None,
+        )
+        assert no_eff_val == b"\x01\x00\x00\x00", f"yudi-base.adt missing /defaults/no-effaceable-storage=1 (got {no_eff_val!r})"
         boot_tgz = out / f"yudi-prebuilt-boot-{ver}.tar.gz"
         with tarfile.open(boot_tgz, "w:gz") as tf:
             for item in sorted(b_stage.rglob("*")):

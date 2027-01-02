@@ -98,6 +98,9 @@ extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern char native_adsp_text[96] __attribute__((weak_import));
 int yudi_adsp_step(uint32_t, char *, size_t) __attribute__((weak_import));
 int yudi_adsp_phase(uint32_t, char *, size_t) __attribute__((weak_import));
+size_t qcom_dwc3_format_diag(char *, size_t) __attribute__((weak_import));
+size_t sheng_dp_format_report(char *, size_t) __attribute__((weak_import));
+int sheng_dp_control(int, int) __attribute__((weak_import));
 int yudi_adsp_launch(uint32_t) __attribute__((weak_import));
 int yudi_modem_probe(char *, size_t) __attribute__((weak_import));
 int yudi_hw_probe(uint32_t, char *, size_t) __attribute__((weak_import));
@@ -265,8 +268,12 @@ static IOBufferMemoryDescriptor *gSmmuTable = nullptr;
 static uint8_t *gDmaBase = nullptr;
 static uint64_t gDmaPa = 0;
 static bool gDmaNeedsFlush = false;
-static unsigned gSmmuBank = 0, gSmmuPages = 0;
+static unsigned gSmmuBank = 0, gSmmuPages = 0, gSmmuSlot = 0xffffffffu, gSmmuMode = 1u;
+static uint64_t gSmmuTablePa = 0;
+static uint32_t gSmmuIdr2 = 0;
 static uint32_t gSnpsId = 0;
+static volatile uint32_t gPauseReq = 0, gPausedAck = 0, gPauseGen = 0, gPauseAckGen = 0;
+static volatile uint32_t gThreadStarted = 0;
 
 static inline void dmaFlushRange(uint32_t off, uint32_t len) {
     if (!gDmaNeedsFlush) {
@@ -1509,6 +1516,37 @@ static void handleConsoleCmd(const char *cmd) {
         } else {
             conPrint("slpi check: unavailable\r\n");
         }
+    } else if (!strcmp(cmd, "usb")) {
+        if (qcom_dwc3_format_diag) {
+            char ubuf[1024] = {};
+            const size_t n = qcom_dwc3_format_diag(ubuf, sizeof(ubuf));
+            if (n > 0) conPrint(ubuf);
+            else conPrint("usb: empty diag\r\n");
+        } else {
+            conPrint("usb: qcom_dwc3_format_diag unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "dp")) {
+        if (sheng_dp_format_report) {
+            char dbuf[1536] = {};
+            const size_t n = sheng_dp_format_report(dbuf, sizeof(dbuf));
+            if (n > 0) conPrint(dbuf);
+            else conPrint("dp: empty report\r\n");
+        } else {
+            conPrint("dp: sheng_dp_format_report unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "dp ", 3)) {
+        if (sheng_dp_control) {
+            int32_t val = 0;
+            if (parseIntList(cmd + 3, &val, 1) == 1) {
+                const int rc = sheng_dp_control(1, static_cast<int>(val));
+                snprintf(buf, sizeof(buf), "dp control(%d) -> %d\r\n", static_cast<int>(val), rc);
+                conPrint(buf);
+            } else {
+                conPrint("usage: dp [mode]\r\n");
+            }
+        } else {
+            conPrint("dp: sheng_dp_control unavailable\r\n");
+        }
     } else if (!strcmp(cmd, "dmesg")) {
         gMsgSynced = false;
     } else if (!strcmp(cmd, "reboot fastboot")) {
@@ -1955,9 +1993,102 @@ static bool setupSmmu() {
 
     gSmmu.w(0xc00u + 4u * slot, bank);
     gSmmu.w(0x800u + 4u * slot, 0x80000000u | kUsbSid);
+    gSmmuSlot = slot;
     gSmmuBank = bank;
     gSmmuPages = pages;
+    gSmmuMode = smmuMode;
+    gSmmuIdr2 = idr2;
+    gSmmuTablePa = gSmmuTable ? gSmmuTable->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0ULL;
     IOLog("[YUDI-CDC] smmu ok mode=%u slot=%u bank=%u sctlr=0x%x\n", smmuMode, slot, bank, gSmmu.r(cbOff));
+    return true;
+}
+
+static bool restoreCdcSmmu() {
+    if (!gSmmu.va || gSmmuSlot == 0xffffffffu || gSmmuPages == 0u) return false;
+    bool locked = false;
+    for (unsigned w = 0; w < 200u && !locked; ++w) {
+        if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { locked = true; break; }
+        if (sm8550_apps_smmu_lock()) { locked = true; break; }
+        IOSleep(1);
+    }
+    if (!locked) {
+        IOLog("[YUDI-CDC] restoreCdcSmmu lock timeout\n");
+        return false;
+    }
+    struct Unlocker { ~Unlocker() { if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock(); } } guard;
+
+    const unsigned bank = gSmmuBank;
+    const unsigned slot = gSmmuSlot;
+    const unsigned smmuMode = gSmmuMode;
+    const uint32_t cbOff = (gSmmuPages + bank) * 4096u;
+
+    gSmmu.w(cbOff + 0x00u, 0u); // SCTLR = 0
+    gSmmu.w(0x1800u + 4u * bank, 1u); // CBA2R = VA64
+    gSmmu.w(0x1000u + 4u * bank, (smmuMode == 2u) ? (0x10000u | (0xfu << 12) | (3u << 8)) : 0x10000u);
+
+    if ((smmuMode == 1u || smmuMode == 2u) && gSmmuTablePa != 0ULL) {
+        const uint32_t oasCode = (gSmmuIdr2 >> 4) & 0xfu;
+        const uint32_t paSize = oasCode < 5u ? oasCode : 5u;
+        gSmmu.w(cbOff + 0x10u, paSize | (7u << 15));
+        gSmmu.w(cbOff + 0x30u, (smmuMode == 2u) ? (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23)) : (28u | (1u << 23)));
+        gSmmu.w(cbOff + 0x20u, static_cast<uint32_t>(gSmmuTablePa));
+        gSmmu.w(cbOff + 0x24u, static_cast<uint32_t>(gSmmuTablePa >> 32));
+        gSmmu.w(cbOff + 0x28u, 0u);
+        gSmmu.w(cbOff + 0x2cu, 0u);
+        gSmmu.w(cbOff + 0x38u, (smmuMode == 1u) ? 0x44u : 0xffu);
+        gSmmu.w(cbOff + 0x3cu, 0u);
+        gSmmu.w(cbOff + 0x618u, 0u); // TLBIALL
+        gSmmu.w(cbOff + 0x7f0u, 0u); // TLBSYNC
+        for (unsigned i = 0; i < 10000u && (gSmmu.r(cbOff + 0x7f4u) & 1u); ++i) IODelay(10);
+        gSmmu.w(cbOff + 0x58u, gSmmu.r(cbOff + 0x58u));
+        gSmmu.w(cbOff + 0x00u, (smmuMode == 1u) ? (1u | (1u << 5)) : (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12)));
+    }
+    gSmmu.w(0xc00u + 4u * slot, bank);
+    gSmmu.w(0x800u + 4u * slot, 0x80000000u | kUsbSid);
+    return true;
+}
+
+static bool reinitDeviceController() {
+    gFailed = false;
+    // Halt controller cleanly before soft reset
+    gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
+    (void)waitReg(kDsts, kDstsDevCtrlHlt, kDstsDevCtrlHlt, 250u);
+    gCore.w(kDevten, 0u);
+    gCore.w(kDalepena, 0u);
+
+    // Core soft reset (DCTL.CSFTRST)
+    gCore.w(kDctl, gCore.r(kDctl) | kDctlCsftRst);
+    if (!waitReg(kDctl, kDctlCsftRst, 0u, 250u)) {
+        IOLog("[YUDI-CDC] CSFTRST timeout\n");
+        return false;
+    }
+
+    // Device mode + disable clock gating; disable PHY suspend & LPM
+    gCore.w(kGctl, (gCore.r(kGctl) & ~(3u << 12)) | (2u << 12) | 1u);
+    gCore.w(kGusb2PhyCfg0, gCore.r(kGusb2PhyCfg0) & ~((1u << 6) | (1u << 8)));
+    gCore.w(kGusb3PipeCtl0, gCore.r(kGusb3PipeCtl0) & ~(1u << 17));
+    gCore.w(kGuctl1, gCore.r(kGuctl1) | (1u << 26)); // DEV_FORCE_20_CLK_FOR_30_CLK
+    gCore.w(kDcfg, gCore.r(kDcfg) & ~(0x3ffu | (1u << 22))); // High-Speed, addr 0, LPM_CAP=0
+
+    // Event buffer: 4096 bytes, polling mode (INTMASK = bit 31)
+    gCore.w(kGevntAdrLo0, static_cast<uint32_t>(gDmaPa + kEvtOff));
+    gCore.w(kGevntAdrHi0, static_cast<uint32_t>((gDmaPa + kEvtOff) >> 32));
+    gCore.w(kGevntSiz0, 4096u | (1u << 31));
+    gCore.w(kGevntCount0, 0u);
+    gEvtOff = 0u;
+
+    resetEndpoints();
+    if (gFailed) return false;
+
+    // Keep Disconnect (bit 0), USB Reset (bit 1), ConnDone (bit 2); leave ULStChng (bit 3) off
+    // so floating unplugged D+/D- lines under forced QSCRATCH VBUS override never cause a 1 kHz storm.
+    gCore.w(kDevten, 0x07u);
+
+    // Assert Qualcomm QSCRATCH VBUS override and connect (RUN_STOP)
+    gQscratch[0x30u / 4u] = gQscratch[0x30u / 4u] | (1u << 24);
+    gQscratch[0x10u / 4u] = gQscratch[0x10u / 4u] | (1u << 20) | (1u << 28);
+    barrier();
+    gCore.w(kDctl, gCore.r(kDctl) | kDctlRunStop);
     return true;
 }
 
@@ -2042,52 +2173,87 @@ static bool initHardware() {
         return false;
     }
 
-    // Halt controller cleanly before soft reset
-    gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
-    (void)waitReg(kDsts, kDstsDevCtrlHlt, kDstsDevCtrlHlt, 250u);
-    gCore.w(kDevten, 0u);
-    gCore.w(kDalepena, 0u);
-
-    // Core soft reset (DCTL.CSFTRST)
-    gCore.w(kDctl, gCore.r(kDctl) | kDctlCsftRst);
-    if (!waitReg(kDctl, kDctlCsftRst, 0u, 250u)) {
-        IOLog("[YUDI-CDC] CSFTRST timeout\n");
+    if (!reinitDeviceController()) {
         return false;
     }
-
-    // Device mode + disable clock gating; disable PHY suspend & LPM
-    gCore.w(kGctl, (gCore.r(kGctl) & ~(3u << 12)) | (2u << 12) | 1u);
-    gCore.w(kGusb2PhyCfg0, gCore.r(kGusb2PhyCfg0) & ~((1u << 6) | (1u << 8)));
-    gCore.w(kGusb3PipeCtl0, gCore.r(kGusb3PipeCtl0) & ~(1u << 17));
-    gCore.w(kGuctl1, gCore.r(kGuctl1) | (1u << 26)); // DEV_FORCE_20_CLK_FOR_30_CLK
-    gCore.w(kDcfg, gCore.r(kDcfg) & ~(0x3ffu | (1u << 22))); // High-Speed, addr 0, LPM_CAP=0
-
-    // Event buffer: 4096 bytes, polling mode (INTMASK = bit 31)
-    gCore.w(kGevntAdrLo0, static_cast<uint32_t>(gDmaPa + kEvtOff));
-    gCore.w(kGevntAdrHi0, static_cast<uint32_t>((gDmaPa + kEvtOff) >> 32));
-    gCore.w(kGevntSiz0, 4096u | (1u << 31));
-    gCore.w(kGevntCount0, 0u);
-    gEvtOff = 0u;
-
-    resetEndpoints();
-    if (gFailed) return false;
-
-    // Keep Disconnect (bit 0), USB Reset (bit 1), ConnDone (bit 2); leave ULStChng (bit 3) off
-    // so floating unplugged D+/D- lines under forced QSCRATCH VBUS override never cause a 1 kHz storm.
-    gCore.w(kDevten, 0x07u);
-
-    // Assert Qualcomm QSCRATCH VBUS override and connect (RUN_STOP)
-    gQscratch[0x30u / 4u] = gQscratch[0x30u / 4u] | (1u << 24);
-    gQscratch[0x10u / 4u] = gQscratch[0x10u / 4u] | (1u << 20) | (1u << 28);
-    barrier();
-    gCore.w(kDctl, gCore.r(kDctl) | kDctlRunStop);
 
     IOLog("[YUDI-CDC] ready id=0x%x dmaPa=0x%llx nc=%d bank=%u sshPort=%u\n",
           gSnpsId, gDmaPa, gDmaNeedsFlush ? 0 : 1, gSmmuBank, static_cast<unsigned>(gSshPort));
     return true;
 }
 
+static void cdcWorkerThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "yudi_usb_cdc");
+    yudi_usb_cdc_run();
+    thread_terminate(current_thread());
+}
+
 } // namespace YudiCdc
+
+extern "C" bool yudi_usb_cdc_smmu_slot_bank(unsigned *slot, unsigned *bank) {
+    using namespace YudiCdc;
+    if (__atomic_load_n(&yudi_cdc_ready, __ATOMIC_ACQUIRE) != 1u || gSmmuSlot == 0xffffffffu) return false;
+    if (slot) *slot = gSmmuSlot;
+    if (bank) *bank = gSmmuBank;
+    return true;
+}
+
+extern "C" int yudi_usb_cdc_pause(void) {
+    using namespace YudiCdc;
+    if (__atomic_load_n(&yudi_cdc_ready, __ATOMIC_ACQUIRE) != 1u || !gCore.va || !gQscratch) return -19;
+    const uint32_t gen = __atomic_add_fetch(&gPauseGen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gPauseReq, gen, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 200u && __atomic_load_n(&gPauseAckGen, __ATOMIC_ACQUIRE) != gen; ++i) {
+        IOSleep(10);
+    }
+    if (__atomic_load_n(&gPauseAckGen, __ATOMIC_ACQUIRE) != gen) {
+        __atomic_store_n(&gPauseReq, 0u, __ATOMIC_RELEASE);
+        return -60;
+    }
+    disconnectAll();
+    gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
+    (void)waitReg(kDsts, kDstsDevCtrlHlt, kDstsDevCtrlHlt, 250u);
+    gCore.w(kDevten, 0u);
+    gCore.w(kDalepena, 0u);
+    gQscratch[0x30u / 4u] = gQscratch[0x30u / 4u] & ~(1u << 24);
+    gQscratch[0x10u / 4u] = gQscratch[0x10u / 4u] & ~((1u << 20) | (1u << 28));
+    barrier();
+    IOLog("[YUDI-CDC] paused for USB host role (gen=%u)\n", gen);
+    return 0;
+}
+
+extern "C" int yudi_usb_cdc_resume(void) {
+    using namespace YudiCdc;
+    if (__atomic_load_n(&yudi_cdc_ready, __ATOMIC_ACQUIRE) != 1u || !gCore.va || !gQscratch) return -19;
+    if (!restoreCdcSmmu()) {
+        IOLog("[YUDI-CDC] resume failed: SMMU restore error\n");
+        return -5;
+    }
+    if ((gQscratch[0x8u / 4u] & 9u) != 9u) {
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] | (1u << 8); barrier(); IOSleep(1);
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] | 9u; barrier(); IOSleep(1);
+        gQscratch[0x8u / 4u] = gQscratch[0x8u / 4u] & ~(1u << 8); barrier();
+    }
+    const bool ok = reinitDeviceController();
+    __atomic_store_n(&gPauseReq, 0u, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 50u && __atomic_load_n(&gPausedAck, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IOSleep(10);
+    }
+    IOLog("[YUDI-CDC] resumed device role ok=%d\n", ok ? 1 : 0);
+    return ok ? 0 : -5;
+}
+
+extern "C" void yudi_usb_cdc_start_async(void) {
+    using namespace YudiCdc;
+    if (__atomic_exchange_n(&gThreadStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    thread_t th = nullptr;
+    if (kernel_thread_start(cdcWorkerThread, nullptr, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+        for (unsigned i = 0; i < 500u && __atomic_load_n(&yudi_cdc_ready, __ATOMIC_ACQUIRE) == 0u; ++i) {
+            IOSleep(10);
+        }
+    }
+}
 
 extern "C" void yudi_usb_cdc_run(void) {
     using namespace YudiCdc;
@@ -2100,6 +2266,17 @@ extern "C" void yudi_usb_cdc_run(void) {
     if (yudi_panel_esd_start) yudi_panel_esd_start();
     unsigned idleSpins = 0;
     while (!gFailed) {
+        const uint32_t reqGen = __atomic_load_n(&gPauseReq, __ATOMIC_ACQUIRE);
+        if (reqGen != 0u) {
+            __atomic_store_n(&gPausedAck, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPauseAckGen, reqGen, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gPauseReq, __ATOMIC_ACQUIRE) != 0u) {
+                IOSleep(10);
+            }
+            __atomic_store_n(&gPausedAck, 0u, __ATOMIC_RELEASE);
+            idleSpins = 0;
+            continue;
+        }
         unsigned burst = 0;
         while (!gFailed && burst < 32u) {
             const bool a = pollEvents();
