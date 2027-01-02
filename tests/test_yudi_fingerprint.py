@@ -1235,7 +1235,7 @@ int main(void) {
             "TZ: UTC",
             "yudi_macos27_16k_defconfig",
             "yudi_macos27_defconfig",
-            "526b52c107b3ed530683c0ae14dde0e400f4d24b",
+            "9c23b508716d5aef18e2cbc319fcb7c8c1e00444",
             "9bf9160945029173f2c64a688f8caed8d74927c5",
             "20f51840c8c2849e208c6e60def9065c5ec51d14",
             "e84684dd850a3c9e4bd5dd3c1ed680af861c92af",

@@ -54,7 +54,9 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
  * by YudiDpu81Backend.cpp; native_external_display_active is owned by ShengExternalDisplay.cpp. */
 /* arm64_platform_idle_enter_hook / arm64_platform_idle_resume_hook are provided by patches/xnu-12377/sheng-psci-idle.patch in osfmk/arm64/cpu.c. */
 extern "C" void sheng_gpu_note_display_wait(void) {}
-/* Optional planar IOSurface & DSI backlight hooks referenced by GopFramebuffer@94af491. */
+'''
+
+PLANAR_IOSURFACE_STUBS_CPP = r'''/* Optional planar IOSurface stubs when ABI does not bind real IOSurface plane accessors. */
 extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *, uint32_t) { return 0; }
 extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) { return 0; }
 extern "C" uint64_t native_legacy_surface_plane_width(OSObject *, uint32_t) { return 0; }
@@ -62,7 +64,21 @@ extern "C" uint64_t native_legacy_surface_plane_height(OSObject *, uint32_t) { r
 extern "C" uint64_t native_legacy_surface_plane_element(OSObject *, uint32_t) { return 0; }
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *, uint32_t) { return 0; }
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *, const char *, uint32_t *) { return nullptr; }
+'''
+
+BACKLIGHT_STUBS_CPP = r'''/* DSI backlight fallback hooks referenced by GopFramebuffer. */
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
 extern "C" IOReturn sheng_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) { return kIOReturnUnsupported; }
 '''
+
+
+def display_support_source(has_planar_iosurface: bool = False) -> str:
+    """Return LegacyDisplaySupport27.cpp source, omitting planar C stubs when ABI binds them."""
+    if has_planar_iosurface:
+        return LEGACY_DISPLAY_SUPPORT_HEAD + BACKLIGHT_STUBS_CPP
+    return LEGACY_DISPLAY_SUPPORT_HEAD + PLANAR_IOSURFACE_STUBS_CPP + BACKLIGHT_STUBS_CPP
+
+
+LEGACY_DISPLAY_SUPPORT_HEAD = LEGACY_DISPLAY_SUPPORT_CPP
+LEGACY_DISPLAY_SUPPORT_CPP = display_support_source(has_planar_iosurface=False)

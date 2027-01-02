@@ -2102,7 +2102,11 @@ def stage_device(
 
     shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
 
-    for sc in ("build-yudi-legacy-display-27.py", "build-yudi-adreno730-kits.py", "build-yudi-ath11k.py"):
+    disp_overlay_src = yudi_lab / "package" / "display"
+    if disp_overlay_src.is_dir():
+        shutil.copytree(disp_overlay_src, yudi_dev / "package" / "display", dirs_exist_ok=True)
+
+    for sc in ("build-yudi-legacy-display-27.py", "yudi_dpu81_frontend.py", "build-yudi-adreno730-kits.py", "build-yudi-ath11k.py"):
         dst = yudi_dev / "scripts" / sc
         shutil.copy2(yudi_lab / "scripts" / sc, dst)
         dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

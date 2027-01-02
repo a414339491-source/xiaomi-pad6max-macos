@@ -1,41 +1,55 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8475 (Xiaomi Pad 6 Max 14 / yudi) DPU 8.1 (0x80050000) Multi-Layer & UBWC 4.0 Hardware Scanout Backend.
+// SM8475 (Xiaomi Pad 6 Max 14 / yudi) DPU 8.1 (0x80050000) 4-Layer + Video + Motion + UBWC 4.0 Backend.
 //
 // Registers with GopFramebuffer's NativeDpuBackend.h (ABI v2) to provide:
-//   - Dual-LM split-pipe 2880x1800 @ 120 Hz across all 8 SM8450/SM8475 SSPP pipes (VIG0..3 + DMA0..3)
-//   - 4-layer hardware DPU composition + macOS CursorPlane=1 (independent hardware cursor plane)
-//     with exact LM0/LM1 blendstage programming (opaque base layer 0, premultiplied alpha layers 1..3)
-//   - Mainline SM8450/SM8475 MDSS UBWC 4.0 decoder setup (MDSS+0x58 readback, MDSS+0x144/0x150/0x154
-//     with readback verification and automatic rollback on mismatch; ubwc_4_0_hbb16 matching Adreno 730v3)
-//   - Per-pipe SSPP UBWC 4.0 BGRA8 (WZYX unpack 0x03010002, FETCH_MODE=2, UBWC_STATIC_CTRL=1<<30,
-//     FETCH_CONFIG HBB, SW_PIX_EXT, BWC_EN|PE_OVERRIDE) + W1C SSPP_UBWC_ERROR_STATUS (0x138) telemetry
-//   - SM8475 120 Hz real-time urgent QoS LUTs on all 8 pipes (VIG0..3, DMA0..3)
-//   - Zero-overhead same-layout fast-flip (SRC0_ADDR / SRC2_ADDR + CTL_FLUSH pipe bits only)
-//   - Fixed-size UBWC companion/direct registry + DPUQ live scanout slot lookup + UBW0 anchor unpair
+//   - Dual-LM split-pipe 2880x1800 @ 120 Hz across SM8475's 8 SSPP pipes (VIG0..3 + DMA0..3 ONLY)
+//   - 4-layer hardware DPU composition + dedicated Slot 3 CursorPlane=3 + underlay z-order promotion
+//   - QSEED4 v3.0 (+0x0a00) + SW_PIX_EXT (+0x0100..0x0128) split scaling across x=1440 seam
+//   - NV12 / P010 linear & UBWC 4.0 video on VIG0..3 with full CSC_10 (+0x1a00..0x1a44) BT.601/709/2020
+//   - 10-bit RGB (l10r / AR30 / AB30) and FP16 (RGhA, +0x0200)
+//   - Single-flush cursor+desktop drag fast-path + x=1440 split-crop + stable video route reuse
+//   - Dual-DSI (INTF_1 + INTF_2) frame-counter latch verification + unlatched overwrite refusal
+//   - Lock-free RAII DpuMmioGuard paired with YudiPanelEsd DISP_CC clock-gating drain
+//   - Bounded <= 50 ms stop() with deferred stop continuation kicked on wake
+//   - Heap-allocated BackendState (IOMallocZero) keeping Track B .data+.bss well under budget
 //
-// All MMIO mappings align down to PAGE_SIZE so this driver works identically on 16 KiB and 4 KiB kernels.
+// Strict SM8475 DPU 8.1 hardware boundaries (NEVER violated):
+//   - MDSS/MDP aperture 0x0ae00000, size 0x00084000 (MDP span 0x83000)
+//   - Pipes VIG0..3 (0x04000..0x0a000) & DMA0..3 (0x24000..0x2a000) only; NO DMA4/DMA5
+//   - CTL_0 (0x15000) EXT0..3 only; NO CTL_LAYER_EXT4 (+0x00b8)
+//   - SSPP sub-block <= 0x32c (plus VIG QSEED4 +0x0a00 & CSC_10 +0x1a00);
+//     NO SSPP_CLK_CTRL (+0x0330), NO +0x007c, NO +0x012c; MULTIRECT_OPMODE = +0x0170
 
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#include "ShengDpu9Motion.h"
 #include "YudiDpuPcc.h"
 
 #ifndef YUDI_DPU81_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
-extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 #else
 static volatile uint32_t gHostPanelOff = 0u;
 static bool gHostStandbyMmioReady = true;
 #endif
+
+extern "C" {
+bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
+}
 
 namespace {
 
@@ -43,10 +57,12 @@ namespace {
 constexpr uint32_t kYudiPanelWidth        = 2880u;
 constexpr uint32_t kYudiPanelHeight       = 1800u;
 constexpr uint32_t kYudiDefaultHz         = 120u;
+constexpr uint32_t kMaxSsppLineWidth      = 4096u;
 
 constexpr uint64_t kMdpMapPhysBase        = 0x0ae00000ULL; // 16 KiB aligned; MDSS at +0, MDP at +0x1000
-constexpr uint64_t kMdpMapSize            = 0x00084000ULL; // 0xae00000..0xae84000 (covers MDSS+MDP)
+constexpr uint64_t kMdpMapSize            = 0x00084000ULL; // 0xae00000..0xae84000 (MDP span 0x83000)
 constexpr uint32_t kMdpOffsetInMap        = 0x00001000u;
+constexpr uint32_t kMdpSpanLimit          = 0x00083000u;
 
 // MDSS_TOP UBWC 4.0 register offsets (MDSS-relative, 0x0ae00000)
 constexpr uint32_t kMdssUbwcDecHwVer      = 0x0058u;
@@ -63,7 +79,14 @@ constexpr uint32_t kPipeBases[kPipeCount] = {
     0x24000u, 0x26000u, 0x28000u, 0x2a000u, // DMA0..DMA3
 };
 
-// CTL0 (MDP-relative, DPU 8.1: EXT0..EXT3 only, no EXT4)
+constexpr bool isVigPipe(unsigned pipe) { return pipe < kVigCount; }
+
+// SourceSplit priority: DMA0..3 -> 1..4, VIG0..3 -> 5..8.
+constexpr unsigned pipePriority(unsigned pipe) {
+    return pipe < kVigCount ? (5u + pipe) : (pipe < kPipeCount ? (1u + (pipe - kVigCount)) : 0u);
+}
+
+// CTL0 (MDP-relative, DPU 8.1: EXT0..EXT3 only, NEVER EXT4 +0x00b8)
 constexpr uint32_t kCtl0Base              = 0x15000u;
 constexpr uint32_t kCtlLayer0             = 0x0000u;
 constexpr uint32_t kCtlFlush              = 0x0018u;
@@ -73,34 +96,29 @@ constexpr uint32_t kCtlLayerExt2          = 0x00a0u;
 constexpr uint32_t kCtlFetchPipeActive    = 0x00fcu;
 constexpr uint32_t kCtlMixerBorderOut     = 1u << 24;
 constexpr uint32_t kCtlFlushLm01          = (1u << 6) | (1u << 7);
+constexpr uint32_t kCtlFlushCtl           = 1u << 17;
 
 // LM0 & LM1 (MDP-relative, sdm845_lm_sblk)
 constexpr uint32_t kLmBases[2]            = {0x44000u, 0x45000u};
 constexpr uint32_t kLmOpMode              = 0x0000u;
 constexpr uint32_t kLmBorderColor0        = 0x0008u;
 constexpr uint32_t kLmBorderColor1        = 0x0010u;
-// Blend stage offsets for LM_BLEND0..6 (CTL stages 2..8):
-//   LM_BLEND0..2 (0x0020..0x0050): initialized opaque once so reset-zero stages never poison the mixer chain.
-//   LM_BLEND3..6 (0x0068..0x00b0): active layers 0..3 (CTL stages 5..8).
 constexpr uint32_t kLmBlendBase           = 0x0020u;
 constexpr uint32_t kLmBlendStride         = 0x0018u;
 constexpr uint32_t kLmStageOffsets[4]     = {0x0068u, 0x0080u, 0x0098u, 0x00b0u};
 constexpr uint32_t kLmBlendOp             = 0x0000u;
 constexpr uint32_t kLmBlendConstAlpha     = 0x0004u;
-// Combined alpha mode (DPU 5.x..11.x, matching PadDpuBringup.h:42-47 & ShengDpu9Backend.cpp):
-//   Opaque:        FG_ALPHA = FG_CONST (0xff), BG_ALPHA = BG_CONST (0x00) | INV_BG -> 0x00000400
-//   Premultiplied: FG_ALPHA = FG_CONST (0xff), BG_ALPHA = FG_PIXEL | INV_BG        -> 0x00000600
 constexpr uint32_t kLmBlendOpOpaque       = 0x00000400u;
 constexpr uint32_t kLmBlendOpPremulti     = 0x00000600u;
 constexpr uint32_t kLmConstAlphaFgFull    = 0x00ff0000u;
 
-// INTF_1 (DSI0) & INTF_2 (DSI1) video-mode registers for hardware frameCounter latch gate.
+// INTF_1 (DSI0) & INTF_2 (DSI1) video-mode registers for dual-DSI frame-counter latch gate.
 constexpr uint32_t kIntf1Base             = 0x35000u;
 constexpr uint32_t kIntf2Base             = 0x36000u;
 constexpr uint32_t kIntfTimingEn          = 0x0000u;
 constexpr uint32_t kIntfFrameCount        = 0x00acu;
 
-// SSPP register offsets (pipe-relative)
+// SSPP register offsets (pipe-relative, strictly within sm8450_sspp[].len = 0x32c)
 constexpr uint32_t kSsppSrcSize           = 0x0000u;
 constexpr uint32_t kSsppSrcImgSize        = 0x0004u;
 constexpr uint32_t kSsppSrcXy             = 0x0008u;
@@ -132,8 +150,36 @@ constexpr uint32_t kSsppSwPixExtC3Lr      = 0x0120u;
 constexpr uint32_t kSsppSwPixExtC3Tb      = 0x0124u;
 constexpr uint32_t kSsppSwPixExtC3Req     = 0x0128u;
 constexpr uint32_t kSsppUbwcErrorStatus   = 0x0138u;
-constexpr uint32_t kSsppMultirectOp       = 0x0158u;
+constexpr uint32_t kSsppMultirectOp       = 0x0170u; // SSPP_MULTIRECT_OPMODE (fixed from 0x0158u)
+constexpr uint32_t kSsppFp16Rec0Offset    = 0x0200u;
+
+// VIG QSEED4 (ver 0x3001 on DPU 8.1) sub-block offsets (pipe-relative)
 constexpr uint32_t kSsppQseed4OpMode      = 0x0a04u;
+constexpr uint32_t kQseed4PhaseStepX      = 0x0a10u;
+constexpr uint32_t kQseed4PhaseStepY      = 0x0a14u;
+constexpr uint32_t kQseed4PhaseStepUVX    = 0x0a18u;
+constexpr uint32_t kQseed4PhaseStepUVY    = 0x0a1cu;
+constexpr uint32_t kQseed4Preload         = 0x0a20u;
+constexpr uint32_t kQseed4SrcSizeY        = 0x0a40u;
+constexpr uint32_t kQseed4SrcSizeUV       = 0x0a44u;
+constexpr uint32_t kQseed4OutSize         = 0x0a48u;
+constexpr uint32_t kQseed4InitPhaseX      = 0x0a90u;
+constexpr uint32_t kQseed4InitPhaseY      = 0x0a94u;
+constexpr uint32_t kQseed4InitPhaseUVX    = 0x0a98u;
+constexpr uint32_t kQseed4InitPhaseUVY    = 0x0a9cu;
+
+// VIG CSC_10 sub-block offsets (pipe-relative)
+constexpr uint32_t kSsppCsc10OpMode       = 0x1a00u;
+constexpr uint32_t kSsppCsc10CoeffBase    = 0x1a04u;
+constexpr uint32_t kSsppCsc10PreClamp     = 0x1a18u;
+constexpr uint32_t kSsppCsc10PostClamp    = 0x1a24u;
+constexpr uint32_t kSsppCsc10PreBias      = 0x1a30u;
+constexpr uint32_t kSsppCsc10PostBias     = 0x1a3cu;
+
+// Additional FourCCs supported by macOS WindowServer
+constexpr uint32_t kFmtBgraAlias          = 0x26424741u; // '&BGA'
+constexpr uint32_t kFmtAr30               = 0x41523330u; // 'AR30'
+constexpr uint32_t kFmtAb30               = 0x41423330u; // 'AB30'
 
 // Mainline dpu_hw_sspp.c / msm_mdss.c UBWC 4.0 bitfields
 constexpr uint32_t kUbwcDefaultHbb        = 16u; // SM8450/SM8475 ubwc_4_0_hbb16
@@ -149,9 +195,11 @@ constexpr uint32_t kUbwcBgraUnpackWzyx    = 0x03010002u;
 constexpr uint32_t kUbwcStaticCtrlRgb40   = 1u << 30;
 constexpr uint32_t kUbwcErrClearBit       = 1u << 31;
 
-// Linear BGRA with alpha enabled (VIG0 boot format 0x000237ff has ALPHA_ENABLE=1<<8, 8-8-8-8).
 constexpr uint32_t kDefaultLinearBgraFmt  = 0x000237ffu;
 constexpr uint32_t kDefaultLinearBgraPat  = 0x03020001u;
+constexpr uint32_t kSsppVideoUnpackPat    = 0x00000201u;
+
+constexpr uint64_t kStopBudgetNs          = 50ull * 1000000ull;
 
 constexpr uint32_t encodeMainlineMdssUbwcStatic(uint32_t swizzle, uint32_t hbb,
                                                 bool bankSpread, bool macrotile) {
@@ -178,7 +226,7 @@ constexpr uint32_t pipeFetchActiveBit(unsigned pipe) {
                             : (pipe < kPipeCount ? (1u << (pipe - kVigCount)) : 0u);
 }
 
-// Mainline dpu_hw_ctl.c ctl_blend_config[] for REC0 on VIG0..3 & DMA0..3.
+// Mainline dpu_hw_ctl.c ctl_blend_config[] for REC0 on VIG0..3 & DMA0..3 (EXT0..EXT3 only).
 inline void encodeCtlStage(unsigned pipe, unsigned stage, uint32_t ext[4]) {
     if (pipe >= kPipeCount || stage == 0u || stage > 11u) return;
     struct Map { uint8_t reg, start, bits; uint32_t secMask; };
@@ -202,31 +250,157 @@ inline void encodeCtlStage(unsigned pipe, unsigned stage, uint32_t ext[4]) {
     }
 }
 
-// Dedicated (LM0, LM1) pipe pair per active z-order slot (0..3):
-//   slot 0 -> VIG0 (LM0), VIG1 (LM1)  [Desktop / Base layer, stage 5]
-//   slot 1 -> DMA0 (LM0), DMA1 (LM1)  [CursorPlane / Overlay 1, stage 6]
-//   slot 2 -> VIG2 (LM0), VIG3 (LM1)  [Overlay 2, stage 7]
-//   slot 3 -> DMA2 (LM0), DMA3 (LM1)  [Overlay 3, stage 8]
-// Strictly preserves ascending SourceSplit pipe priority (left < right) on every pair.
-constexpr uint8_t kSlotSlicePipeMap[4][2] = {
-    {0u, 1u}, // VIG0, VIG1
-    {4u, 5u}, // DMA0, DMA1
-    {2u, 3u}, // VIG2, VIG3
-    {6u, 7u}, // DMA2, DMA3
-};
-
-constexpr unsigned pipeForSlotSlice(unsigned orderIdx, unsigned slice) {
-    return (orderIdx < 4u && slice < 2u) ? kSlotSlicePipeMap[orderIdx][slice] : 0u;
+inline void packBorderColor(uint32_t argb, uint32_t &c0, uint32_t &c1) {
+    if ((argb & 0x00ffffffu) == 0u) { c0 = 0u; c1 = 0u; return; }
+    auto e12 = [](uint32_t c) -> uint32_t { return ((c & 0xffu) << 4) | ((c & 0xffu) >> 4); };
+    const uint32_t a = e12(argb >> 24), r = e12(argb >> 16), g = e12(argb >> 8), b = e12(argb);
+    c0 = g | (b << 16);
+    c1 = r | (a << 16);
 }
 
-constexpr void packBorderColor(uint32_t argb, uint32_t &c0, uint32_t &c1) {
-    const uint32_t a = ((argb >> 24) & 0xffu) * 0x10u;
-    const uint32_t r = ((argb >> 16) & 0xffu) * 0x10u;
-    const uint32_t g = ((argb >>  8) & 0xffu) * 0x10u;
-    const uint32_t b = ((argb >>  0) & 0xffu) * 0x10u;
-    // Qualcomm LM_BORDER_COLOR_0 = [C1(B):27:16 | C0(G):11:0], _1 = [C3(A):27:16 | C2(R):11:0]
-    c0 = (g & 0xfffu) | ((b & 0xfffu) << 16);
-    c1 = (r & 0xfffu) | ((a & 0xfffu) << 16);
+struct RgbFormatInfo {
+    uint32_t srcFormat;
+    uint32_t unpackPattern;
+    uint32_t bpp;
+    bool is10Bit;
+    bool isFp16;
+};
+
+inline bool decodeRgbFormat(uint32_t fourcc, uint32_t defaultBgraFmt, uint32_t defaultBgraPat,
+                            RgbFormatInfo &out) {
+    switch (fourcc) {
+    case native_dpu::kFmtBgra8:
+    case kFmtBgraAlias:
+        out = {defaultBgraFmt, defaultBgraPat, 4u, false, false};
+        return true;
+    case native_dpu::kFmtL10r:
+    case kFmtAr30:
+        // Linux mdp_format.c ARGB2101010: UNPACK_TIGHT|IS_DX|UNPACK_COUNT=3|BPP-1=3|ALPHA_EN|BPC8A=3 -> 0x000277ff
+        out = {0x000277ffu, 0x03020001u, 4u, true, false};
+        return true;
+    case kFmtAb30:
+        out = {0x000277ffu, 0x03010002u, 4u, true, false};
+        return true;
+    case native_dpu::kFmtRgba16f:
+        // Fail-closed: SM8475 DPU 8.1 FP16 sub-block bits are unverified; fall back to NativeLegacyDisplay convertHalfRows.
+        return false;
+    default:
+        return false;
+    }
+}
+
+inline uint32_t encodeVideoSrcFormat(const native_dpu::VideoInfo &v) {
+    // Linux mainline dpu_hw_sspp.c + mdp_format.c (linear 2-plane YUV only):
+    //   NV12 linear (PSEUDO_YUV_FMT):        CHROMA_420(3<<23) | PSEUDO_PLANAR(2<<19) | UNPACK_TIGHT(1<<17) | IS_YUV(1<<15) | UC-1(1<<12) | BPP-1(1<<9) | 0x3f = 0x0192923f
+    //   P010 linear (PSEUDO_YUV_FMT_LOOSE):  CHROMA_420(3<<23) | PSEUDO_PLANAR(2<<19) | ALIGN_MSB(1<<18)    | IS_YUV(1<<15) | IS_DX(1<<14) | UC-1(1<<12) | BPP-1(1<<9) | 0x3f = 0x0194d23f
+    uint32_t fmt = (3u << 23) | (2u << 19) | (1u << 15) | (1u << 12) | (1u << 9) | 0x3fu;
+    if (v.tenBit) {
+        fmt |= (1u << 14) | (1u << 18); // IS_DX | UNPACK_ALIGN_MSB
+    } else {
+        fmt |= (1u << 17); // NV12 uses UNPACK_TIGHT
+    }
+    return fmt;
+}
+
+struct Csc10Regs {
+    uint32_t opMode;
+    uint32_t coeff[5];
+    uint32_t preClamp[3];
+    uint32_t postClamp[3];
+    uint32_t preBias[3];
+    uint32_t postBias[3];
+};
+
+// Standard Qualcomm DPU 10-bit YUV->RGB CSC matrices (Linux mainline dpu_hw_util.c).
+inline Csc10Regs encodeCsc10Regs(const native_dpu::VideoInfo &v) {
+    Csc10Regs r{};
+    r.opMode = 3u; // CSC_EN | CSC_SRC_YUV2RGB
+    auto pack = [](uint16_t lo, uint16_t hi) -> uint32_t {
+        return uint32_t(lo) | (uint32_t(hi) << 16);
+    };
+    // Linux dpu_hw_util.c:400: 13-bit signed S4.9 CSC_10 matrix coefficients MUST be masked with 0x1fff.
+    auto packCoeff = [](uint16_t lo, uint16_t hi) -> uint32_t {
+        return (uint32_t(lo) & 0x1fffu) | ((uint32_t(hi) & 0x1fffu) << 16);
+    };
+    const uint16_t yBias = v.fullRange ? 0u : 0xffc0u; // -64 in 10-bit
+    const uint16_t cBias = 0xfe00u;                    // -512 in 10-bit
+    r.preBias[0] = yBias;
+    r.preBias[1] = cBias;
+    r.preBias[2] = cBias;
+    r.postBias[0] = r.postBias[1] = r.postBias[2] = 0u;
+    if (v.fullRange) {
+        r.preClamp[0] = pack(0x03ffu, 0x0000u);
+        r.preClamp[1] = pack(0x03ffu, 0x0000u);
+        r.preClamp[2] = pack(0x03ffu, 0x0000u);
+    } else {
+        r.preClamp[0] = pack(0x03acu, 0x0040u); // 64..940
+        r.preClamp[1] = pack(0x03c0u, 0x0040u); // 64..960
+        r.preClamp[2] = pack(0x03c0u, 0x0040u);
+    }
+    r.postClamp[0] = r.postClamp[1] = r.postClamp[2] = pack(0x03ffu, 0x0000u);
+
+    // 3x3 row-major matrix in S4.9 fixed point (13-bit masked pairs, bits [15:13] & [31:29] == 0)
+    if (v.matrix == 2020u) {
+        if (v.fullRange) {
+            r.coeff[0] = packCoeff(0x0200u, 0x0000u);
+            r.coeff[1] = packCoeff(0x02f3u, 0x0200u);
+            r.coeff[2] = packCoeff(0xffaau, 0xfedbu);
+            r.coeff[3] = packCoeff(0x0200u, 0x03c3u);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        } else {
+            r.coeff[0] = packCoeff(0x0254u, 0x0000u);
+            r.coeff[1] = packCoeff(0x035bu, 0x0254u);
+            r.coeff[2] = packCoeff(0xffa0u, 0xfeb3u);
+            r.coeff[3] = packCoeff(0x0254u, 0x0449u);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        }
+    } else if (v.matrix == 601u) {
+        if (v.fullRange) {
+            r.coeff[0] = packCoeff(0x0200u, 0x0000u);
+            r.coeff[1] = packCoeff(0x02ceu, 0x0200u);
+            r.coeff[2] = packCoeff(0xff50u, 0xfe92u);
+            r.coeff[3] = packCoeff(0x0200u, 0x038bu);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        } else {
+            r.coeff[0] = packCoeff(0x0254u, 0x0000u);
+            r.coeff[1] = packCoeff(0x0331u, 0x0254u);
+            r.coeff[2] = packCoeff(0xff37u, 0xfe60u);
+            r.coeff[3] = packCoeff(0x0254u, 0x0409u);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        }
+    } else { // BT.709
+        if (v.fullRange) {
+            r.coeff[0] = packCoeff(0x0200u, 0x0000u);
+            r.coeff[1] = packCoeff(0x0326u, 0x0200u);
+            r.coeff[2] = packCoeff(0xffa1u, 0xff11u);
+            r.coeff[3] = packCoeff(0x0200u, 0x03b6u);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        } else {
+            r.coeff[0] = packCoeff(0x0254u, 0x0000u);
+            r.coeff[1] = packCoeff(0x0396u, 0x0254u);
+            r.coeff[2] = packCoeff(0xff93u, 0xfeeeu);
+            r.coeff[3] = packCoeff(0x0254u, 0x043au);
+            r.coeff[4] = packCoeff(0x0000u, 0x0000u);
+        }
+    }
+    return r;
+}
+
+inline int32_t qseedLeftExt(int64_t initPhase, int32_t tap) {
+    const int64_t clean = initPhase & ~0x7fffLL;
+    const int64_t need = clean - (int64_t(tap) << 21);
+    if (need < 0) return static_cast<int32_t>((-need + 0x1fffffLL) >> 21);
+    return -static_cast<int32_t>(need >> 21);
+}
+
+inline int32_t qseedRightExt(int64_t initPhase, uint32_t outLen, uint32_t step,
+                             uint32_t srcLen, int32_t tap) {
+    const int64_t endDiff = initPhase + int64_t(outLen - 1u) * int64_t(step) -
+                            (int64_t(srcLen - 1u) << 21);
+    const int64_t clean = (endDiff & ~0x7fffLL) + (int64_t(tap) << 21) +
+                          ((endDiff & 0x1f8000LL) == 0 ? (1LL << 21) : 0LL);
+    if (clean > 0) return static_cast<int32_t>((clean + 0x1fffffLL) >> 21);
+    return -static_cast<int32_t>((-clean) >> 21);
 }
 
 constexpr bool ubwcCovers(uint32_t totalBytes, uint32_t pixelOffset, uint32_t pixelPitch,
@@ -257,8 +431,65 @@ struct FramePlan {
     PipeAssign items[kPipeCount];
     uint8_t count = 0u;
     uint8_t activeLayerCount = 0u;
-    bool baseFullScreen = false;
+    uint8_t activeMask = 0u;
+    uint32_t pipeMask = 0u;
+    bool opaqueRgbBase = false;
+    bool baseOpaque = false;
+    bool underlay = false;
 };
+
+struct QseedHorizontal {
+    uint32_t step;
+    uint32_t srcX;
+    uint32_t srcW;
+    uint32_t reqW;
+    uint32_t peLr;
+    int64_t pipeInit;
+    int32_t availLeft;
+    int32_t availRight;
+    int32_t preload;
+};
+
+inline QseedHorizontal qseedHorizontal(const PipeAssign &a, const native_dpu::LayerDesc &L) {
+    const bool yuv = L.video.enabled();
+    const uint32_t outW = uint32_t(a.ox1 - a.ox0);
+    const uint32_t stepX = static_cast<uint32_t>((uint64_t(L.geom.sw) << 21) / L.geom.dw);
+    const int64_t gInitX = ((int64_t(stepX) - (1LL << 21)) >> 1) + 0x4000LL;
+
+    const uint32_t m0 = uint32_t(a.ox0) - L.geom.dx;
+    const uint32_t m1 = uint32_t(a.ox1) - L.geom.dx;
+    const int64_t p0 = gInitX + int64_t(m0) * int64_t(stepX);
+    int64_t relX0s = p0 >> 21;
+    if (relX0s < 0) relX0s = 0;
+    if (relX0s >= int64_t(L.geom.sw)) relX0s = int64_t(L.geom.sw) - 1;
+    if (yuv) relX0s &= ~1LL;
+    const uint32_t relX0 = static_cast<uint32_t>(relX0s);
+
+    const int64_t pEnd = gInitX + int64_t(m1 - 1u) * int64_t(stepX);
+    int64_t relX1s = (pEnd >> 21) + 1;
+    if (relX1s <= relX0s) relX1s = relX0s + 1;
+    if (yuv) relX1s = (relX1s + 1) & ~1LL;
+    if (relX1s > int64_t(L.geom.sw)) relX1s = int64_t(L.geom.sw);
+    const uint32_t relX1 = static_cast<uint32_t>(relX1s);
+
+    const uint32_t srcX = L.geom.sx + relX0;
+    const uint32_t srcW = relX1 - relX0;
+    const int64_t pipeInitX = p0 - (int64_t(relX0) << 21);
+
+    const int32_t leftExt = qseedLeftExt(pipeInitX, 5);
+    const int32_t rightExt = qseedRightExt(pipeInitX, outW, stepX, srcW, 5);
+    const int32_t availLeft = static_cast<int32_t>(relX0);
+    const int32_t availRight = static_cast<int32_t>(L.geom.sw - relX1);
+    int32_t leftFtch = (leftExt > 0) ? (leftExt < availLeft ? leftExt : availLeft) : leftExt;
+    int32_t rightFtch = (rightExt > 0) ? (rightExt < availRight ? rightExt : availRight) : rightExt;
+    if (leftFtch < -int32_t(srcW - 1u)) leftFtch = -int32_t(srcW - 1u);
+    if (rightFtch < -int32_t(srcW - 1u)) rightFtch = -int32_t(srcW - 1u);
+    if (int32_t(srcW) + leftFtch + rightFtch < 1) { leftFtch = 0; rightFtch = 0; }
+    const uint32_t reqW = static_cast<uint32_t>(int32_t(srcW) + leftFtch + rightFtch);
+    const uint32_t peLr = ((static_cast<uint32_t>(rightFtch) & 0xffu) << 24) |
+                          ((static_cast<uint32_t>(leftFtch) & 0xffu) << 8);
+    return {stepX, srcX, srcW, reqW, peLr, pipeInitX, availLeft, availRight, leftFtch - leftExt + 12};
+}
 
 struct MmioOps {
     void *cookie;
@@ -268,6 +499,10 @@ struct MmioOps {
     void     (*wrMdp)(void *cookie, uint32_t off, uint32_t val);
     uint64_t (*nowAbs)(void *cookie);
     void     (*barrier)(void *cookie);
+    uint64_t (*nsToAbs)(void *cookie, uint64_t ns) = nullptr;
+    void     (*sleepMs)(void *cookie, uint32_t ms) = nullptr;
+    void     (*scheduleDeferredStop)(void *cookie, uint64_t epoch, uint32_t delayMs) = nullptr;
+    void     (*cancelDeferredStop)(void *cookie) = nullptr;
 };
 
 #ifndef YUDI_DPU81_HOST_TEST
@@ -302,16 +537,14 @@ struct KernelMmio {
             *reinterpret_cast<volatile uint32_t *>(base + off) = val;
     }
     uint32_t rdMdp(uint32_t off) const {
-        return (base && uint64_t(kMdpOffsetInMap) + off + 4u <= kMdpMapSize)
+        return (base && off + 4u <= kMdpSpanLimit)
             ? *reinterpret_cast<const volatile uint32_t *>(base + kMdpOffsetInMap + off) : 0u;
     }
     void wrMdp(uint32_t off, uint32_t val) const {
-        if (base && uint64_t(kMdpOffsetInMap) + off + 4u <= kMdpMapSize)
+        if (base && off + 4u <= kMdpSpanLimit)
             *reinterpret_cast<volatile uint32_t *>(base + kMdpOffsetInMap + off) = val;
     }
 };
-
-KernelMmio gKernelMmio;
 
 uint32_t kRdMdss(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->rdMdss(off); }
 void     kWrMdss(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->wrMdss(off, v); }
@@ -319,12 +552,90 @@ uint32_t kRdMdp(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->rd
 void     kWrMdp(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->wrMdp(off, v); }
 uint64_t kNowAbs(void *) { return mach_absolute_time(); }
 void     kBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+uint64_t kNsToAbs(void *, uint64_t ns) {
+    uint64_t abs = 0;
+    nanoseconds_to_absolutetime(ns, &abs);
+    return abs;
+}
+void kSleepMs(void *, uint32_t ms) { IOSleep(ms); }
 #endif
 
-// Seqlock-protected 3-stage preparing -> armed -> shown scanout-busy tracker.
-// Matches caihong v404 & ShengDpu9Backend: tracks ONLY scaled or UBWC-companion surfaces
-// (both first PA and anchor PA) so GPU never overwrites a live UBWC companion while never
-// stalling WindowServer's in-place linear desktop or cursor surfaces.
+// Lock-free DISP_CC physical MMIO guard paired with YudiPanelEsd gateDispCcClocks().
+// Never hold across sleep/delay loops or notifyGpuScanoutReleased().
+struct DpuMmioGuard {
+    bool active = false;
+    bool paired = false;
+
+    DpuMmioGuard() {
+        if (&sheng_display_standby_mmio_enter != nullptr &&
+            &sheng_display_standby_mmio_exit != nullptr) {
+            active = sheng_display_standby_mmio_enter();
+            paired = active;
+        } else if (&sheng_display_standby_clocks_gated != nullptr) {
+            active = !sheng_display_standby_clocks_gated();
+            paired = false;
+        } else {
+            active = true;
+            paired = false;
+        }
+    }
+
+    ~DpuMmioGuard() { release(); }
+
+    bool entered() const { return active; }
+
+    void release() {
+        if (paired) {
+            paired = false;
+            if (&sheng_display_standby_mmio_exit != nullptr) {
+                sheng_display_standby_mmio_exit();
+            }
+        }
+        active = false;
+    }
+
+    DpuMmioGuard(const DpuMmioGuard &) = delete;
+    DpuMmioGuard &operator=(const DpuMmioGuard &) = delete;
+};
+
+// Clocks-only RAII MMIO guard for clamshell external DP pipe handover (CTL_0 DMA2/3 detach):
+// permits MMIO whenever DISP_CC clocks are live even if internal panel mmioReady == 0.
+struct DpuClocksMmioGuard {
+    bool active = false;
+    bool paired = false;
+
+    DpuClocksMmioGuard() {
+        if (&sheng_display_standby_clocks_enter != nullptr &&
+            &sheng_display_standby_mmio_exit != nullptr) {
+            active = sheng_display_standby_clocks_enter();
+            paired = active;
+        } else if (&sheng_display_standby_clocks_gated != nullptr) {
+            active = !sheng_display_standby_clocks_gated();
+            paired = false;
+        } else {
+            active = true;
+            paired = false;
+        }
+    }
+
+    ~DpuClocksMmioGuard() { release(); }
+
+    bool entered() const { return active; }
+
+    void release() {
+        if (paired) {
+            paired = false;
+            if (&sheng_display_standby_mmio_exit != nullptr) {
+                sheng_display_standby_mmio_exit();
+            }
+        }
+        active = false;
+    }
+
+    DpuClocksMmioGuard(const DpuClocksMmioGuard &) = delete;
+    DpuClocksMmioGuard &operator=(const DpuClocksMmioGuard &) = delete;
+};
+
 struct ScanoutBusyTracker {
     static constexpr unsigned kCap = native_dpu::kMaxLayers * 2u;
     volatile uint32_t seq = 0u;
@@ -366,23 +677,45 @@ struct ScanoutBusyTracker {
         __atomic_store_n(&dstCount, n, __ATOMIC_RELEASE);
     }
 
-    void setPreparing(const native_dpu::SurfaceKey *keys, uint32_t count) {
+    bool dropsReservation(const uint64_t *next, uint32_t n) const {
+        const uint32_t count = __atomic_load_n(&prepCount, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < count && i < kCap; ++i) {
+            const uint64_t pa = __atomic_load_n(&prep[i], __ATOMIC_RELAXED);
+            if (!pa) continue;
+            uint32_t j = 0u;
+            while (j < n && next[j] != pa) ++j;
+            if (j == n) return true;
+        }
+        return false;
+    }
+
+    bool isEmpty() const {
+        return (__atomic_load_n(&prepCount, __ATOMIC_ACQUIRE) |
+                __atomic_load_n(&armedCount, __ATOMIC_ACQUIRE) |
+                __atomic_load_n(&shownCount, __ATOMIC_ACQUIRE)) == 0u;
+    }
+
+    bool setPreparing(const native_dpu::SurfaceKey *keys, uint32_t count) {
         uint64_t tmp[kCap] = {};
         const uint32_t n = (keys && count) ? packPAs(keys, count, tmp) : 0u;
+        const bool dropped = dropsReservation(tmp, n);
         const uint32_t s = writeBegin();
         storeSet(prep, prepCount, tmp, n);
         writeEnd(s);
+        return dropped;
     }
 
-    void arm(const native_dpu::SurfaceKey *keys, uint32_t count) {
+    bool arm(const native_dpu::SurfaceKey *keys, uint32_t count) {
         uint64_t tmp[kCap] = {};
         const uint32_t n = (keys && count) ? packPAs(keys, count, tmp) : 0u;
+        const bool dropped = dropsReservation(tmp, n);
         const uint32_t s = writeBegin();
         armedKeyCount = count < native_dpu::kMaxLayers ? count : native_dpu::kMaxLayers;
         for (uint32_t i = 0; i < armedKeyCount; ++i) armedKeys[i] = keys[i];
         storeSet(armed, armedCount, tmp, n);
         storeSet(prep, prepCount, tmp, 0u);
         writeEnd(s);
+        return dropped;
     }
 
     bool promoteArmedToShown() {
@@ -452,8 +785,32 @@ struct ScanoutBusyTracker {
     }
 };
 
-struct Dpu81State {
+constexpr unsigned kUbwcMaxEntries  = 64u;
+constexpr unsigned kScanoutMaxSlots = 12u;
+
+struct UbwcRegistryEntry {
+    uint64_t physical = 0u;
+    void *compDesc = nullptr;
+    uint32_t totalBytes = 0u;
+    uint32_t pixelOffset = 0u;
+    uint32_t pixelPitch = 0u;
+    uint32_t flagPitch = 0u;
+    uint32_t users = 0u;
+};
+
+struct VideoLatchState {
+    uint64_t start = 0u;
+    bool active = false;
+    bool pending = false;
+};
+
+// Heap-allocated backend state (keeps Track B static .data+.bss tiny).
+struct BackendState {
     MmioOps io{};
+#ifndef YUDI_DPU81_HOST_TEST
+    KernelMmio kmmio{};
+    thread_call_t deferredStopCall = nullptr;
+#endif
     uint32_t width = kYudiPanelWidth;
     uint32_t height = kYudiPanelHeight;
     uint32_t refreshHz = kYudiDefaultHz;
@@ -463,7 +820,16 @@ struct Dpu81State {
     bool hasLayout = false;
     bool ubwcReady = false;
     bool externalPipesReserved = false;
+    bool bootCaptured = false;
+    bool bootSrcSplit = false;
+    bool srcSplit = false;
+    bool stopPendingClear = false;
+    bool stopNeedsBlank = false;
+    bool blankPendingClear = false;
+    uint32_t usedPipeMask = 0u;
     uint32_t ubwcPipeMask = 0u;
+    uint32_t cscPipeMask = 0u;
+    uint32_t cpPipeMask = 0u;
 
     uint32_t hbb = kUbwcDefaultHbb;
     uint32_t ubwcDecVer = 0u;
@@ -477,12 +843,23 @@ struct Dpu81State {
     uint32_t bootOpModeBase = 0u;
     uint32_t bootFetchCfg = kDpuFetchCfgReset;
     uint32_t bootLmOpMode[2] = {};
+    uint32_t appliedBg = 0xff000000u;
+    bool hasAppliedBg = false;
 
     native_dpu::FetchLayout lastLayout{};
+    native_dpu::SurfaceKey lastSurface[native_dpu::kMaxLayers]{};
+    bool lastMrEligible[native_dpu::kMaxLayers]{};
     FramePlan lastPlan{};
 
     uint32_t pendingFlushMask = 0u;
+    uint64_t lifecycleEpoch = 0u;
+    VideoLatchState video{};
     ScanoutBusyTracker busy{};
+
+    // UBWC surface/companion registry & DPUQ scanout slot table.
+    UbwcRegistryEntry ubwcEntries[kUbwcMaxEntries]{};
+    uint64_t scanoutSlotPa[kScanoutMaxSlots]{};
+    uint32_t ubwcEntryCount = 0u;
 
     // Telemetry counters.
     uint32_t presents = 0u;
@@ -493,6 +870,13 @@ struct Dpu81State {
     uint32_t multiLayerFlips = 0u;
     uint32_t ubwcErrorEvents = 0u;
     uint32_t ubwcLastErrMask = 0u;
+    uint32_t cursorFast = 0u;
+    uint32_t sharedCursorDesktop = 0u;
+    uint32_t videoFrames = 0u;
+    uint32_t videoMotionReuse = 0u;
+    uint32_t wakeFrames = 0u;
+    uint32_t mmioGuardDrops = 0u;
+    uint32_t underlayFrames = 0u;
 
     // DPU 8.1 DSPP_0/DSPP_1 PCC color calibration state (True Tone / Night Shift / Color Filters).
     uint32_t pccMode = 1u;
@@ -510,25 +894,9 @@ struct Dpu81State {
     uint32_t pccReadback[9] = {};
 };
 
-Dpu81State gDpu81;
-
-// Fixed-size UBWC surface/companion registry + DPUQ scanout slot table.
-constexpr unsigned kUbwcMaxEntries  = 64u;
-constexpr unsigned kScanoutMaxSlots = 12u;
-
-struct UbwcRegistryEntry {
-    uint64_t physical = 0u;
-    void *compDesc = nullptr;
-    uint32_t totalBytes = 0u;
-    uint32_t pixelOffset = 0u;
-    uint32_t pixelPitch = 0u;
-    uint32_t flagPitch = 0u;
-    uint32_t users = 0u;
-};
-
-UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
-uint64_t gScanoutSlotPa[kScanoutMaxSlots];
-uint32_t gUbwcEntryCount = 0u;
+BackendState *gState = nullptr;
+volatile uint64_t gDeferredStopEpochAtom = 0u;
+volatile uint32_t gDeferredStopKickSeq = 0u;
 
 #ifndef YUDI_DPU81_HOST_TEST
 IOLock *gUbwcLock = nullptr;
@@ -546,16 +914,72 @@ void hwUnlock()   {}
 
 extern "C" void yudiDpu81SyncDiag(void);
 
+void initBackendStateDefaults(BackendState &st) {
+    st.width = kYudiPanelWidth;
+    st.height = kYudiPanelHeight;
+    st.refreshHz = kYudiDefaultHz;
+    st.hbb = kUbwcDefaultHbb;
+    st.bootBgraFmt = kDefaultLinearBgraFmt;
+    st.bootBgraPat = kDefaultLinearBgraPat;
+    st.bootFetchCfg = kDpuFetchCfgReset;
+    st.appliedBg = 0xff000000u;
+    st.externalPipesReserved = false;
+    st.pccMode = 1u;
+    st.pccEncode = true;
+    st.pccNegative = true;
+    st.nightShift = yudi_pcc::NightShift{};
+    st.pccState = yudi_pcc::State{};
+    st.basePcc = yudi_pcc::PanelPcc{};
+    st.lastPcc = yudi_pcc::PanelPcc{};
+}
+
+BackendState *ensureState() {
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (st) return st;
+#ifndef YUDI_DPU81_HOST_TEST
+    auto *fresh = static_cast<BackendState *>(IOMallocZero(sizeof(BackendState)));
+#else
+    auto *fresh = new BackendState{};
+#endif
+    if (!fresh) return nullptr;
+    initBackendStateDefaults(*fresh);
+    BackendState *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gState, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+#ifndef YUDI_DPU81_HOST_TEST
+        IOFree(fresh, sizeof(BackendState));
+#else
+        delete fresh;
+#endif
+        return expected;
+    }
+    return fresh;
+}
+
+#ifdef YUDI_DPU81_HOST_TEST
+void (*gHostScanoutReleasedHook)(void) = nullptr;
+#endif
+
+inline void notifyGpuScanoutReleased() {
+#ifndef YUDI_DPU81_HOST_TEST
+    if (&native_dpu_scanout_released) native_dpu_scanout_released();
+#else
+    if (gHostScanoutReleasedHook) gHostScanoutReleasedHook();
+#endif
+}
+
+inline uint32_t pairX0(const BackendState &st, unsigned slice) {
+    return st.srcSplit ? 0u : (slice * (st.width / 2u));
+}
+
 bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
                     uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch) {
-    if (!physical || (physical & 4095u) ||
+    auto *st = ensureState();
+    if (!st || !physical || (physical & 4095u) ||
         !ubwcCovers(totalBytes, pixelOffset, pixelPitch, flagPitch, pixelPitch / 4u, 1u)) {
         return false;
     }
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return false;
-    // Retain BEFORE publishing into gUbwcEntries so a concurrent clear_ubwc_by_companion()
-    // cannot release compDesc before our retain runs (eliminates post-unlock UAF race).
     if (compDesc) static_cast<IOMemoryDescriptor *>(compDesc)->retain();
 #endif
     bool ok = false;
@@ -564,7 +988,7 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
     int emptyIdx = -1;
     bool matched = false;
     for (unsigned i = 0; i < kUbwcMaxEntries; ++i) {
-        auto &e = gUbwcEntries[i];
+        auto &e = st->ubwcEntries[i];
         if (!e.physical) {
             if (emptyIdx < 0) emptyIdx = int(i);
             continue;
@@ -583,9 +1007,9 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
         break;
     }
     if (!matched && emptyIdx >= 0) {
-        auto &e = gUbwcEntries[emptyIdx];
+        auto &e = st->ubwcEntries[emptyIdx];
         e = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
-        ++gUbwcEntryCount;
+        ++st->ubwcEntryCount;
         addedComp = (compDesc != nullptr);
         ok = true;
     }
@@ -597,7 +1021,7 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
     return ok;
 }
 
-void applySm8475AllPipesQos(Dpu81State &st) {
+void applySm8475AllPipesQos(BackendState &st) {
     const unsigned limit = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE) ? 6u : kPipeCount;
     for (unsigned p = 0; p < limit; ++p) {
         const uint32_t base = kPipeBases[p];
@@ -610,73 +1034,488 @@ void applySm8475AllPipesQos(Dpu81State &st) {
     }
 }
 
-bool planLayers(const Dpu81State &st, const native_dpu::LayerDesc *layers, uint32_t count,
+uint64_t readFramePairLocked(const BackendState &st) {
+    if (!st.io.rdMdp) return 0u;
+    auto readOne = [&](uint32_t base) -> uint32_t {
+        if ((st.io.rdMdp(st.io.cookie, base + kIntfTimingEn) & 1u) == 0u) return 0u;
+        return st.io.rdMdp(st.io.cookie, base + kIntfFrameCount);
+    };
+    const uint32_t left = readOne(kIntf1Base);
+    if (!left) return 0u;
+    const uint32_t right = readOne(kIntf2Base);
+    return right ? ((uint64_t(right) << 32) | left) : 0u;
+}
+
+void armVideoLocked(BackendState &st, bool nextVideo) {
+    auto &v = st.video;
+    if (!nextVideo && !v.active && !v.pending) return;
+    v.start = readFramePairLocked(st);
+    v.pending = true;
+    v.active = nextVideo;
+}
+
+bool videoLatchedLocked(BackendState &st) {
+    auto &v = st.video;
+    if (!v.pending) return true;
+    const uint64_t now = readFramePairLocked(st);
+    const int32_t dl = int32_t(uint32_t(now) - uint32_t(v.start));
+    const int32_t dr = int32_t(uint32_t(now >> 32) - uint32_t(v.start >> 32));
+    if (!now || !v.start || dl < 0 || dr < 0) {
+        v.start = now;
+        return false;
+    }
+    if (dl <= 0 || dr <= 0) return false;
+    v.pending = false;
+    return true;
+}
+
+bool flushLatchedLocked(BackendState &st) {
+    if (st.pendingFlushMask) {
+        if (!st.io.rdMdp) return false;
+        const uint32_t pending = st.io.rdMdp(st.io.cookie, kCtl0Base + kCtlFlush);
+        if ((pending & st.pendingFlushMask) != 0u) return false;
+    }
+    return videoLatchedLocked(st);
+}
+
+void completeLatchedCommitLocked(BackendState &st, bool &wake) {
+    const bool hadPending = (st.pendingFlushMask != 0u) || st.stopPendingClear || st.blankPendingClear;
+    st.pendingFlushMask = 0u;
+    const bool wasBlankOrStop = st.stopPendingClear || st.blankPendingClear;
+    st.blankPendingClear = false;
+    if (st.stopPendingClear) {
+        st.stopPendingClear = false;
+        __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+    }
+    if (hadPending) {
+        ++st.latches;
+        if (wasBlankOrStop) {
+            if (st.busy.clearAll()) wake = true;
+        } else {
+            if (st.busy.promoteArmedToShown()) wake = true;
+        }
+    }
+}
+
+bool isDedicatedCursorLayer(unsigned layerIdx, const native_dpu::LayerDesc &L) {
+    return layerIdx == 3u && L.active && !L.video.enabled() && !L.ubwc.active && !L.geom.scaled() &&
+           L.geom.dw > 0u && L.geom.dh > 0u && L.geom.dw <= 256u && L.geom.dh <= 256u &&
+           (L.format == native_dpu::kFmtBgra8 || L.format == kFmtBgraAlias);
+}
+
+bool validateLayer(const BackendState &st, const native_dpu::LayerDesc &L) {
+    if (!L.iova) return false;
+    const auto &g = L.geom;
+    if (!g.sw || !g.sh || !g.dw || !g.dh) return false;
+    if (g.sx > 16384u || g.sw > 16384u - g.sx || g.sy > 16384u || g.sh > 16384u - g.sy) return false;
+    if (g.dx >= st.width || g.dw > st.width - g.dx || g.dy >= st.height || g.dh > st.height - g.dy) return false;
+    // Scale ratio bounds: [1/4x .. 16x] on both axes
+    if (uint64_t(g.dw) * 4ull < uint64_t(g.sw) || uint64_t(g.dw) > uint64_t(g.sw) * 16ull) return false;
+    if (uint64_t(g.dh) * 4ull < uint64_t(g.sh) || uint64_t(g.dh) > uint64_t(g.sh) * 16ull) return false;
+
+    const uint64_t right = uint64_t(g.sx) + g.sw;
+    const uint64_t bottom = uint64_t(g.sy) + g.sh;
+
+    if (L.video.enabled()) {
+        // S5-02: NativeDpuBackend.h ABI v2 UbwcInfo carries 2-plane RGB UBWC metadata only;
+        // fail-closed on UBWC YUV (linear 2-plane NV12/P010 only, matching ShengDpu9Backend.cpp:1187).
+        if (L.ubwc.active || !native_dpu::isVideoFormat(L.format)) return false;
+        const auto &v = L.video;
+        const bool ten = (L.format == native_dpu::kFmtP010Video || L.format == native_dpu::kFmtP010Full);
+        if (v.tenBit != ten) return false;
+        if (v.matrix != 601u && v.matrix != 709u && v.matrix != 2020u) return false;
+        if (((g.sx | g.sy | g.sw | g.sh) & 1u) != 0u) return false;
+        if (!v.yPitch || !v.uvPitch || v.yPitch > 0xffffu || v.uvPitch > 0xffffu) return false;
+        if (((v.yBase | v.uvBase) & 63u) != 0u || ((v.yPitch | v.uvPitch) & 15u) != 0u) return false;
+        if (!v.bytes || uint64_t(L.iova) + v.bytes > 0xffffffffULL) return false;
+        const uint64_t row = right * (ten ? 2u : 1u);
+        if (row > v.yPitch || row > v.uvPitch) return false;
+        if (uint64_t(v.yBase) + bottom * v.yPitch > v.uvBase) return false;
+        if (uint64_t(v.uvBase) + (bottom / 2u) * v.uvPitch > v.bytes) return false;
+        return true;
+    }
+
+    RgbFormatInfo pf{};
+    if (!decodeRgbFormat(L.format, st.bootBgraFmt, st.bootBgraPat, pf)) return false;
+    if (L.ubwc.active) {
+        if (!st.ubwcReady || pf.isFp16 || pf.is10Bit) return false;
+        if (uint64_t(L.iova) + L.ubwc.totalBytes > 0xffffffffULL) return false;
+        if (!ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
+                        L.ubwc.flagPitch, right, bottom)) return false;
+    } else {
+        if (!L.stride || L.stride > 0xffffu || (L.stride & 3u) != 0u) return false;
+        if (right * pf.bpp > L.stride) return false;
+        const uint64_t fetchBytes = bottom * uint64_t(L.stride);
+        if (!fetchBytes || uint64_t(L.iova) + fetchBytes > 0xffffffffULL) return false;
+    }
+    return true;
+}
+
+bool pickFreePipe(uint32_t &usedMask, bool needVig, bool preferDma, unsigned &outPipe) {
+    if (needVig) {
+        for (unsigned p = 0; p < kVigCount; ++p) {
+            if ((usedMask & (1u << p)) == 0u) { usedMask |= (1u << p); outPipe = p; return true; }
+        }
+        return false;
+    }
+    if (preferDma) {
+        for (unsigned p = kVigCount; p < kPipeCount; ++p) {
+            if ((usedMask & (1u << p)) == 0u) { usedMask |= (1u << p); outPipe = p; return true; }
+        }
+        for (unsigned p = 0; p < kVigCount; ++p) {
+            if ((usedMask & (1u << p)) == 0u) { usedMask |= (1u << p); outPipe = p; return true; }
+        }
+        return false;
+    }
+    for (unsigned p = 0; p < kPipeCount; ++p) {
+        if ((usedMask & (1u << p)) == 0u) { usedMask |= (1u << p); outPipe = p; return true; }
+    }
+    return false;
+}
+
+// Allocate a pair (pL, pR) with strict ascending priority pipePriority(pL) < pipePriority(pR).
+bool pickFreePair(uint32_t &usedMask, bool needVig, bool preferDma, unsigned &outL, unsigned &outR) {
+    auto findPairInRange = [&](unsigned lo, unsigned hi) -> bool {
+        for (unsigned a = lo; a < hi; ++a) {
+            if (usedMask & (1u << a)) continue;
+            for (unsigned b = a + 1u; b < hi; ++b) {
+                if (usedMask & (1u << b)) continue;
+                if (pipePriority(a) < pipePriority(b)) {
+                    usedMask |= (1u << a) | (1u << b);
+                    outL = a; outR = b;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (needVig) {
+        return findPairInRange(0u, kVigCount);
+    }
+    if (preferDma) {
+        if (findPairInRange(kVigCount, kPipeCount)) return true;
+        if (findPairInRange(0u, kVigCount)) return true;
+    } else {
+        if (findPairInRange(0u, kVigCount)) return true;
+        if (findPairInRange(kVigCount, kPipeCount)) return true;
+    }
+    // Cross-class fallback: DMA (prio 1..4) on left, VIG (prio 5..8) on right -> prio(L) < prio(R).
+    for (unsigned d = kVigCount; d < kPipeCount; ++d) {
+        if (usedMask & (1u << d)) continue;
+        for (unsigned v = 0u; v < kVigCount; ++v) {
+            if (usedMask & (1u << v)) continue;
+            usedMask |= (1u << d) | (1u << v);
+            outL = d; outR = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool planLayers(const BackendState &st, const native_dpu::LayerDesc *layers, uint32_t count,
                 FramePlan &plan) {
     plan = {};
-    if (!layers || count > native_dpu::kMaxLayers || (st.width & 1u) != 0u) return false;
-    const bool extReserved = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE);
-    const uint32_t maxLayers = extReserved ? 3u : native_dpu::kMaxLayers;
+    if (count > native_dpu::kMaxLayers || (st.width & 1u) != 0u) return false;
+    // S5-03: 0-layer solid-background wake swaps (count == 0 or all layers inactive) are valid empty plans.
+    if (count == 0u) return true;
+    if (!layers) return false;
     const uint32_t sliceW = st.width / 2u;
 
-    uint8_t orderIdx = 0u;
+    uint8_t activeMask = 0u;
     for (uint32_t l = 0; l < count; ++l) {
+        if (!layers[l].active) continue;
+        if (!validateLayer(st, layers[l])) return false;
+        activeMask |= uint8_t(1u << l);
+    }
+    if (!activeMask) return true;
+    const bool extReserved = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE);
+
+    // Underlay z-order promotion: !active[0] && active[1] && active[2] && video[2] && !video[1]
+    // places video layer 2 at stage 5 below desktop layer 1 at stage 6.
+    const bool underlay = ((activeMask & 1u) == 0u) &&
+                          ((activeMask & 2u) != 0u) &&
+                          ((activeMask & 4u) != 0u) &&
+                          layers[2].video.enabled() &&
+                          !layers[1].video.enabled();
+    plan.underlay = underlay;
+
+    uint8_t zOrder[native_dpu::kMaxLayers]{};
+    uint8_t zCount = 0u;
+    if (underlay) {
+        zOrder[zCount++] = 2u;
+        zOrder[zCount++] = 1u;
+        if (activeMask & 8u) zOrder[zCount++] = 3u;
+    } else {
+        for (uint8_t l = 0; l < count; ++l) {
+            if (activeMask & (1u << l)) zOrder[zCount++] = l;
+        }
+    }
+    if (extReserved && zCount > 3u) return false;
+
+    // Check opaqueRgbBase (unscaled full-screen RGB base) and baseOpaque
+    // (full-screen RGB including HiDPI scaled desktop, or YUV video base -> LM_BLEND3 = 0x400 opaque).
+    {
+        const auto &L0 = layers[zOrder[0]];
+        const bool fullPanel = (L0.geom.dx == 0u && L0.geom.dy == 0u &&
+                                L0.geom.dw == st.width && L0.geom.dh == st.height);
+        plan.opaqueRgbBase = !L0.video.enabled() && !L0.geom.scaled() && fullPanel;
+        plan.baseOpaque = L0.video.enabled() || fullPanel;
+    }
+
+    // Per-layer slice spans and dynamic 8-pipe allocation.
+    struct LayerAlloc {
+        uint8_t s0, s1;
+        uint8_t pipe[2];
+        bool allocated;
+    } allocs[native_dpu::kMaxLayers]{};
+
+    uint32_t usedPipes = extReserved ? ((1u << 6) | (1u << 7)) : 0u;
+    auto allocLayer = [&](uint8_t l, bool needVig, bool preferDma) -> bool {
         const auto &L = layers[l];
-        if (!L.active) continue;
-        if (orderIdx >= maxLayers) return false;
-        // Require unscaled BGRA8 (linear or UBWC 4.0) within panel bounds.
-        if (!L.iova || L.video.enabled() || L.format != native_dpu::kFmtBgra8) return false;
-        if (L.geom.scaled()) return false;
-        if (!L.geom.sw || !L.geom.sh || !L.geom.dw || !L.geom.dh) return false;
-        if (L.geom.sx > 16384u || L.geom.sw > 16384u - L.geom.sx ||
-            L.geom.sy > 16384u || L.geom.sh > 16384u - L.geom.sy) return false;
-        if (L.geom.dx >= st.width || L.geom.dw > st.width - L.geom.dx ||
-            L.geom.dy >= st.height || L.geom.dh > st.height - L.geom.dy) return false;
-
-        if (L.ubwc.active) {
-            if (!st.ubwcReady) return false;
-            if (!ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
-                            L.ubwc.flagPitch, uint64_t(L.geom.sx) + L.geom.sw,
-                            uint64_t(L.geom.sy) + L.geom.sh)) return false;
-        } else {
-            if (!L.stride || L.stride < (uint64_t(L.geom.sx) + L.geom.sw) * 4u || L.stride > 0xffffu)
-                return false;
-        }
-
-        if (orderIdx == 0u) {
-            plan.baseFullScreen = (L.geom.dx == 0u && L.geom.dy == 0u &&
-                                   L.geom.dw == st.width && L.geom.dh == st.height);
-        }
-
         const unsigned s0 = L.geom.dx / sliceW;
         const unsigned s1 = (L.geom.dx + L.geom.dw - 1u) / sliceW;
-        for (unsigned s = s0; s <= s1; ++s) {
-            if (plan.count >= kPipeCount || s >= 2u) return false;
-            const unsigned pipe = pipeForSlotSlice(orderIdx, s);
-            if (extReserved && pipe >= 6u) return false;
+        if (s0 >= 2u || s1 >= 2u) return false;
+        allocs[l].s0 = uint8_t(s0);
+        allocs[l].s1 = uint8_t(s1);
+        if (s0 == s1) {
+            unsigned p = 0u;
+            if (!pickFreePipe(usedPipes, needVig, preferDma, p)) return false;
+            allocs[l].pipe[s0] = uint8_t(p);
+        } else {
+            unsigned pL = 0u, pR = 0u;
+            if (!pickFreePair(usedPipes, needVig, preferDma, pL, pR)) return false;
+            allocs[l].pipe[0] = uint8_t(pL);
+            allocs[l].pipe[1] = uint8_t(pR);
+        }
+        allocs[l].allocated = true;
+        return true;
+    };
+
+    // Pass 1: VIG-required layers (video or scaled)
+    for (uint8_t oi = 0; oi < zCount; ++oi) {
+        const uint8_t l = zOrder[oi];
+        if (layers[l].video.enabled() || layers[l].geom.scaled()) {
+            if (!allocLayer(l, true, false)) return false;
+        }
+    }
+    // Pass 2: Dedicated Slot 3 cursor (always DMA, preferably DMA2..3)
+    if ((activeMask & 8u) && !allocs[3].allocated && isDedicatedCursorLayer(3u, layers[3])) {
+        // Prefer DMA2/DMA3 first so DMA0/DMA1 stay free for overlay layers
+        const auto &L = layers[3];
+        const unsigned s0 = L.geom.dx / sliceW;
+        const unsigned s1 = (L.geom.dx + L.geom.dw - 1u) / sliceW;
+        if (s0 == s1 && (usedPipes & (1u << 6u)) == 0u) {
+            usedPipes |= (1u << 6u);
+            allocs[3] = {uint8_t(s0), uint8_t(s1), {6u, 6u}, true};
+        } else if (s0 != s1 && (usedPipes & ((1u << 6u) | (1u << 7u))) == 0u) {
+            usedPipes |= (1u << 6u) | (1u << 7u);
+            allocs[3] = {0u, 1u, {6u, 7u}, true};
+        } else if (!allocLayer(3u, false, true)) {
+            return false;
+        }
+        // Cursor must be on DMA pipe(s) for cursorPositionUpdate
+        for (unsigned s = allocs[3].s0; s <= allocs[3].s1; ++s) {
+            if (isVigPipe(allocs[3].pipe[s])) return false;
+        }
+    }
+    // Pass 3: Remaining unscaled RGB layers (prefer VIG if free, else DMA)
+    for (uint8_t oi = 0; oi < zCount; ++oi) {
+        const uint8_t l = zOrder[oi];
+        if (allocs[l].allocated) continue;
+        // Prefer DMA for Slot 1 cursor in 2-layer mode so cursorPositionUpdate works cleanly
+        const bool isSlot1Cursor = (l == 1u && count <= 2u && !layers[l].ubwc.active &&
+                                    layers[l].geom.dw <= 256u && layers[l].geom.dh <= 256u);
+        if (!allocLayer(l, false, isSlot1Cursor)) return false;
+    }
+
+    // Emit sorted assignments and enforce QSEED4 line width + SourceSplit priority invariants.
+    for (uint8_t oi = 0; oi < zCount; ++oi) {
+        const uint8_t l = zOrder[oi];
+        const auto &L = layers[l];
+        const auto &al = allocs[l];
+        if (st.srcSplit && al.s0 != al.s1) {
+            if (pipePriority(al.pipe[0]) >= pipePriority(al.pipe[1])) return false;
+        }
+        for (unsigned s = al.s0; s <= al.s1; ++s) {
+            if (plan.count >= kPipeCount) return false;
             const uint32_t lx0 = s * sliceW;
             const uint32_t lx1 = lx0 + sliceW;
             const uint16_t ox0 = uint16_t(L.geom.dx > lx0 ? L.geom.dx : lx0);
             const uint16_t ox1 = uint16_t((L.geom.dx + L.geom.dw) < lx1 ? (L.geom.dx + L.geom.dw) : lx1);
             const uint16_t oy0 = uint16_t(L.geom.dy);
             const uint16_t oy1 = uint16_t(L.geom.dy + L.geom.dh);
-            plan.items[plan.count++] = {
-                uint8_t(pipe),
-                uint8_t(l),
-                orderIdx,
-                uint8_t(s),
-                uint8_t(5u + orderIdx),
-                ox0, ox1, oy0, oy1,
-            };
+            if (ox0 >= ox1 || uint32_t(ox1 - ox0) > kMaxSsppLineWidth) return false;
+            PipeAssign item{al.pipe[s], l, oi, uint8_t(s), uint8_t(5u + oi), ox0, ox1, oy0, oy1};
+            if (L.geom.scaled() || L.video.enabled()) {
+                const auto h = qseedHorizontal(item, L);
+                if (h.srcW > kMaxSsppLineWidth || h.reqW > kMaxSsppLineWidth) return false;
+            }
+            plan.items[plan.count++] = item;
+            plan.pipeMask |= (1u << al.pipe[s]);
         }
-        ++orderIdx;
     }
-    plan.activeLayerCount = orderIdx;
+    plan.activeLayerCount = zCount;
+    plan.activeMask = activeMask;
     return true;
 }
 
-void programPipeAddressOnly(Dpu81State &st, const PipeAssign &a, const native_dpu::LayerDesc &L) {
+bool sameBacking(const native_dpu::SurfaceKey &a, const native_dpu::SurfaceKey &b) {
+    return a.iova == b.iova && a.pages == b.pages && a.mappingSerial == b.mappingSerial &&
+           a.anchorPa == b.anchorPa && a.first == b.first && a.middle == b.middle && a.last == b.last;
+}
+
+bool sameMotionRoute(const BackendState &st, const native_dpu::FetchLayout &fl, const FramePlan &plan) {
+    const auto &prev = st.lastPlan;
+    return st.hasAppliedBg && st.appliedBg == fl.background &&
+           plan.count == prev.count && plan.activeMask == prev.activeMask &&
+           plan.pipeMask == prev.pipeMask && plan.pipeMask == st.usedPipeMask &&
+           plan.opaqueRgbBase == prev.opaqueRgbBase && plan.underlay == prev.underlay;
+}
+
+bool sameAssignment(const BackendState &st, const native_dpu::FetchLayout &fl,
+                    const PipeAssign &a, const PipeAssign &b) {
+    return a.pipe == b.pipe && a.slice == b.slice && a.layer == b.layer && a.stage == b.stage &&
+           bool(st.ubwcPipeMask & (1u << a.pipe)) == fl.ubwc[a.layer].active;
+}
+
+struct CursorMotion {
+    unsigned layer = native_dpu::kMaxLayers;
+    bool desktopFlip = false;
+    bool splitCrop = false;
+    bool valid() const { return layer < native_dpu::kMaxLayers; }
+};
+
+CursorMotion cursorPositionUpdate(const BackendState &st, const native_dpu::LayerDesc *layers,
+                                  const native_dpu::FetchLayout &fl, const FramePlan &plan) {
+    const auto &prev = st.lastPlan;
+    const unsigned idx = fl.cursorMovedFrom(st.lastLayout, 3u) ? 3u : 1u;
+    if (idx == 1u && !fl.cursorMovedFrom(st.lastLayout)) return {};
+    if (fl.geom[idx].sx || fl.geom[idx].sy ||
+        fl.geom[idx].dw > 256u || fl.geom[idx].dh > 256u ||
+        (fl.format[idx] != native_dpu::kFmtBgra8 && fl.format[idx] != kFmtBgraAlias) ||
+        !sameMotionRoute(st, fl, plan)) return {};
+
+    const bool dedicated = (idx == 3u && plan.activeMask == 0x9u &&
+                            fl.geom[idx].dw <= 256u && fl.geom[idx].dh <= 256u);
+    bool rotate = false;
+    for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l) {
+        if (!fl.active[l]) continue;
+        const auto &key = layers[l].surface, &old = st.lastSurface[l];
+        if (!key.first || !key.mappingSerial || layers[l].mrEligible != st.lastMrEligible[l]) return {};
+        if (sameBacking(key, old)) continue;
+        const auto &g = fl.geom[l];
+        if (dedicated && l == 0u && old.first && old.mappingSerial && old.iova && key.iova != old.iova &&
+            !fl.video[l].enabled() && !g.scaled() && !g.sx && !g.sy && !g.dx && !g.dy &&
+            g.dw == st.width && g.dh == st.height) {
+            rotate = true;
+            continue;
+        }
+        return {};
+    }
+
+    const auto &g = fl.geom[idx];
+    uint32_t slices = 0u, covered = 0u;
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const auto &a = plan.items[i], &b = prev.items[i];
+        if (!sameAssignment(st, fl, a, b)) return {};
+        if (a.layer == idx) {
+            if (isVigPipe(a.pipe) || a.slice >= 2u || (slices & (1u << a.slice)) ||
+                a.ox0 < g.dx || a.ox1 - g.dx > g.dw ||
+                a.oy0 != g.dy || uint32_t(a.oy1 - a.oy0) != g.dh ||
+                a.oy1 - a.oy0 != b.oy1 - b.oy0) return {};
+            slices |= 1u << a.slice;
+            covered += uint32_t(a.ox1 - a.ox0);
+        } else if (a.ox0 != b.ox0 || a.ox1 != b.ox1 || a.oy0 != b.oy0 || a.oy1 != b.oy1) {
+            return {};
+        }
+    }
+    if (!slices || covered != g.dw) return {};
+    const bool split = (slices & (slices - 1u)) != 0u;
+    if (split && (!dedicated || slices != 3u)) return {};
+    return {idx, rotate, split && g.dx != st.lastLayout.geom[idx].dx};
+}
+
+uint32_t videoPositionUpdate(const BackendState &st, const native_dpu::LayerDesc *layers,
+                             const native_dpu::FetchLayout &fl, const FramePlan &plan,
+                             uint32_t &cropMask) {
+    cropMask = 0u;
+    const uint32_t changed = shengVideoMotionMask(fl, st.lastLayout);
+    if (!changed || !sameMotionRoute(st, fl, plan)) return 0u;
+    for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l) {
+        if (!fl.active[l]) continue;
+        const auto &next = layers[l].surface, &old = st.lastSurface[l];
+        if (!next.first || !old.first || !next.mappingSerial || !old.mappingSerial ||
+            layers[l].mrEligible != st.lastMrEligible[l]) return 0u;
+        if ((l == 3u || next.iova == old.iova) && !sameBacking(next, old)) return 0u;
+    }
+    uint32_t routed = 0u, left = 0u, right = 0u;
+    const uint32_t split = st.width / 2u;
+    auto spans = [split](const PipeAssign &a, const native_dpu::Geometry &g) {
+        return g.dx < split && g.dw > split - g.dx && a.oy0 == g.dy && a.oy1 - g.dy == g.dh &&
+               (a.slice ? (a.ox0 == split && a.ox1 - g.dx == g.dw) : (a.ox0 == g.dx && a.ox1 == split));
+    };
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const auto &a = plan.items[i], &b = st.lastPlan.items[i];
+        if (!sameAssignment(st, fl, a, b)) return 0u;
+        const auto &g = fl.geom[a.layer], &old = st.lastLayout.geom[a.layer];
+        if (a.ox0 < g.dx || a.oy0 < g.dy || b.ox0 < old.dx || b.oy0 < old.dy ||
+            a.oy0 - g.dy != b.oy0 - old.dy || a.oy1 - g.dy != b.oy1 - old.dy) return 0u;
+        const uint32_t bit = 1u << a.layer;
+        if (a.ox0 - g.dx != b.ox0 - old.dx || a.ox1 - g.dx != b.ox1 - old.dx) {
+            if (!(changed & bit) || a.slice > 1u || !spans(a, g) || !spans(b, old)) return 0u;
+            if (fl.video[a.layer].enabled()) {
+                const uint32_t pBit = 1u << a.pipe;
+                if (!isVigPipe(a.pipe) || !(st.cscPipeMask & pBit) ||
+                    ((st.ubwcPipeMask | st.cpPipeMask) & pBit)) return 0u;
+            } else if (a.layer != 3u || isVigPipe(a.pipe)) {
+                return 0u;
+            }
+            auto &half = a.slice ? right : left;
+            if (half & bit) return 0u;
+            half |= bit;
+        }
+        routed |= bit;
+    }
+    if ((changed & ~routed) || left != right) return 0u;
+    cropMask = left;
+    return changed;
+}
+
+void writeSwPixExt(BackendState &st, uint32_t base, uint32_t lr0, uint32_t tb0, uint32_t req0,
+                   uint32_t lr1, uint32_t req1) {
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Lr,  lr0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Tb,  tb0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Req, req0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Lr,  lr1);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Tb,  tb0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Req, req1);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Lr,  lr0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Tb,  tb0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Req, req0);
+}
+
+void programPipePosition(BackendState &st, const PipeAssign &a) {
+    const uint32_t x = uint32_t(a.ox0) - pairX0(st, a.slice);
+    st.io.wrMdp(st.io.cookie, kPipeBases[a.pipe] + kSsppOutXy, (uint32_t(a.oy0) << 16) | x);
+}
+
+void programCursorCrop(BackendState &st, const PipeAssign &a, const native_dpu::Geometry &g) {
     const uint32_t base = kPipeBases[a.pipe];
-    if (L.ubwc.active) {
+    const uint32_t size = (g.dh << 16) | uint32_t(a.ox1 - a.ox0);
+    st.io.wrMdp(st.io.cookie, base + kSsppSrcSize, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSrcXy, uint32_t(a.ox0) - g.dx);
+    st.io.wrMdp(st.io.cookie, base + kSsppOutSize, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Req, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Req, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Req, size);
+}
+
+void programPipeAddressOnly(BackendState &st, const PipeAssign &a, const native_dpu::LayerDesc &L) {
+    const uint32_t base = kPipeBases[a.pipe];
+    if (L.video.enabled()) {
+        st.io.wrMdp(st.io.cookie, base + kSsppSrc0Addr, L.iova + L.video.yBase);
+        st.io.wrMdp(st.io.cookie, base + kSsppSrc1Addr, L.iova + L.video.uvBase);
+    } else if (L.ubwc.active) {
         st.io.wrMdp(st.io.cookie, base + kSsppSrc0Addr, L.iova + L.ubwc.pixelOffset);
         st.io.wrMdp(st.io.cookie, base + kSsppSrc2Addr, L.iova);
     } else {
@@ -684,135 +1523,373 @@ void programPipeAddressOnly(Dpu81State &st, const PipeAssign &a, const native_dp
     }
 }
 
-void programPipeFull(Dpu81State &st, const PipeAssign &a, const native_dpu::LayerDesc &L) {
+void programPipeFull(BackendState &st, const PipeAssign &a, const native_dpu::LayerDesc &L,
+                     bool videoCrop = false) {
     const uint32_t base = kPipeBases[a.pipe];
-    const uint32_t sliceW = st.width / 2u;
+    const uint32_t pBit = 1u << a.pipe;
+    const bool isVig = isVigPipe(a.pipe);
+    const bool yuv = L.video.enabled();
+    const bool scaled = isVig && (L.geom.scaled() || yuv);
+
     const uint32_t outW = uint32_t(a.ox1 - a.ox0);
     const uint32_t outH = uint32_t(a.oy1 - a.oy0);
-    const uint32_t lmX = uint32_t(a.ox0) - uint32_t(a.slice) * sliceW;
-    const uint32_t lmY = uint32_t(a.oy0);
-
-    const uint32_t srcX = L.geom.sx + (uint32_t(a.ox0) - L.geom.dx);
+    uint32_t srcX = L.geom.sx + (uint32_t(a.ox0) - L.geom.dx);
     const uint32_t srcY = L.geom.sy;
-    const uint32_t srcW = outW;
-    const uint32_t srcH = outH;
-    const uint32_t reqSize = (srcH << 16) | srcW;
+    uint32_t srcW = outW;
+    const uint32_t srcH = L.geom.sh;
+
+    uint32_t stepX = 1u << 21, stepY = 1u << 21;
+    uint32_t initX = 0u, initY = 0u;
+    uint32_t peLr = 0u, peTb = 0u, reqW = srcW, reqH = srcH;
+    uint32_t preloadX = 4u, preloadY = 2u;
+    uint32_t uvPhaseX = 0u, uvPhaseY = 0u, uvPeLr = 0u, uvSize = 0u, uvLoadX = 0u, uvLoadY = 0u;
+
+    if (scaled) {
+        const auto h = qseedHorizontal(a, L);
+        stepX = h.step;
+        srcX = h.srcX;
+        srcW = h.srcW;
+        reqW = h.reqW;
+        peLr = h.peLr;
+        const int64_t pipeInitX = h.pipeInit;
+        stepY = static_cast<uint32_t>((uint64_t(L.geom.sh) << 21) / L.geom.dh);
+        const int64_t gInitY = ((int64_t(stepY) - (1LL << 21)) >> 1) + 0x4000LL;
+        initX = static_cast<uint32_t>(pipeInitX & 0x1fffffLL);
+        initY = static_cast<uint32_t>(gInitY & 0x1fffffLL);
+        const int32_t topExt = qseedLeftExt(gInitY, 1);
+        peTb = 0u;
+        reqH = srcH;
+
+        int32_t plX = h.preload;
+        int32_t plY = -topExt + 4;
+        if (plX < 1) plX = 1;
+        if (plX > 127) plX = 127;
+        if (plY < 1) plY = 1;
+        if (plY > 127) plY = 127;
+        preloadX = static_cast<uint32_t>(plX);
+        preloadY = static_cast<uint32_t>(plY);
+
+        if (yuv) {
+            const int64_t ux = (pipeInitX >> 1) - (1LL << 19);
+            const int64_t uy = (gInitY >> 1) - (1LL << 19);
+            uvPhaseX = static_cast<uint32_t>(ux) & 0x1fffffu;
+            uvPhaseY = static_cast<uint32_t>(uy) & 0x1fffffu;
+            const int32_t le = qseedLeftExt(ux, 5);
+            const int32_t re = qseedRightExt(ux, outW, stepX / 2u, srcW / 2u, 5);
+            const int32_t qLeft = le < 0 ? 0 : (le < h.availLeft / 2 ? le : h.availLeft / 2);
+            const int32_t qRight = re < 0 ? 0 : (re < h.availRight / 2 ? re : h.availRight / 2);
+            uvPeLr = (static_cast<uint32_t>(qLeft) << 8) | (static_cast<uint32_t>(qRight) << 24);
+            uvSize = ((srcH / 2u) << 16) | (srcW / 2u + static_cast<uint32_t>(qLeft + qRight));
+            int32_t ulX = 12 + qLeft - le;
+            int32_t ulY = 4 - qseedLeftExt(uy, 1);
+            if (ulX < 1) ulX = 1;
+            if (ulX > 127) ulX = 127;
+            if (ulY < 1) ulY = 1;
+            if (ulY > 127) ulY = 127;
+            uvLoadX = static_cast<uint32_t>(ulX);
+            uvLoadY = static_cast<uint32_t>(ulY);
+        }
+    }
+
+    const uint32_t srcPacked = (srcH << 16) | srcW;
+    const uint32_t dstPacked = (outH << 16) | outW;
+    const uint32_t reqPacked = (reqH << 16) | reqW;
     const uint32_t imgW = L.geom.sx + L.geom.sw;
     const uint32_t imgH = L.geom.sy + L.geom.sh;
-    const uint32_t pBit = 1u << a.pipe;
 
-    const bool isVig = (a.pipe < kVigCount);
-    const uint32_t baseOp = (isVig ? st.bootOpModeBase : 0u) | kMdpOpPeOverride;
-
-    st.io.wrMdp(st.io.cookie, base + kSsppSrcSize,    reqSize);
+    st.io.wrMdp(st.io.cookie, base + kSsppSrcSize,    srcPacked);
     st.io.wrMdp(st.io.cookie, base + kSsppSrcImgSize, (imgH << 16) | imgW);
     st.io.wrMdp(st.io.cookie, base + kSsppSrcXy,      (srcY << 16) | srcX);
-    st.io.wrMdp(st.io.cookie, base + kSsppOutSize,    (outH << 16) | outW);
-    st.io.wrMdp(st.io.cookie, base + kSsppOutXy,      (lmY << 16) | lmX);
+    st.io.wrMdp(st.io.cookie, base + kSsppOutSize,    dstPacked);
+    programPipePosition(st, a);
 
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Lr,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Tb,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Req, reqSize);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Lr,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Tb,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Req, reqSize);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Lr,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Tb,  0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Req, reqSize);
+    uint32_t opMode = (isVig ? st.bootOpModeBase : 0u) | kMdpOpPeOverride;
+    bool isDx = false;
 
-    if (L.ubwc.active) {
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc0Addr,       L.iova + L.ubwc.pixelOffset);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc1Addr,       0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc2Addr,       L.iova);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc3Addr,       0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride0,    L.ubwc.pixelPitch);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride1,    L.ubwc.flagPitch);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcFormat,      (st.bootBgraFmt & ~(3u << 30)) | kUbwcFetchMode);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcUnpackPat,   kUbwcBgraUnpackWzyx);
-        st.io.wrMdp(st.io.cookie, base + kSsppUbwcStaticCtrl, kUbwcStaticCtrlRgb40);
-        st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig,    encodeMainlineFetchConfig(st.hbb));
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcOpMode,      baseOp | kMdpOpBwcEn);
-        st.io.wrMdp(st.io.cookie, base + kSsppUbwcErrorStatus, kUbwcErrClearBit);
-        st.ubwcPipeMask |= pBit;
-    } else {
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc0Addr,       L.iova);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc1Addr,       0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc2Addr,       0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrc3Addr,       0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride0,    L.stride & 0xffffu);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride1,    0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcFormat,      st.bootBgraFmt);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcUnpackPat,   st.bootBgraPat);
+    if (videoCrop && yuv) {
+        isDx = L.video.tenBit;
+    } else if (yuv) {
+        isDx = L.video.tenBit;
+        st.io.wrMdp(st.io.cookie, base + kSsppSrcFormat, encodeVideoSrcFormat(L.video));
+        st.io.wrMdp(st.io.cookie, base + kSsppSrcUnpackPat, kSsppVideoUnpackPat);
+        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride0, (L.video.uvPitch << 16) | (L.video.yPitch & 0xffffu));
+        st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride1, 0u);
         st.io.wrMdp(st.io.cookie, base + kSsppUbwcStaticCtrl, 0u);
-        st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig,    st.bootFetchCfg);
-        st.io.wrMdp(st.io.cookie, base + kSsppSrcOpMode,      baseOp);
+        st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig, st.bootFetchCfg);
         if (st.ubwcPipeMask & pBit) {
             st.io.wrMdp(st.io.cookie, base + kSsppUbwcErrorStatus, kUbwcErrClearBit);
             st.ubwcPipeMask &= ~pBit;
         }
+        const auto csc = encodeCsc10Regs(L.video);
+        for (unsigned j = 0; j < 5u; ++j)
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10CoeffBase + j * 4u, csc.coeff[j]);
+        for (unsigned j = 0; j < 3u; ++j) {
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PreClamp  + j * 4u, csc.preClamp[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PostClamp + j * 4u, csc.postClamp[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PreBias   + j * 4u, csc.preBias[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PostBias  + j * 4u, csc.postBias[j]);
+        }
+        st.io.wrMdp(st.io.cookie, base + kSsppCsc10OpMode, csc.opMode);
+        st.cscPipeMask |= pBit;
+        if (st.cpPipeMask & pBit) {
+            st.io.wrMdp(st.io.cookie, base + kSsppFp16Rec0Offset, 0u);
+            st.cpPipeMask &= ~pBit;
+        }
+    } else {
+        if (isVig && (st.cscPipeMask & pBit)) {
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10OpMode, 0u);
+            st.cscPipeMask &= ~pBit;
+        }
+        RgbFormatInfo pf{};
+        (void)decodeRgbFormat(L.format, st.bootBgraFmt, st.bootBgraPat, pf);
+        isDx = pf.is10Bit || pf.isFp16;
+        if (L.ubwc.active) {
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride0,    L.ubwc.pixelPitch);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride1,    L.ubwc.flagPitch);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcFormat,      (pf.srcFormat & ~(3u << 30)) | kUbwcFetchMode);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcUnpackPat,   kUbwcBgraUnpackWzyx);
+            st.io.wrMdp(st.io.cookie, base + kSsppUbwcStaticCtrl, kUbwcStaticCtrlRgb40);
+            st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig,    encodeMainlineFetchConfig(st.hbb));
+            st.io.wrMdp(st.io.cookie, base + kSsppUbwcErrorStatus, kUbwcErrClearBit);
+            opMode |= kMdpOpBwcEn;
+            st.ubwcPipeMask |= pBit;
+            if (st.cpPipeMask & pBit) {
+                st.io.wrMdp(st.io.cookie, base + kSsppFp16Rec0Offset, 0u);
+                st.cpPipeMask &= ~pBit;
+            }
+        } else {
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride0,    L.stride & 0xffffu);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcYstride1,    0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcFormat,      pf.srcFormat);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrcUnpackPat,   pf.unpackPattern);
+            st.io.wrMdp(st.io.cookie, base + kSsppUbwcStaticCtrl, 0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig,    st.bootFetchCfg);
+            if (st.ubwcPipeMask & pBit) {
+                st.io.wrMdp(st.io.cookie, base + kSsppUbwcErrorStatus, kUbwcErrClearBit);
+                st.ubwcPipeMask &= ~pBit;
+            }
+            const uint32_t fpOp = pf.isFp16 ? (L.transfer ? 0x11u : 0x10u) : 0u;
+            if (fpOp || (st.cpPipeMask & pBit)) {
+                st.io.wrMdp(st.io.cookie, base + kSsppFp16Rec0Offset, fpOp);
+                if (fpOp) st.cpPipeMask |= pBit;
+                else st.cpPipeMask &= ~pBit;
+            }
+        }
     }
+
     if (isVig) {
-        // Keep QSEED4 disabled for 1:1 unscaled pipes.
-        st.io.wrMdp(st.io.cookie, base + kSsppQseed4OpMode, 0u);
+        if (scaled) {
+            writeSwPixExt(st, base, peLr, peTb, reqPacked, yuv ? uvPeLr : peLr, yuv ? uvSize : reqPacked);
+            const uint32_t preloadReg = ((yuv ? uvLoadY : preloadY) << 24) |
+                                        ((yuv ? uvLoadX : preloadX) << 16) |
+                                        (preloadY << 8) | preloadX;
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseX,   initX & 0x1fffffu);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseY,   initY & 0x1fffffu);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVX, yuv ? uvPhaseX : (initX & 0x1fffffu));
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVY, yuv ? uvPhaseY : (initY & 0x1fffffu));
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepX,   stepX & 0xffffffu);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepY,   stepY & 0xffffffu);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVX, yuv ? (stepX / 2u) : (stepX & 0xffffffu));
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVY, yuv ? (stepY / 2u) : (stepY & 0xffffffu));
+            st.io.wrMdp(st.io.cookie, base + kQseed4Preload,      preloadReg);
+            st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeY,     reqPacked);
+            st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeUV,    yuv ? uvSize : reqPacked);
+            st.io.wrMdp(st.io.cookie, base + kQseed4OutSize,      dstPacked);
+            const uint32_t qOp = 1u | (3u << 16) | (isDx ? 0u : (1u << 14)) |
+                                 (yuv ? ((1u << 12) | (3u << 24)) : ((1u << 10) | (1u << 29)));
+            st.io.wrMdp(st.io.cookie, base + kSsppQseed4OpMode, qOp);
+        } else {
+            writeSwPixExt(st, base, 0u, 0u, srcPacked, 0u, srcPacked);
+            st.io.wrMdp(st.io.cookie, base + kSsppQseed4OpMode, 0u);
+        }
+    } else {
+        writeSwPixExt(st, base, 0u, 0u, srcPacked, 0u, srcPacked);
     }
+
+    st.io.wrMdp(st.io.cookie, base + kSsppSrcOpMode, opMode);
     st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
+    programPipeAddressOnly(st, a, L);
+    if (!videoCrop) {
+        if (!yuv && !L.ubwc.active) {
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc1Addr, 0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc2Addr, 0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc3Addr, 0u);
+        } else if (!yuv && L.ubwc.active) {
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc1Addr, 0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc3Addr, 0u);
+        } else if (yuv && !L.ubwc.active) {
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc2Addr, 0u);
+            st.io.wrMdp(st.io.cookie, base + kSsppSrc3Addr, 0u);
+        }
+    }
 }
 
-void programMixersAndCtl0(Dpu81State &st, const FramePlan &plan, uint32_t backgroundArgb, bool blank) {
+void cleanupRemovedPipes(BackendState &st, uint32_t newPipeMask, uint32_t &extraFlush) {
+    const bool extReserved = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE);
+    constexpr uint32_t kExtPipeBits = (1u << 6) | (1u << 7);
+    if (extReserved) {
+        // P1-2: External DP owns DMA2/3 (pipes 6..7); clear software masks without touching their MMIO.
+        st.usedPipeMask &= ~kExtPipeBits;
+        st.ubwcPipeMask &= ~kExtPipeBits;
+        st.cpPipeMask &= ~kExtPipeBits;
+    }
+    const unsigned pipeLimit = extReserved ? 6u : kPipeCount;
+    for (unsigned p = 0; p < pipeLimit; ++p) {
+        const uint32_t bit = 1u << p;
+        if ((st.usedPipeMask & bit) && !(newPipeMask & bit)) {
+            const uint32_t base = kPipeBases[p];
+            if (isVigPipe(p)) {
+                st.io.wrMdp(st.io.cookie, base + kSsppQseed4OpMode, 0u);
+                if (st.cscPipeMask & bit) {
+                    st.io.wrMdp(st.io.cookie, base + kSsppCsc10OpMode, 0u);
+                    st.cscPipeMask &= ~bit;
+                }
+            }
+            if (st.cpPipeMask & bit) {
+                st.io.wrMdp(st.io.cookie, base + kSsppFp16Rec0Offset, 0u);
+                st.cpPipeMask &= ~bit;
+            }
+            if (st.ubwcPipeMask & bit) {
+                st.io.wrMdp(st.io.cookie, base + kSsppUbwcStaticCtrl, 0u);
+                st.io.wrMdp(st.io.cookie, base + kSsppFetchConfig, st.bootFetchCfg);
+                st.io.wrMdp(st.io.cookie, base + kSsppUbwcErrorStatus, kUbwcErrClearBit);
+                st.ubwcPipeMask &= ~bit;
+            }
+            st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
+            extraFlush |= pipeCtlFlushBit(p);
+        }
+    }
+}
+
+void programMixersAndCtl0(BackendState &st, const FramePlan &plan, uint32_t backgroundArgb,
+                          bool blank, uint32_t extraFlush, bool nextVideo) {
+    const uint32_t bg = blank ? 0xff000000u : (backgroundArgb ? backgroundArgb : 0xff000000u);
     uint32_t c0 = 0u, c1 = 0u;
-    packBorderColor(blank ? 0xff000000u : (backgroundArgb ? backgroundArgb : 0xff000000u), c0, c1);
+    packBorderColor(bg, c0, c1);
+    st.appliedBg = backgroundArgb;
+    st.hasAppliedBg = true;
 
     uint32_t fetchActive = 0u;
-    uint32_t flushMask = kCtlFlushLm01;
+    uint32_t flushMask = kCtlFlushCtl | kCtlFlushLm01 | extraFlush;
+    uint32_t ext[2][4] = {{kCtlMixerBorderOut, 0u, 0u, 0u}, {kCtlMixerBorderOut, 0u, 0u, 0u}};
 
     for (unsigned s = 0; s < 2u; ++s) {
         const uint32_t lm = kLmBases[s];
         st.io.wrMdp(st.io.cookie, lm + kLmBorderColor0, c0);
         st.io.wrMdp(st.io.cookie, lm + kLmBorderColor1, c1);
 
-        // Configure blend stages 0..3 (CTL stages 5..8 -> LM_BLEND3..6):
-        //   Base layer 0: opaque if full-screen (protects BGRX alpha=0x00), premultiplied if partial.
-        //   Overlay layers 1..3 (including CursorPlane): macOS premultiplied alpha over background.
         uint32_t lmOp = st.bootLmOpMode[s];
         if (!blank) {
             for (unsigned oi = 0; oi < 4u; ++oi) {
                 const uint32_t stOff = kLmStageOffsets[oi];
-                const uint32_t blendOp = (oi == 0u && plan.baseFullScreen) ? kLmBlendOpOpaque : kLmBlendOpPremulti;
+                const uint32_t blendOp = (oi == 0u && plan.baseOpaque) ? kLmBlendOpOpaque : kLmBlendOpPremulti;
                 st.io.wrMdp(st.io.cookie, lm + stOff + kLmBlendConstAlpha, kLmConstAlphaFgFull);
                 st.io.wrMdp(st.io.cookie, lm + stOff + kLmBlendOp, blendOp);
             }
             for (unsigned i = 0; i < plan.count; ++i) {
-                if (plan.items[i].slice == s) {
+                if (st.srcSplit || plan.items[i].slice == s) {
                     lmOp |= (1u << (plan.items[i].stage - 1u));
                 }
             }
         }
         st.io.wrMdp(st.io.cookie, lm + kLmOpMode, lmOp);
-
-        uint32_t ext[4] = {kCtlMixerBorderOut, 0u, 0u, 0u};
-        if (!blank) {
-            for (unsigned i = 0; i < plan.count; ++i) {
-                const auto &a = plan.items[i];
-                if (a.slice != s) continue;
-                encodeCtlStage(a.pipe, a.stage, ext);
-                fetchActive |= pipeFetchActiveBit(a.pipe);
-                flushMask |= pipeCtlFlushBit(a.pipe);
-            }
-        }
-        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayer0    + s * 4u, ext[0]);
-        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt0 + s * 4u, ext[1]);
-        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt1 + s * 4u, ext[2]);
-        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt2 + s * 4u, ext[3]);
     }
 
+    if (!blank) {
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto &a = plan.items[i];
+            if (st.srcSplit) {
+                encodeCtlStage(a.pipe, a.stage, ext[0]);
+                encodeCtlStage(a.pipe, a.stage, ext[1]);
+            } else {
+                encodeCtlStage(a.pipe, a.stage, ext[a.slice]);
+            }
+            fetchActive |= pipeFetchActiveBit(a.pipe);
+            flushMask |= pipeCtlFlushBit(a.pipe);
+        }
+    }
+
+    // DPU 8.1 CTL_0: EXT0..EXT3 only (NEVER CTL_LAYER_EXT4 +0x00b8).
+    for (unsigned s = 0; s < 2u; ++s) {
+        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayer0    + s * 4u, ext[s][0]);
+        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt0 + s * 4u, ext[s][1]);
+        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt1 + s * 4u, ext[s][2]);
+        st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlLayerExt2 + s * 4u, ext[s][3]);
+    }
     st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlFetchPipeActive, fetchActive);
     st.io.barrier(st.io.cookie);
     st.io.wrMdp(st.io.cookie, kCtl0Base + kCtlFlush, flushMask);
     st.io.barrier(st.io.cookie);
     st.pendingFlushMask |= flushMask;
+    armVideoLocked(st, nextVideo);
 }
 
-bool dpu81PccHwAwake(const Dpu81State &st) {
+bool dpu81RunDeferredStop(BackendState *st, uint64_t expectedEpoch);
+
+#ifndef YUDI_DPU81_HOST_TEST
+void kDeferredStopEntry(thread_call_param_t p0, thread_call_param_t) {
+    auto *st = static_cast<BackendState *>(p0);
+    if (!st) return;
+    const uint64_t ep = __atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE);
+    if (ep) (void)dpu81RunDeferredStop(st, ep);
+}
+
+void kScheduleDeferredStop(void *cookie, uint64_t epoch, uint32_t delayMs) {
+    auto *st = static_cast<BackendState *>(cookie ? cookie : gState);
+    if (!st || !st->deferredStopCall) return;
+    __atomic_store_n(&gDeferredStopEpochAtom, epoch, __ATOMIC_RELEASE);
+    uint64_t dl = 0;
+    clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &dl);
+    thread_call_enter_delayed(st->deferredStopCall, dl);
+}
+
+void kCancelDeferredStop(void *cookie) {
+    auto *st = static_cast<BackendState *>(cookie ? cookie : gState);
+    __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+    if (st && st->deferredStopCall) thread_call_cancel(st->deferredStopCall);
+}
+#endif
+
+bool dpu81RunDeferredStop(BackendState *st, uint64_t expectedEpoch) {
+    if (!st || !expectedEpoch) return true;
+    bool wake = false;
+    hwLock();
+    if (!st->stopPendingClear || st->lifecycleEpoch != expectedEpoch) {
+        hwUnlock();
+        return true;
+    }
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        ++st->mmioGuardDrops;
+        yudiDpu81SyncDiag();
+        hwUnlock();
+        return false;
+    }
+    if (st->stopNeedsBlank) {
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, 0u, extraFlush);
+        FramePlan empty{};
+        programMixersAndCtl0(*st, empty, 0xff000000u, true, extraFlush, false);
+        st->stopNeedsBlank = false;
+    }
+    if (!flushLatchedLocked(*st)) {
+        mmio.release();
+        if (st->io.scheduleDeferredStop) {
+            st->io.scheduleDeferredStop(st->io.cookie, expectedEpoch, 16u);
+        }
+        hwUnlock();
+        return false;
+    }
+    completeLatchedCommitLocked(*st, wake);
+    st->usedPipeMask = 0u;
+    mmio.release();
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
+    return true;
+}
+
+bool dpu81PccHwAwake(const BackendState &st) {
 #ifndef YUDI_DPU81_HOST_TEST
     if (&native_legacy_panel_off &&
         __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) {
@@ -830,7 +1907,7 @@ bool dpu81PccHwAwake(const Dpu81State &st) {
     return ((en1 & 1u) != 0u) && ((en2 & 1u) != 0u);
 }
 
-void dpu81WritePanelPccAndFlush(Dpu81State &st, const yudi_pcc::PanelPcc &prog) {
+void dpu81WritePanelPccAndFlush(BackendState &st, const yudi_pcc::PanelPcc &prog) {
     for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
         if (!((prog.dspps >> d) & 1u)) continue;
         for (unsigned o = 0; o < 3u; ++o)
@@ -849,7 +1926,8 @@ void dpu81WritePanelPccAndFlush(Dpu81State &st, const yudi_pcc::PanelPcc &prog) 
     st.io.barrier(st.io.cookie);
 }
 
-bool dpu81ApplyPccLocked(Dpu81State &st, bool forceReplay) {
+// Requires caller to hold both hwLock() and an active DpuMmioGuard (mmio.entered() == true).
+bool dpu81ApplyPccLocked(BackendState &st, bool forceReplay) {
     if (st.pccMode == 0u || st.pccBroken) return false;
     if (!st.started || st.blanked || !st.io.rdMdp || !st.io.wrMdp || !dpu81PccHwAwake(st)) {
         st.pccDirty = true;
@@ -938,7 +2016,7 @@ bool dpu81ApplyPccLocked(Dpu81State &st, bool forceReplay) {
 }
 
 bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : ensureState();
     if (!st) return false;
     if (!width) width = kYudiPanelWidth;
     if (!height) height = kYudiPanelHeight;
@@ -946,8 +2024,12 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
 #ifndef YUDI_DPU81_HOST_TEST
     if (!st->io.rdMdp) {
-        if (!gKernelMmio.mapAll()) return false;
-        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kNowAbs, kBarrier};
+        if (!st->kmmio.mapAll()) return false;
+        st->io = {&st->kmmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kNowAbs, kBarrier,
+                  kNsToAbs, kSleepMs, kScheduleDeferredStop, kCancelDeferredStop};
+    }
+    if (!st->deferredStopCall) {
+        st->deferredStopCall = thread_call_allocate(kDeferredStopEntry, st);
     }
     unsigned hbbArg = kUbwcDefaultHbb;
     if (PE_parse_boot_argn("gpu-hbb", &hbbArg, sizeof(hbbArg)) && hbbArg >= 13u && hbbArg <= 17u) {
@@ -960,24 +2042,37 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 #endif
 
     hwLock();
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        ++st->mmioGuardDrops;
+        yudiDpu81SyncDiag();
+        hwUnlock();
+        return false;
+    }
+
     st->width = width;
     st->height = height;
     st->refreshHz = (hz == 60u || hz == 90u || hz == 120u) ? hz : kYudiDefaultHz;
 
-    // Save bootloader linear VIG0 & LM0/LM1 configuration before any mutation.
-    // Enforce BGRA8888 with ALPHA_ENABLE (BIT 8, 0x000237ff) even if UEFI VIG0 started in BGRX.
-    const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcFormat) & ~(3u << 30);
-    const uint32_t livePat = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcUnpackPat);
-    const uint32_t liveOp  = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcOpMode);
-    const uint32_t liveCfg = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppFetchConfig) & ~(7u << 18);
-    st->bootBgraFmt = (liveFmt && ((liveFmt & 0x3ffffu) == 0x237ffu)) ? liveFmt : kDefaultLinearBgraFmt;
-    st->bootBgraPat = livePat ? livePat : kDefaultLinearBgraPat;
-    st->bootOpModeBase = liveOp & ~(kMdpOpBwcEn | kMdpOpFlipLr | kMdpOpFlipUd | kMdpOpSolidFill | kMdpOpPeOverride);
-    st->bootFetchCfg = liveCfg ? liveCfg : kDpuFetchCfgReset;
-    st->bootLmOpMode[0] = st->io.rdMdp(st->io.cookie, kLmBases[0] + kLmOpMode);
-    st->bootLmOpMode[1] = st->io.rdMdp(st->io.cookie, kLmBases[1] + kLmOpMode);
+    // Latch boot UEFI geometry & VIG0 linear defaults ONCE on first start() so a subsequent
+    // stop()->start() after YUV/LM0-only presents never corrupts bootBgraPat or srcSplit.
+    if (!st->bootCaptured) {
+        const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcFormat) & ~(3u << 30);
+        const uint32_t livePat = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcUnpackPat);
+        const uint32_t liveOp  = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppSrcOpMode);
+        const uint32_t liveCfg = st->io.rdMdp(st->io.cookie, kPipeBases[0] + kSsppFetchConfig) & ~(7u << 18);
+        st->bootBgraFmt = (liveFmt && ((liveFmt & 0x3ffffu) == 0x237ffu)) ? liveFmt : kDefaultLinearBgraFmt;
+        st->bootBgraPat = livePat ? livePat : kDefaultLinearBgraPat;
+        st->bootOpModeBase = liveOp & ~(kMdpOpBwcEn | kMdpOpFlipLr | kMdpOpFlipUd | kMdpOpSolidFill | kMdpOpPeOverride);
+        st->bootFetchCfg = liveCfg ? liveCfg : kDpuFetchCfgReset;
+        st->bootLmOpMode[0] = st->io.rdMdp(st->io.cookie, kLmBases[0] + kLmOpMode);
+        st->bootLmOpMode[1] = st->io.rdMdp(st->io.cookie, kLmBases[1] + kLmOpMode);
+        const uint32_t vig1OutX = st->io.rdMdp(st->io.cookie, kPipeBases[1] + kSsppOutXy) & 0xffffu;
+        st->bootSrcSplit = ((st->bootLmOpMode[1] & (1u << 31)) != 0u) || (vig1OutX == width / 2u);
+        st->bootCaptured = true;
+    }
+    st->srcSplit = st->bootSrcSplit || ((st->bootLmOpMode[1] & (1u << 31)) != 0u);
 
-    // Initialize LM_BLEND0..2 (CTL stages 2..4) opaque once so no reset-zero stage poisons the mixer chain.
     for (unsigned s = 0; s < 2u; ++s) {
         const uint32_t lm = kLmBases[s];
         for (unsigned stage = 0; stage < 3u; ++stage) {
@@ -987,10 +2082,8 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         }
     }
 
-    // Apply verified SM8475 120 Hz RT QoS LUTs on all 8 pipes (VIG0..3 + DMA0..3).
     applySm8475AllPipesQos(*st);
 
-    // Configure global MDSS UBWC 4.0 decoder registers with readback verification & rollback.
     const uint32_t decVer  = st->io.rdMdss(st->io.cookie, kMdssUbwcDecHwVer);
     const uint32_t boot144 = st->io.rdMdss(st->io.cookie, kMdssUbwcStaticReg);
     const uint32_t boot150 = st->io.rdMdss(st->io.cookie, kMdssUbwcCtrl2Reg);
@@ -998,6 +2091,8 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
+    st->cscPipeMask = 0u;
+    st->cpPipeMask = 0u;
     st->ubwcDecVer = decVer;
     st->ubwcMdss144 = boot144;
     st->ubwcCtrl2 = boot150;
@@ -1005,8 +2100,8 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
     if ((decVer >> 24) == 0x40u) {
         const uint32_t target144 = encodeMainlineMdssUbwcStatic(kUbwcDefaultSwizzle, st->hbb, true, true);
-        const uint32_t target150 = 2u; // UBWC 4.0 tag
-        const uint32_t target154 = 1u; // UBWC prediction mode enabled
+        const uint32_t target150 = 2u;
+        const uint32_t target154 = 1u;
         if (boot144 == target144 && boot150 == target150 && boot154 == target154) {
             st->ubwcReady = true;
         } else {
@@ -1031,52 +2126,118 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         }
     }
 
+    bool wake = false;
     st->started = true;
-    st->blanked = false;
     st->hasLayout = false;
-    st->pendingFlushMask = 0u;
-    (void)st->busy.clearAll();
+    st->hasAppliedBg = false;
+    if (st->stopNeedsBlank) {
+        // R3-02: Prior stop could not blank mixers while DISP_CC clocks were gated;
+        // preserve usedPipeMask and live scanout-busy keys so the first post-wake present()
+        // cleans up stale pipes and retires busy buffers cleanly after latch.
+        st->stopNeedsBlank = false;
+        st->stopPendingClear = false;
+        __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+    }
+    if (st->stopPendingClear || st->pendingFlushMask || st->blankPendingClear) {
+        if (flushLatchedLocked(*st)) {
+            completeLatchedCommitLocked(*st, wake);
+            st->usedPipeMask = 0u;
+        }
+    } else if (!st->usedPipeMask) {
+        st->pendingFlushMask = 0u;
+        st->video = {};
+    }
+    st->blanked = st->blankPendingClear || st->stopPendingClear;
     (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
+    mmio.release();
     yudiDpu81SyncDiag();
     hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
 
 #ifndef YUDI_DPU81_HOST_TEST
-    IOLog("[YUDI-DPU81] start %ux%u@%uHz dec=0x%x m144=0x%x->0x%x c2=%u->%u pr=%u->%u hbb=%u ubwc_rdy=%u lm_op=(0x%x,0x%x)\n",
-          st->width, st->height, st->refreshHz, decVer,
+    IOLog("[YUDI-DPU81] start %ux%u@%uHz srcSplit=%u dec=0x%x m144=0x%x->0x%x c2=%u->%u pr=%u->%u hbb=%u ubwc_rdy=%u\n",
+          st->width, st->height, st->refreshHz, st->srcSplit ? 1u : 0u, decVer,
           boot144, st->ubwcMdss144, boot150, st->ubwcCtrl2, boot154, st->ubwcPred,
-          st->hbb, st->ubwcReady ? 1u : 0u, st->bootLmOpMode[0], st->bootLmOpMode[1]);
+          st->hbb, st->ubwcReady ? 1u : 0u);
 #endif
     return true;
 }
 
 void dpu81Stop(void *ctx) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st) return;
+    bool wake = false;
     hwLock();
+    const uint64_t myEpoch = ++st->lifecycleEpoch;
     st->started = false;
-    st->blanked = false;
+    st->blanked = true;
     st->hasLayout = false;
+    st->hasAppliedBg = false;
     st->ubwcReady = false;
-    st->ubwcPipeMask = 0u;
-    st->pendingFlushMask = 0u;
-    const bool wake = st->busy.clearAll();
-#ifndef YUDI_DPU81_HOST_TEST
-    if (st->io.cookie == &gKernelMmio) {
-        gKernelMmio.unmapAll();
-        st->io = {};
+
+    bool latched = false;
+    bool blankedNow = false;
+    {
+        DpuMmioGuard mmio;
+        if (mmio.entered() && st->io.wrMdp) {
+            uint32_t extraFlush = 0u;
+            cleanupRemovedPipes(*st, 0u, extraFlush);
+            FramePlan empty{};
+            programMixersAndCtl0(*st, empty, 0xff000000u, true, extraFlush, false);
+            st->stopNeedsBlank = false;
+            blankedNow = true;
+            latched = flushLatchedLocked(*st);
+        } else {
+            st->stopNeedsBlank = true;
+            ++st->mmioGuardDrops;
+        }
     }
-#endif
+
+    // Bounded <= 50 ms monotonic wait dropping hwLock & DpuMmioGuard across sleeps.
+    const uint64_t startAbs = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0u;
+    const uint64_t budgetAbs = st->io.nsToAbs ? st->io.nsToAbs(st->io.cookie, kStopBudgetNs) : 50u;
+    for (unsigned step = 0; blankedNow && !latched && step < 50u && st->lifecycleEpoch == myEpoch; ++step) {
+        if (st->io.nowAbs && (st->io.nowAbs(st->io.cookie) - startAbs) >= budgetAbs) break;
+        if (!st->io.sleepMs) break;
+        const auto cookie = st->io.cookie;
+        const auto sleepFn = st->io.sleepMs;
+        hwUnlock();
+        sleepFn(cookie, 1u);
+        hwLock();
+        if (st->lifecycleEpoch != myEpoch) break;
+        DpuMmioGuard pollMmio;
+        if (!pollMmio.entered()) {
+            ++st->mmioGuardDrops;
+            break;
+        }
+        latched = flushLatchedLocked(*st);
+    }
+
+    if (latched && st->lifecycleEpoch == myEpoch) {
+        completeLatchedCommitLocked(*st, wake);
+        st->usedPipeMask = 0u;
+        st->stopPendingClear = false;
+        st->blankPendingClear = false;
+        __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+        if (st->busy.clearAll()) wake = true;
+    } else if (st->lifecycleEpoch == myEpoch) {
+        // S5-03: retain shown scanout-busy protection until hardware latches detach;
+        // drop only preparing reservations now.
+        if (st->busy.arm(nullptr, 0u)) wake = true;
+        st->stopPendingClear = true;
+        __atomic_store_n(&gDeferredStopEpochAtom, myEpoch, __ATOMIC_RELEASE);
+        if (st->io.scheduleDeferredStop) {
+            st->io.scheduleDeferredStop(st->io.cookie, myEpoch, 16u);
+        }
+    }
+
     yudiDpu81SyncDiag();
     hwUnlock();
-#ifndef YUDI_DPU81_HOST_TEST
-    if (wake && &native_dpu_scanout_released) native_dpu_scanout_released();
-#else
-    (void)wake;
-#endif
+    if (wake) notifyGpuScanoutReleased();
 }
 
 bool dpu81CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
-    auto *st = static_cast<const Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<const BackendState *>(ctx) : gState;
     if (!st || !st->started) return false;
     FramePlan plan{};
     return planLayers(*st, layers, layerCount, plan);
@@ -1084,22 +2245,71 @@ bool dpu81CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t la
 
 bool dpu81PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
                                 uint32_t backgroundArgb, bool fastFlip, uint64_t *outLatchHint) {
-    auto *st = static_cast<Dpu81State *>(ctx);
-    if (!st || !st->started) return false;
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
+    if (!st || layerCount > native_dpu::kMaxLayers || (layerCount && !layers)) return false;
 
+    bool wake = false;
     hwLock();
-    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount, backgroundArgb);
-    const bool reusePlan = fastFlip && st->hasLayout && st->lastLayout.matches(nextLayout) && st->lastPlan.count > 0u;
+    if (!st->started) { hwUnlock(); return false; }
 
-    // Collect active surface keys for armed scanout-busy tracking (v404 scope):
-    // ONLY block GPU writes on scaled layers or UBWC companion descriptors (first != anchorPa);
-    // never block WindowServer's in-place linear desktop or unscaled cursor surfaces.
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        ++st->mmioGuardDrops;
+        yudiDpu81SyncDiag();
+        hwUnlock();
+        return false;
+    }
+
+    // Refuse overwriting an unlatched staged or video flush until hardware latches.
+    if (st->pendingFlushMask || st->video.pending || st->stopPendingClear || st->blankPendingClear) {
+        if (!flushLatchedLocked(*st)) {
+            mmio.release();
+            hwUnlock();
+            return false;
+        }
+        completeLatchedCommitLocked(*st, wake);
+    }
+
+    const native_dpu::FetchLayout fl = native_dpu::FetchLayout::fromLayers(layers, layerCount, backgroundArgb);
+    const bool mayReuse = fastFlip && st->hasLayout && !st->blanked && layerCount > 0u;
+    const bool reusePlan = mayReuse && fl.matches(st->lastLayout) && st->lastPlan.count > 0u;
+
+    FramePlan plan{};
+    if (reusePlan) {
+        // Still revalidate backing geometry/bounds on reused layouts.
+        for (uint32_t l = 0; l < layerCount; ++l) {
+            if (layers[l].active && !validateLayer(*st, layers[l])) {
+                mmio.release();
+                hwUnlock();
+                if (wake) notifyGpuScanoutReleased();
+                return false;
+            }
+        }
+        plan = st->lastPlan;
+    } else if (!planLayers(*st, layers, layerCount, plan)) {
+        mmio.release();
+        hwUnlock();
+        if (wake) notifyGpuScanoutReleased();
+        return false;
+    }
+
+    CursorMotion move{};
+    uint32_t videoMoves = 0u, videoCrops = 0u;
+    if (mayReuse && !reusePlan && plan.count > 0u) {
+        move = cursorPositionUpdate(*st, layers, fl, plan);
+        if (!move.valid()) videoMoves = videoPositionUpdate(*st, layers, fl, plan, videoCrops);
+    }
+
     native_dpu::SurfaceKey busyKeys[native_dpu::kMaxLayers]{};
     uint32_t busyKeyCount = 0u;
     bool anyUbwc = false;
-    for (uint32_t i = 0; i < layerCount && i < native_dpu::kMaxLayers; ++i) {
-        if (!layers || !layers[i].active) continue;
+    bool nextVideo = false;
+    for (uint32_t i = 0; i < layerCount; ++i) {
+        if (!layers[i].active) continue;
+        st->lastSurface[i] = layers[i].surface;
+        st->lastMrEligible[i] = layers[i].mrEligible;
         if (layers[i].ubwc.active) anyUbwc = true;
+        if (layers[i].video.enabled()) nextVideo = true;
         const bool hasCompanion = layers[i].surface.anchorPa != 0u &&
                                   layers[i].surface.first != 0u &&
                                   layers[i].surface.first != layers[i].surface.anchorPa;
@@ -1110,42 +2320,65 @@ bool dpu81PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers, 
         }
     }
 
-    if (reusePlan) {
-        st->busy.arm(busyKeys, busyKeyCount);
+    if (st->busy.arm(busyKeys, busyKeyCount)) wake = true;
+    st->blankPendingClear = false;
+    st->io.barrier(st->io.cookie);
+
+    if (plan.count > 0u && (reusePlan || move.valid() || videoMoves)) {
         uint32_t flushMask = 0u;
-        for (unsigned i = 0; i < st->lastPlan.count; ++i) {
-            const auto &a = st->lastPlan.items[i];
-            programPipeAddressOnly(*st, a, layers[a.layer]);
-            flushMask |= pipeCtlFlushBit(a.pipe);
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto &a = plan.items[i];
+            const bool addressFlip = reusePlan || videoMoves || (move.desktopFlip && a.layer == 0u);
+            const bool recrop = (videoCrops & (1u << a.layer)) != 0u;
+            if (recrop && layers[a.layer].video.enabled()) {
+                programPipeFull(*st, a, layers[a.layer], true);
+                flushMask |= pipeCtlFlushBit(a.pipe);
+                continue;
+            }
+            if (addressFlip) {
+                programPipeAddressOnly(*st, a, layers[a.layer]);
+            }
+            if (move.layer == a.layer || (videoMoves & (1u << a.layer))) {
+                if (move.splitCrop || recrop) programCursorCrop(*st, a, layers[a.layer].geom);
+                programPipePosition(*st, a);
+            }
+            if (addressFlip || move.layer == a.layer || (videoMoves & (1u << a.layer))) {
+                flushMask |= pipeCtlFlushBit(a.pipe);
+            }
         }
         st->io.barrier(st->io.cookie);
         st->io.wrMdp(st->io.cookie, kCtl0Base + kCtlFlush, flushMask);
         st->io.barrier(st->io.cookie);
-        st->pendingFlushMask |= flushMask;
-        st->blanked = false;
+        st->pendingFlushMask = flushMask;
+        armVideoLocked(*st, nextVideo);
         ++st->fastFlips;
-    } else {
-        FramePlan plan{};
-        if (!planLayers(*st, layers, layerCount, plan)) {
-            hwUnlock();
-            return false;
+        if (move.valid()) {
+            ++st->cursorFast;
+            if (move.desktopFlip) ++st->sharedCursorDesktop;
+        } else if (videoMoves) {
+            ++st->videoMotionReuse;
         }
-        st->busy.arm(busyKeys, busyKeyCount);
+    } else {
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, plan.pipeMask, extraFlush);
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
-            programPipeFull(*st, a, layers[a.layer]);
+            programPipeFull(*st, a, layers[a.layer], false);
         }
-        programMixersAndCtl0(*st, plan, backgroundArgb, plan.activeLayerCount == 0u);
-        st->lastPlan = plan;
-        st->lastLayout = nextLayout;
-        st->hasLayout = (plan.activeLayerCount > 0u);
-        st->blanked = (plan.activeLayerCount == 0u);
+        programMixersAndCtl0(*st, plan, backgroundArgb, false, extraFlush, nextVideo);
+        st->usedPipeMask = plan.pipeMask;
         ++st->fullPrograms;
     }
 
-    // Observe & W1C-clear per-pipe UBWC error status on active pipes.
-    for (unsigned i = 0; i < st->lastPlan.count; ++i) {
-        const uint32_t base = kPipeBases[st->lastPlan.items[i].pipe];
+    if (!reusePlan) {
+        st->lastPlan = plan;
+        st->lastLayout = fl;
+        st->hasLayout = (plan.activeLayerCount > 0u);
+    }
+    st->blanked = false;
+
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const uint32_t base = kPipeBases[plan.items[i].pipe];
         const uint32_t err = st->io.rdMdp(st->io.cookie, base + kSsppUbwcErrorStatus);
         if (err) {
             ++st->ubwcErrorEvents;
@@ -1155,14 +2388,18 @@ bool dpu81PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers, 
     }
 
     if (anyUbwc) ++st->ubwcFlips;
-    if (st->lastPlan.activeLayerCount >= 2u) ++st->multiLayerFlips;
+    if (nextVideo) ++st->videoFrames;
+    if (plan.underlay) ++st->underlayFrames;
+    if (plan.activeLayerCount >= 2u) ++st->multiLayerFlips;
     ++st->presents;
     if (st->pccDirty && !st->blanked) {
         (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
     }
     if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
+    mmio.release();
     yudiDpu81SyncDiag();
     hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
     return true;
 }
 
@@ -1172,62 +2409,89 @@ bool dpu81Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layer
 }
 
 bool dpu81Blank(void *ctx, bool blankOn) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st || !st->started) return false;
-    hwLock();
     bool wake = false;
+    hwLock();
+    if (!st->started) { hwUnlock(); return false; }
+
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        ++st->mmioGuardDrops;
+        yudiDpu81SyncDiag();
+        hwUnlock();
+        return false;
+    }
+
     if (blankOn) {
+        if (st->pendingFlushMask || st->video.pending || st->blankPendingClear) {
+            if (!flushLatchedLocked(*st)) {
+                mmio.release();
+                hwUnlock();
+                return false;
+            }
+            completeLatchedCommitLocked(*st, wake);
+        }
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, 0u, extraFlush);
         FramePlan empty{};
-        programMixersAndCtl0(*st, empty, 0xff000000u, true);
+        programMixersAndCtl0(*st, empty, 0xff000000u, true, extraFlush, false);
+        st->usedPipeMask = 0u;
         st->lastPlan = empty;
         st->hasLayout = false;
         st->blanked = true;
-        wake = st->busy.clearAll();
+        // S5-03: retain shown scanout-busy protection until CTL_FLUSH clears.
+        if (st->busy.arm(nullptr, 0u)) wake = true;
+        st->blankPendingClear = true;
+        if (flushLatchedLocked(*st)) {
+            completeLatchedCommitLocked(*st, wake);
+        }
     } else {
         st->hasLayout = false;
         st->blanked = false;
         st->pccDirty = true;
         (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/true);
     }
+    mmio.release();
     yudiDpu81SyncDiag();
     hwUnlock();
-#ifndef YUDI_DPU81_HOST_TEST
-    if (wake && &native_dpu_scanout_released) native_dpu_scanout_released();
-#else
-    (void)wake;
-#endif
+    if (wake) notifyGpuScanoutReleased();
     return true;
 }
 
 bool dpu81PollLatched(void *ctx, uint64_t *outConfirmAbs) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st || !st->started) return false;
+    bool wake = false;
     hwLock();
-    const uint32_t pending = st->io.rdMdp(st->io.cookie, kCtl0Base + kCtlFlush);
-    if ((pending & st->pendingFlushMask) != 0u) {
+    if (!st->started) { hwUnlock(); return false; }
+    if (!st->pendingFlushMask && !st->video.pending && !st->stopPendingClear && !st->blankPendingClear) {
         hwUnlock();
         return false;
     }
-
-    const bool hadPending = (st->pendingFlushMask != 0u);
-    if (hadPending) {
-        st->pendingFlushMask = 0u;
-        ++st->latches;
+    DpuMmioGuard mmio;
+    if (!mmio.entered()) {
+        ++st->mmioGuardDrops;
+        yudiDpu81SyncDiag();
+        hwUnlock();
+        return false;
     }
-    const bool wake = hadPending ? st->busy.promoteArmedToShown() : false;
+    if (!flushLatchedLocked(*st)) {
+        mmio.release();
+        hwUnlock();
+        return false;
+    }
+    completeLatchedCommitLocked(*st, wake);
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
+    mmio.release();
     yudiDpu81SyncDiag();
     hwUnlock();
-#ifndef YUDI_DPU81_HOST_TEST
-    if (wake && &native_dpu_scanout_released) native_dpu_scanout_released();
-#else
-    (void)wake;
-#endif
+    if (wake) notifyGpuScanoutReleased();
     return true;
 }
 
 bool dpu81ScanoutBusy(void *ctx, uint64_t surfaceKey) {
-    auto *st = static_cast<const Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<const BackendState *>(ctx) : gState;
     return st ? st->busy.isBusy(surfaceKey) : false;
 }
 
@@ -1236,7 +2500,7 @@ void dpu81ScanoutReleased(void *ctx) {
 }
 
 uint32_t dpu81ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st) return 0u;
     hwLock();
     const uint32_t n = st->busy.copyActive(outKeys, maxKeys);
@@ -1245,7 +2509,7 @@ uint32_t dpu81ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint
 }
 
 bool dpu81SetRefreshRate(void *ctx, uint32_t hz) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st || !st->started) return false;
     if (hz != 60u && hz != 90u && hz != 120u) return false;
     st->refreshHz = hz;
@@ -1253,111 +2517,145 @@ bool dpu81SetRefreshRate(void *ctx, uint32_t hz) {
 }
 
 uint32_t dpu81GetRefreshRate(void *ctx) {
-    auto *st = static_cast<const Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<const BackendState *>(ctx) : gState;
     return st ? st->refreshHz : kYudiDefaultHz;
 }
 
-uint32_t dpu81FrameCounter(void *ctx) {
-    auto *st = static_cast<const Dpu81State *>(ctx);
+uint64_t dpu81FrameCounters(void *ctx) {
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st || !st->started || st->blanked || !st->io.rdMdp) return 0u;
-    const uint32_t en1 = st->io.rdMdp(st->io.cookie, kIntf1Base + kIntfTimingEn);
-    const uint32_t en2 = st->io.rdMdp(st->io.cookie, kIntf2Base + kIntfTimingEn);
-    if (((en1 & 1u) == 0u) || ((en2 & 1u) == 0u)) return 0u;
-    const uint32_t fc1 = st->io.rdMdp(st->io.cookie, kIntf1Base + kIntfFrameCount);
-    const uint32_t fc2 = st->io.rdMdp(st->io.cookie, kIntf2Base + kIntfFrameCount);
-    if (!fc1 || !fc2) return 0u;
+    hwLock();
+    uint64_t pair = 0u;
+    if (st->started && !st->blanked) {
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            pair = readFramePairLocked(*st);
+            if (pair) ++st->wakeFrames;
+        } else {
+            ++st->mmioGuardDrops;
+        }
+    }
+    yudiDpu81SyncDiag();
+    hwUnlock();
+    return pair;
+}
+
+uint32_t dpu81FrameCounter(void *ctx) {
+    const uint64_t pair = dpu81FrameCounters(ctx);
+    if (!pair) return 0u;
+    const uint32_t fc1 = uint32_t(pair);
+    const uint32_t fc2 = uint32_t(pair >> 32);
     return (int32_t(fc2 - fc1) >= 0) ? fc1 : fc2;
 }
 
 void dpu81ReserveScanout(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count) {
-    auto *st = static_cast<Dpu81State *>(ctx);
+    auto *st = ctx ? static_cast<BackendState *>(ctx) : gState;
     if (!st) return;
     hwLock();
-    st->busy.setPreparing(keys, count);
+    const bool wake = st->busy.setPreparing(keys, count);
     hwUnlock();
+    if (wake) notifyGpuScanoutReleased();
 }
 
-const NativeDpuBackendOps gYudiDpu81Ops = {
+NativeDpuBackendOps gYudiDpu81Ops = {
     native_dpu::kBackendAbiVersionV2,
     sizeof(NativeDpuBackendOps),
     native_dpu::kCapMultiLayer |
+        native_dpu::kCapDefaultMultiLayer |
+        native_dpu::kCapQseed4 |
+        native_dpu::kCapYuvNv12P010 |
+        native_dpu::kCap10BitL10r |
         native_dpu::kCapUbwcDirect |
         native_dpu::kCapUbwcCompanion |
         native_dpu::kCapFastFlip |
-        native_dpu::kCapDynamicRefresh,
+        native_dpu::kCapDynamicRefresh |
+        native_dpu::kCapCursorPosition |
+        native_dpu::kCapOpaqueRgbBase |
+        native_dpu::kCapWakeCounters |
+        native_dpu::kCapDedicatedCursor |
+        native_dpu::kCapVideoCpuStore,
     "sm8475-dpu81-yudi",
-    &gDpu81,
+    nullptr, // bound to heap-allocated BackendState on probe/ops lookup
     dpu81Start,
     dpu81Stop,
     dpu81CanScanout,
     dpu81Present,
     dpu81Blank,
     dpu81PollLatched,
-    nullptr, // delegate per-surface producer fences to NativeLegacyDisplay OPT-E1 path
+    nullptr,
     dpu81ScanoutBusy,
     dpu81ScanoutReleased,
     dpu81ActiveScanoutKeys,
     dpu81SetRefreshRate,
     dpu81GetRefreshRate,
     nullptr,
-    // ABI v2 tail fields
     dpu81PresentWithBackground,
     dpu81FrameCounter,
     dpu81ReserveScanout,
-    native_dpu::kDefaultSlotMaskMultiDpSafe, // slots 0..3 & 8..11 (8 slots, DP-safe)
-    1u,                                      // default 1 layer on macOS 27.3 (avoids CursorPlane=1 Swap Queue deadlock & unlocks gopDirectPipeline; dpu-layers=4 opts in)
+    native_dpu::kDefaultSlotMaskMultiDpSafe,
+    native_dpu::kMaxLayers,
 };
 
 } // namespace
 
 extern "C" {
 
-// [0] registered (1=yes, 0=off, <0=fail), [1] presents, [2] fastFlips, [3] fullPrograms,
-// [4] latches, [5] hbb, [6] ubwcErrorEvents, [7] multiLayerFlips
-volatile int32_t yudi_dpu81_stats[8];
+// [0] registered, [1] presents, [2] fastFlips, [3] fullPrograms, [4] latches,
+// [5] hbb, [6] ubwcErrorEvents, [7] multiLayerFlips, [8] reserved,
+// [9] cursorFast, [10] sharedCursorDesktop, [11] videoFrames, [12] videoMotionReuse,
+// [13] wakeFrames, [14] mmioGuardDrops, [15] underlayFrames
+volatile int32_t yudi_dpu81_stats[16];
 // [0] ready, [1] decVer, [2] mdss144, [3] ctrl2, [4] pred,
 // [5] ubwcFlips, [6] uerrEvents, [7] lastErr, [8] regEntries, [9] hbb
 volatile uint32_t yudi_dpu81_ubwc_diag[10];
 // [0] mode, [1] applies, [2] fails, [3] broken, [4] enMask, [5] correctionQ16,
 // [6] fnMask, [7..15] last DSPP0 readback words +0x10..+0x30
 volatile uint32_t yudi_dpu81_pcc_diag[16];
-// Shared with hw.unixnu_dpu_ubwc_scanout sysctl in BootDiagExport.c (0=off, 1=apps, 2=all)
 volatile int32_t native_dpu9_ubwc_mode = 0;
 
 void yudiDpu81SyncDiag(void) {
-    yudi_dpu81_stats[1] = int32_t(gDpu81.presents);
-    yudi_dpu81_stats[2] = int32_t(gDpu81.fastFlips);
-    yudi_dpu81_stats[3] = int32_t(gDpu81.fullPrograms);
-    yudi_dpu81_stats[4] = int32_t(gDpu81.latches);
-    yudi_dpu81_stats[5] = int32_t(gDpu81.hbb);
-    yudi_dpu81_stats[6] = int32_t(gDpu81.ubwcErrorEvents);
-    yudi_dpu81_stats[7] = int32_t(gDpu81.multiLayerFlips);
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st) return;
+    yudi_dpu81_stats[1]  = int32_t(st->presents);
+    yudi_dpu81_stats[2]  = int32_t(st->fastFlips);
+    yudi_dpu81_stats[3]  = int32_t(st->fullPrograms);
+    yudi_dpu81_stats[4]  = int32_t(st->latches);
+    yudi_dpu81_stats[5]  = int32_t(st->hbb);
+    yudi_dpu81_stats[6]  = int32_t(st->ubwcErrorEvents);
+    yudi_dpu81_stats[7]  = int32_t(st->multiLayerFlips);
+    yudi_dpu81_stats[9]  = int32_t(st->cursorFast);
+    yudi_dpu81_stats[10] = int32_t(st->sharedCursorDesktop);
+    yudi_dpu81_stats[11] = int32_t(st->videoFrames);
+    yudi_dpu81_stats[12] = int32_t(st->videoMotionReuse);
+    yudi_dpu81_stats[13] = int32_t(st->wakeFrames);
+    yudi_dpu81_stats[14] = int32_t(st->mmioGuardDrops);
+    yudi_dpu81_stats[15] = int32_t(st->underlayFrames);
 
-    yudi_dpu81_ubwc_diag[0] = gDpu81.ubwcReady ? 1u : 0u;
-    yudi_dpu81_ubwc_diag[1] = gDpu81.ubwcDecVer;
-    yudi_dpu81_ubwc_diag[2] = gDpu81.ubwcMdss144;
-    yudi_dpu81_ubwc_diag[3] = gDpu81.ubwcCtrl2;
-    yudi_dpu81_ubwc_diag[4] = gDpu81.ubwcPred;
-    yudi_dpu81_ubwc_diag[5] = gDpu81.ubwcFlips;
-    yudi_dpu81_ubwc_diag[6] = gDpu81.ubwcErrorEvents;
-    yudi_dpu81_ubwc_diag[7] = gDpu81.ubwcLastErrMask;
-    yudi_dpu81_ubwc_diag[8] = __atomic_load_n(&gUbwcEntryCount, __ATOMIC_RELAXED);
-    yudi_dpu81_ubwc_diag[9] = gDpu81.hbb;
+    yudi_dpu81_ubwc_diag[0] = st->ubwcReady ? 1u : 0u;
+    yudi_dpu81_ubwc_diag[1] = st->ubwcDecVer;
+    yudi_dpu81_ubwc_diag[2] = st->ubwcMdss144;
+    yudi_dpu81_ubwc_diag[3] = st->ubwcCtrl2;
+    yudi_dpu81_ubwc_diag[4] = st->ubwcPred;
+    yudi_dpu81_ubwc_diag[5] = st->ubwcFlips;
+    yudi_dpu81_ubwc_diag[6] = st->ubwcErrorEvents;
+    yudi_dpu81_ubwc_diag[7] = st->ubwcLastErrMask;
+    yudi_dpu81_ubwc_diag[8] = __atomic_load_n(&st->ubwcEntryCount, __ATOMIC_RELAXED);
+    yudi_dpu81_ubwc_diag[9] = st->hbb;
 
     uint32_t enMask = 0u;
     for (unsigned d = 0; d < yudi_pcc::kDsppCount; ++d) {
-        if (((gDpu81.lastPcc.dspps >> d) & 1u) && gDpu81.lastPcc.dspp[d].enabled) {
+        if (((st->lastPcc.dspps >> d) & 1u) && st->lastPcc.dspp[d].enabled) {
             enMask |= (1u << d);
         }
     }
-    yudi_dpu81_pcc_diag[0] = gDpu81.pccMode;
-    yudi_dpu81_pcc_diag[1] = gDpu81.pccApplies;
-    yudi_dpu81_pcc_diag[2] = gDpu81.pccFailCount;
-    yudi_dpu81_pcc_diag[3] = gDpu81.pccBroken ? 1u : 0u;
+    yudi_dpu81_pcc_diag[0] = st->pccMode;
+    yudi_dpu81_pcc_diag[1] = st->pccApplies;
+    yudi_dpu81_pcc_diag[2] = st->pccFailCount;
+    yudi_dpu81_pcc_diag[3] = st->pccBroken ? 1u : 0u;
     yudi_dpu81_pcc_diag[4] = enMask;
-    yudi_dpu81_pcc_diag[5] = gDpu81.nightShift.correction();
-    yudi_dpu81_pcc_diag[6] = gDpu81.pccState.functions();
-    for (unsigned k = 0; k < 9u; ++k) yudi_dpu81_pcc_diag[7u + k] = gDpu81.pccReadback[k];
+    yudi_dpu81_pcc_diag[5] = st->nightShift.correction();
+    yudi_dpu81_pcc_diag[6] = st->pccState.functions();
+    for (unsigned k = 0; k < 9u; ++k) yudi_dpu81_pcc_diag[7u + k] = st->pccReadback[k];
 }
 
 int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) {
@@ -1365,12 +2663,14 @@ int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) {
     constexpr int kBadArg = -536870206;
     constexpr int kUnsup = -536870201;
     if (!raw) return kBadArg;
+    auto *st = ensureState();
+    if (!st) return kUnsup;
     hwLock();
-    if (gDpu81.pccMode == 0u || gDpu81.pccBroken) {
+    if (st->pccMode == 0u || st->pccBroken) {
         hwUnlock();
         return kUnsup;
     }
-    const auto res = gDpu81.nightShift.setMatrix(raw);
+    const auto res = st->nightShift.setMatrix(raw);
     if (res == yudi_pcc::NightShift::Input::invalid) {
         hwUnlock();
         return kBadArg;
@@ -1379,8 +2679,15 @@ int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) {
         hwUnlock();
         return kOk;
     }
-    gDpu81.pccDirty = true;
-    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    st->pccDirty = true;
+    {
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/false);
+        } else {
+            ++st->mmioGuardDrops;
+        }
+    }
     yudiDpu81SyncDiag();
     hwUnlock();
     return kOk;
@@ -1389,14 +2696,23 @@ int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) {
 int yudi_dpu81_set_brightness_correction(uint32_t scale_q16) {
     constexpr int kOk = 0;
     constexpr int kUnsup = -536870201;
+    auto *st = ensureState();
+    if (!st) return kUnsup;
     hwLock();
-    if (gDpu81.pccMode == 0u || gDpu81.pccBroken) {
+    if (st->pccMode == 0u || st->pccBroken) {
         hwUnlock();
         return kUnsup;
     }
-    gDpu81.nightShift.setCorrection(scale_q16);
-    gDpu81.pccDirty = true;
-    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    st->nightShift.setCorrection(scale_q16);
+    st->pccDirty = true;
+    {
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/false);
+        } else {
+            ++st->mmioGuardDrops;
+        }
+    }
     yudiDpu81SyncDiag();
     hwUnlock();
     return kOk;
@@ -1406,8 +2722,10 @@ int yudi_dpu81_set_swap_color_matrix(const void *matrix_abi2, uint32_t function,
     constexpr int kOk = 0;
     constexpr int kBadArg = -536870206;
     constexpr int kUnsup = -536870201;
+    auto *st = ensureState();
+    if (!st) return kUnsup;
     hwLock();
-    const bool hasPcc = (gDpu81.pccMode >= 1u && !gDpu81.pccBroken);
+    const bool hasPcc = (st->pccMode >= 1u && !st->pccBroken);
     uint64_t raw[9] = {};
     const auto action = yudi_pcc::planSwapColorMatrix(
         matrix_abi2, /*hasOffsets=*/true, hasPcc, function, arg, raw);
@@ -1428,9 +2746,16 @@ int yudi_dpu81_set_swap_color_matrix(const void *matrix_abi2, uint32_t function,
         hwUnlock();
         return kBadArg;
     }
-    gDpu81.pccState.setMatrix(function, decoded.m);
-    gDpu81.pccDirty = true;
-    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    st->pccState.setMatrix(function, decoded.m);
+    st->pccDirty = true;
+    {
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/false);
+        } else {
+            ++st->mmioGuardDrops;
+        }
+    }
     yudiDpu81SyncDiag();
     hwUnlock();
     return kOk;
@@ -1440,8 +2765,10 @@ int yudi_dpu81_set_gamma_table(const void *table, uint32_t byte_len) {
     constexpr int kOk = 0;
     constexpr int kBadArg = -536870206;
     constexpr int kUnsup = -536870201;
+    auto *st = ensureState();
+    if (!st) return kUnsup;
     hwLock();
-    if (gDpu81.pccMode < 2u || gDpu81.pccBroken) {
+    if (st->pccMode < 2u || st->pccBroken) {
         hwUnlock();
         return kUnsup;
     }
@@ -1455,16 +2782,41 @@ int yudi_dpu81_set_gamma_table(const void *table, uint32_t byte_len) {
         hwUnlock();
         return kUnsup;
     }
-    gDpu81.pccState.setGamma(fit.m);
-    gDpu81.pccDirty = true;
-    (void)dpu81ApplyPccLocked(gDpu81, /*forceReplay=*/false);
+    st->pccState.setGamma(fit.m);
+    st->pccDirty = true;
+    {
+        DpuMmioGuard mmio;
+        if (mmio.entered()) {
+            (void)dpu81ApplyPccLocked(*st, /*forceReplay=*/false);
+        } else {
+            ++st->mmioGuardDrops;
+        }
+    }
     yudiDpu81SyncDiag();
     hwUnlock();
     return kOk;
 }
 
+uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops) {
+    return ops == &gYudiDpu81Ops ? dpu81FrameCounters(ops->context) : 0ull;
+}
+
+void sheng_dpu9_kick_deferred_stop(void) {
+    const uint64_t ep = __atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE);
+    if (ep == 0u) return;
+    __atomic_add_fetch(&gDeferredStopKickSeq, 1u, __ATOMIC_RELEASE);
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st) return;
+#ifndef YUDI_DPU81_HOST_TEST
+    kScheduleDeferredStop(st, ep, 0u);
+#else
+    if (st->io.scheduleDeferredStop) st->io.scheduleDeferredStop(st->io.cookie, ep, 0u);
+#endif
+}
+
 bool native_dpu_ubwc_ready(void) {
-    return __atomic_load_n(&gDpu81.ubwcReady, __ATOMIC_ACQUIRE);
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st ? __atomic_load_n(&st->ubwcReady, __ATOMIC_ACQUIRE) : false;
 }
 
 bool native_adreno_dpu_ubwc_ready(void) {
@@ -1472,15 +2824,17 @@ bool native_adreno_dpu_ubwc_ready(void) {
 }
 
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
-    if (slot < kScanoutMaxSlots) {
-        __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+    auto *st = ensureState();
+    if (st && slot < kScanoutMaxSlots) {
+        __atomic_store_n(&st->scanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
     }
 }
 
 bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) {
-    if (!first_pa) return false;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !first_pa) return false;
     for (unsigned i = 0; i < kScanoutMaxSlots; ++i) {
-        if (__atomic_load_n(&gScanoutSlotPa[i], __ATOMIC_ACQUIRE) == first_pa) return true;
+        if (__atomic_load_n(&st->scanoutSlotPa[i], __ATOMIC_ACQUIRE) == first_pa) return true;
     }
     return false;
 }
@@ -1500,16 +2854,17 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
 }
 
 void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
-    if (!first_pa) return;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !first_pa) return;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return;
 #endif
     ubwcLock();
-    for (auto &e : gUbwcEntries) {
+    for (auto &e : st->ubwcEntries) {
         if (e.physical == first_pa && !e.compDesc && e.users) {
             if (!--e.users) {
                 e = {};
-                if (gUbwcEntryCount) --gUbwcEntryCount;
+                if (st->ubwcEntryCount) --st->ubwcEntryCount;
             }
             break;
         }
@@ -1519,16 +2874,17 @@ void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
 }
 
 void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
-    if (!companion_desc) return;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !companion_desc) return;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return;
 #endif
     bool found = false;
     ubwcLock();
-    for (auto &e : gUbwcEntries) {
+    for (auto &e : st->ubwcEntries) {
         if (e.compDesc == companion_desc) {
             e = {};
-            if (gUbwcEntryCount) --gUbwcEntryCount;
+            if (st->ubwcEntryCount) --st->ubwcEntryCount;
             found = true;
             break;
         }
@@ -1541,19 +2897,19 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
     yudiDpu81SyncDiag();
 }
 
-// Adreno740 PR #44 (UBW0): unpair any UBWC companion or direct entry anchored to anchor_pa.
 void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
-    if (!anchor_pa) return;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !anchor_pa) return;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return;
 #endif
     void *releasedComp = nullptr;
     ubwcLock();
-    for (auto &e : gUbwcEntries) {
+    for (auto &e : st->ubwcEntries) {
         if (e.physical == anchor_pa) {
             releasedComp = e.compDesc;
             e = {};
-            if (gUbwcEntryCount) --gUbwcEntryCount;
+            if (st->ubwcEntryCount) --st->ubwcEntryCount;
             break;
         }
     }
@@ -1568,14 +2924,15 @@ void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
 bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
                                    uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
                                    uint32_t *out_flag_pitch) {
-    if (!anchor_pa) return false;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !anchor_pa) return false;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return false;
 #endif
     bool found = false;
     uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
     ubwcLock();
-    for (const auto &e : gUbwcEntries) {
+    for (const auto &e : st->ubwcEntries) {
         if (e.physical == anchor_pa) {
             total = e.totalBytes;
             off = e.pixelOffset;
@@ -1604,7 +2961,8 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
                                       uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) {
 #endif
     if (out_comp) *out_comp = nullptr;
-    if (!anchor_pa) return false;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !anchor_pa) return false;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return false;
 #endif
@@ -1612,7 +2970,7 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     void *comp = nullptr;
     uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
     ubwcLock();
-    for (const auto &e : gUbwcEntries) {
+    for (const auto &e : st->ubwcEntries) {
         if (e.physical == anchor_pa) {
             comp = e.compDesc;
             total = e.totalBytes;
@@ -1656,14 +3014,15 @@ bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescrip
 #else
 bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
 #endif
-    if (!anchor_pa) return !cur_active;
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !anchor_pa) return !cur_active;
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) return !cur_active;
 #endif
     bool found = false;
     const void *cur = nullptr;
     ubwcLock();
-    for (const auto &e : gUbwcEntries) {
+    for (const auto &e : st->ubwcEntries) {
         if (e.physical == anchor_pa) {
             found = true;
             cur = e.compDesc;
@@ -1678,24 +3037,30 @@ void sheng_dpu9_backend_probe(void) {
 #ifndef YUDI_DPU81_HOST_TEST
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     if (!gHwLock) gHwLock = IOLockAlloc();
+    auto *st = ensureState();
+    if (!st) {
+        yudi_dpu81_stats[0] = -3;
+        return;
+    }
+    gYudiDpu81Ops.context = st;
 
     unsigned pccMode = 1u;
     if (PE_parse_boot_argn("dpu-pcc", &pccMode, sizeof(pccMode))) {
-        gDpu81.pccMode = (pccMode <= 2u) ? pccMode : 1u;
+        st->pccMode = (pccMode <= 2u) ? pccMode : 1u;
     } else {
-        gDpu81.pccMode = 1u;
+        st->pccMode = 1u;
     }
     unsigned pccEncode = 1u;
     if (PE_parse_boot_argn("dpu-pcc-encode", &pccEncode, sizeof(pccEncode))) {
-        gDpu81.pccEncode = (pccEncode != 0u);
+        st->pccEncode = (pccEncode != 0u);
     } else {
-        gDpu81.pccEncode = true;
+        st->pccEncode = true;
     }
     unsigned pccNeg = 1u;
     if (PE_parse_boot_argn("dpu-pcc-negative", &pccNeg, sizeof(pccNeg))) {
-        gDpu81.pccNegative = (pccNeg != 0u);
+        st->pccNegative = (pccNeg != 0u);
     } else {
-        gDpu81.pccNegative = true;
+        st->pccNegative = true;
     }
     yudiDpu81SyncDiag();
 
@@ -1717,87 +3082,145 @@ void sheng_dpu9_backend_probe(void) {
 }
 
 bool yudi_dpu81_acquire_external_pipes(bool acquire) {
+    auto *st = ensureState();
+    if (!st) return false;
     hwLock();
     if (!acquire) {
-        __atomic_store_n(&gDpu81.externalPipesReserved, false, __ATOMIC_RELEASE);
-        gDpu81.hasLayout = false;
+        __atomic_store_n(&st->externalPipesReserved, false, __ATOMIC_RELEASE);
+        st->hasLayout = false;
         hwUnlock();
         return true;
     }
 
-    __atomic_store_n(&gDpu81.externalPipesReserved, true, __ATOMIC_RELEASE);
-    if (gDpu81.started && gDpu81.io.rdMdp && gDpu81.io.wrMdp) {
+    __atomic_store_n(&st->externalPipesReserved, true, __ATOMIC_RELEASE);
+    constexpr uint32_t extPipeBits = (1u << 6) | (1u << 7);
+    auto buildTrimmed = [](const FramePlan &src) -> FramePlan {
+        FramePlan trimmed{};
+        trimmed.opaqueRgbBase = src.opaqueRgbBase;
+        trimmed.baseOpaque = src.baseOpaque;
+        trimmed.underlay = src.underlay;
+        uint8_t maxOrder = 0u;
+        for (unsigned i = 0; i < src.count; ++i) {
+            const auto &it = src.items[i];
+            if (it.pipe < 6u) {
+                trimmed.items[trimmed.count++] = it;
+                trimmed.pipeMask |= (1u << it.pipe);
+                if (it.orderIdx + 1u > maxOrder) maxOrder = uint8_t(it.orderIdx + 1u);
+            }
+        }
+        trimmed.activeLayerCount = maxOrder;
+        return trimmed;
+    };
+    if (st->started && st->io.rdMdp && st->io.wrMdp) {
+        DpuClocksMmioGuard mmio;
+        if (!mmio.entered()) {
+            ++st->mmioGuardDrops;
+            st->lastPlan = buildTrimmed(st->lastPlan);
+            st->usedPipeMask &= ~extPipeBits;
+            st->ubwcPipeMask &= ~extPipeBits;
+            st->cpPipeMask &= ~extPipeBits;
+            st->hasLayout = false;
+            yudiDpu81SyncDiag();
+            hwUnlock();
+            return true;
+        }
         const uint32_t extFetchBits = pipeFetchActiveBit(6u) | pipeFetchActiveBit(7u);
-        const uint32_t liveFetch = gDpu81.io.rdMdp(gDpu81.io.cookie, kCtl0Base + kCtlFetchPipeActive);
+        const uint32_t liveFetch = st->io.rdMdp(st->io.cookie, kCtl0Base + kCtlFetchPipeActive);
         bool hadExtInPlan = false;
-        for (unsigned i = 0; i < gDpu81.lastPlan.count; ++i) {
-            if (gDpu81.lastPlan.items[i].pipe >= 6u) {
+        for (unsigned i = 0; i < st->lastPlan.count; ++i) {
+            if (st->lastPlan.items[i].pipe >= 6u) {
                 hadExtInPlan = true;
                 break;
             }
         }
-        if (hadExtInPlan || (liveFetch & extFetchBits) != 0u) {
-            const FramePlan prevPlan = gDpu81.lastPlan;
-            const bool prevHasLayout = gDpu81.hasLayout;
-            const uint32_t prevPendingFlush = gDpu81.pendingFlushMask;
+        if (hadExtInPlan || (liveFetch & extFetchBits) != 0u || (st->usedPipeMask & extPipeBits) != 0u) {
+            const FramePlan prevPlan = st->lastPlan;
+            const uint32_t prevPendingFlush = st->pendingFlushMask;
+            const uint32_t prevUsedPipeMask = st->usedPipeMask;
+            const uint32_t prevUbwcPipeMask = st->ubwcPipeMask;
+            const uint32_t prevCpPipeMask = st->cpPipeMask;
 
-            FramePlan trimmed{};
-            trimmed.baseFullScreen = gDpu81.lastPlan.baseFullScreen;
-            uint8_t maxOrder = 0u;
-            for (unsigned i = 0; i < gDpu81.lastPlan.count; ++i) {
-                const auto &it = gDpu81.lastPlan.items[i];
-                if (it.pipe < 6u) {
-                    trimmed.items[trimmed.count++] = it;
-                    if (it.orderIdx + 1u > maxOrder) maxOrder = uint8_t(it.orderIdx + 1u);
-                }
-            }
-            trimmed.activeLayerCount = maxOrder;
-            programMixersAndCtl0(gDpu81, trimmed, 0xff000000u, gDpu81.blanked);
+            const FramePlan trimmed = buildTrimmed(prevPlan);
+
+            uint32_t extraFlush = 0u;
+            cleanupRemovedPipes(*st, trimmed.pipeMask, extraFlush);
             const uint32_t detachFlush = kCtlFlushLm01 | pipeCtlFlushBit(6u) | pipeCtlFlushBit(7u);
-            gDpu81.io.wrMdp(gDpu81.io.cookie, kCtl0Base + kCtlFlush, detachFlush);
-            if (gDpu81.io.barrier) gDpu81.io.barrier(gDpu81.io.cookie);
+            programMixersAndCtl0(*st, trimmed, st->appliedBg, st->blanked, extraFlush | detachFlush, false);
 
-            const bool intf1Active = (gDpu81.io.rdMdp(gDpu81.io.cookie, kIntf1Base + kIntfTimingEn) & 1u) != 0u;
+            const bool intf1Active = (st->io.rdMdp(st->io.cookie, kIntf1Base + kIntfTimingEn) & 1u) != 0u;
+            mmio.release();
             if (!intf1Active) {
                 // Clamshell / internal panel standby: INTF_1 timing engine is off so CTL_0 has no live VSync.
                 // DMA2/3 layer/fetch bits are already cleared; succeed immediately without blocking.
-                gDpu81.lastPlan = trimmed;
-                gDpu81.hasLayout = false;
-                gDpu81.pendingFlushMask = prevPendingFlush & ~detachFlush;
+                st->lastPlan = trimmed;
+                st->hasLayout = false;
+                st->usedPipeMask = trimmed.pipeMask & ~extPipeBits;
+                st->ubwcPipeMask &= ~extPipeBits;
+                st->cpPipeMask &= ~extPipeBits;
+                st->pendingFlushMask = prevPendingFlush & ~detachFlush;
+                yudiDpu81SyncDiag();
                 hwUnlock();
                 return true;
             }
 
             bool latched = false;
             for (unsigned tries = 0; tries < 50u; ++tries) {
-                const uint32_t pending = gDpu81.io.rdMdp(gDpu81.io.cookie, kCtl0Base + kCtlFlush);
-                if ((pending & detachFlush) == 0u) {
-                    latched = true;
-                    break;
+                {
+                    DpuClocksMmioGuard pollMmio;
+                    if (!pollMmio.entered()) {
+                        // Clocks gated mid-wait: internal panel entered standby, DMA2/3 detached.
+                        latched = true;
+                        break;
+                    }
+                    const uint32_t pending = st->io.rdMdp(st->io.cookie, kCtl0Base + kCtlFlush);
+                    if ((pending & detachFlush) == 0u) {
+                        latched = true;
+                        break;
+                    }
                 }
-#ifndef YUDI_DPU81_HOST_TEST
-                IOSleep(1);
-#endif
+                if (tries + 1u < 50u && st->io.sleepMs) {
+                    st->io.sleepMs(st->io.cookie, 1u);
+                }
             }
             if (!latched) {
-                // Fail-closed: restore consistent software state before releasing lock.
-                gDpu81.lastPlan = prevPlan;
-                gDpu81.hasLayout = prevHasLayout;
-                gDpu81.pendingFlushMask = prevPendingFlush;
-                __atomic_store_n(&gDpu81.externalPipesReserved, false, __ATOMIC_RELEASE);
+                // Fail-closed: restore consistent software state before releasing lock;
+                // force full reprogram on next present (hasLayout = false).
+                st->lastPlan = prevPlan;
+                st->hasLayout = false;
+                st->pendingFlushMask = prevPendingFlush;
+                st->usedPipeMask = prevUsedPipeMask;
+                st->ubwcPipeMask = prevUbwcPipeMask;
+                st->cpPipeMask = prevCpPipeMask;
+                __atomic_store_n(&st->externalPipesReserved, false, __ATOMIC_RELEASE);
+                yudiDpu81SyncDiag();
                 hwUnlock();
                 return false;
             }
-            gDpu81.lastPlan = trimmed;
-            gDpu81.hasLayout = false;
-            gDpu81.pendingFlushMask = prevPendingFlush & ~detachFlush;
+            st->lastPlan = trimmed;
+            st->hasLayout = false;
+            st->usedPipeMask = trimmed.pipeMask & ~extPipeBits;
+            st->ubwcPipeMask &= ~extPipeBits;
+            st->cpPipeMask &= ~extPipeBits;
+            st->pendingFlushMask = prevPendingFlush & ~detachFlush;
+            yudiDpu81SyncDiag();
+        } else {
+            st->usedPipeMask &= ~extPipeBits;
+            st->ubwcPipeMask &= ~extPipeBits;
+            st->cpPipeMask &= ~extPipeBits;
         }
+    } else {
+        st->lastPlan = buildTrimmed(st->lastPlan);
+        st->usedPipeMask &= ~extPipeBits;
+        st->ubwcPipeMask &= ~extPipeBits;
+        st->cpPipeMask &= ~extPipeBits;
+        st->hasLayout = false;
     }
     hwUnlock();
     return true;
 }
 
 const NativeDpuBackendOps *yudi_dpu81_backend_ops(void) {
+    gYudiDpu81Ops.context = ensureState();
     return &gYudiDpu81Ops;
 }
 

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
+from yudi_dpu81_frontend import apply_dpu81_frontend
 from yudi_patches import apply_replacements
 from yudi_patches.adsp import ADSP_REPLS
 from yudi_patches.audio_service import patch_sheng_audio_service_source
@@ -21,7 +22,7 @@ from yudi_patches.bluetooth import build_bluetooth
 from yudi_patches.buttons import BTN_REPLS
 from yudi_patches.camera import SMMU_BYPASS_H_REPLS, build_camera
 from yudi_patches.cpufreq_thermal import CF_REPLS, TH_HREPLS, TH_REPLS
-from yudi_patches.display_support import LEGACY_DISPLAY_SUPPORT_CPP
+from yudi_patches.display_support import display_support_source
 from yudi_patches.keyboard import KBP_REPLS
 from yudi_patches.usb_dwc3 import DWC_REPLS
 from yudi_patches.video_venus import build_video_venus
@@ -73,6 +74,19 @@ if BUILD == '26C5035r' and 'setMatrix' not in abi['methods']:
         abi['names'].pop(old_k, None)
     abi['names']['setMatrix'] = ['opaque309_70797', 'EjPA3_A3_Ky']
     abi['names']['setBrightnessCorrection'] = ['opaque314_12393', 'Ej']
+PLANAR_BINDINGS_26C5035R = {
+    '_native_legacy_surface_plane_offset': '0xfffffe000aee28dc',
+    '_native_legacy_surface_plane_size': '0xfffffe000aee29a8',
+    '_native_legacy_surface_plane_width': '0xfffffe000aee2a74',
+    '_native_legacy_surface_plane_height': '0xfffffe000aee2b40',
+    '_native_legacy_surface_plane_stride': '0xfffffe000aee2da4',
+    '_native_legacy_surface_plane_element': '0xfffffe000aee2e70',
+    '_native_legacy_surface_copy_value': '0xfffffe000aee8898',
+}
+if BUILD == '26C5035r':
+    for sym, addr in PLANAR_BINDINGS_26C5035R.items():
+        abi['bindings'].setdefault(sym, addr)
+HAS_PLANAR_IOSURFACE = all(sym in abi['bindings'] for sym in PLANAR_BINDINGS_26C5035R)
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
 slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
@@ -184,6 +198,7 @@ CLEAR_QUEUE_DEFINE = (
     else '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
 )
 DIGITAL_MODE_BLOCK_DEFINE = '#define NATIVE_LEGACY_DIGITAL_MODE_BLOCK 1\n' if 'getDigitalModeBlock' in abi['methods'] else ''
+PLANAR_IOSURFACE_DEFINE = f'#define NATIVE_LEGACY_HAS_PLANAR_IOSURFACE {1 if HAS_PLANAR_IOSURFACE else 0}\n'
 MACOS_CONSTANTS = (
     '#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
@@ -203,7 +218,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-{CLEAR_QUEUE_DEFINE}{DIGITAL_MODE_BLOCK_DEFINE}{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{CLEAR_QUEUE_DEFINE}{DIGITAL_MODE_BLOCK_DEFINE}{PROTECTION_DEFINE}{PLANAR_IOSURFACE_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -269,6 +284,16 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
+# Apply SM8475 DPU 8.1 4-layer + video + motion frontend overlay on GopFramebuffer@9c23b508
+# before applying board-specific yudi patches.
+_overlay_candidates = (
+    Path(__file__).resolve().parents[1] / 'package/display',
+    ROOT / 'kits/sheng/display',
+    Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]) / 'package/display',
+)
+_overlay_dir = next((p for p in _overlay_candidates if (p / 'GopFramebuffer.patch').is_file()), None)
+require(_overlay_dir is not None, 'Missing package/display/GopFramebuffer.patch overlay directory')
+apply_dpu81_frontend(ROOT / 'drivers/GopFramebuffer', _overlay_dir)
 # SM8475 (yudi): DPU 8.0 MDP range is 0xae01000+0x83000 (capep.dts 0xae00000+0x84000) and boot stride is 2880*4 = 0x2d00.
 # Also enable Stage-5 Wave 2 rotated-layer support (90/180/270 deg) via cache-tiled BGRA copy when WindowServer rotates.
 nld_src = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
@@ -428,7 +453,7 @@ VSYNC_START_NEW = (
     '        vsyncLastActAbs=mach_absolute_time();vsyncLastHidSum=readHidActivitySum();vsyncIdleDiv=1u;\n'
     '        __atomic_store_n(&native_legacy_vsync_eff_hz,hz,__ATOMIC_RELAXED);'
 )
-if 'vsyncIdle1sAbs' not in nld_txt or VSYNC_START_OLD in nld_txt:
+if VSYNC_START_NEW not in nld_txt:
     require(VSYNC_START_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing startVsync anchor')
     nld_txt = nld_txt.replace(VSYNC_START_OLD, VSYNC_START_NEW, 1)
 
@@ -872,12 +897,66 @@ turnip_wrote_new = (
 if turnip_wrote_new not in nld_txt:
     require("yudi_turnip_surface_ready(tSurf)" not in nld_txt,
             "Stale TurnipMetal display hook: restage NativeLegacyDisplay.cpp from clean sources")
+turnip_wrote_layers_old = (
+    '        const DirectSlot *pool=mlSlotPoolConst();\n'
+    '        const unsigned maxSlots=mlSlotCount();'
+)
+turnip_wrote_layers_new = (
+    '        const DirectSlot *pool=mlSlotPoolConst();\n'
+    '        const unsigned maxSlots=mlSlotCount();\n'
+    '        if(&yudi_turnip_active && yudi_turnip_active()) {\n'
+    '            auto probeAll=[&]() -> bool {\n'
+    '                if(!&yudi_turnip_surface_ready)return true;\n'
+    '                for(unsigned i=0;i<count;++i) {\n'
+    '                    const int idx=slots?slots[i]:-1;\n'
+    '                    if(idx>=0 && unsigned(idx)<maxSlots && pool[idx].surface &&\n'
+    '                       !yudi_turnip_surface_ready(pool[idx].surface)) {\n'
+    '                        return false;\n'
+    '                    }\n'
+    '                }\n'
+    '                return true;\n'
+    '            };\n'
+    '            bool allReady=probeAll();\n'
+    '            const bool watch=!allReady && gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake;\n'
+    '            if(watch) {\n'
+    '                fenceWatchArmed=true;\n'
+    '                yudi_turnip_arm_display_wake();\n'
+    '                // Completion may have raced the first probe before the IRQ watch was armed.\n'
+    '                allReady=probeAll();\n'
+    '            }\n'
+    '            if(allReady) {\n'
+    '                disarmFenceWatch();\n'
+    '                if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '                traceGpuComplete=true;\n'
+    '                lastFenceWaitUs=0;\n'
+    '                if(fenceSince) {\n'
+    '                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+    '                    const uint32_t us=uint32_t(ns/1000);\n'
+    '                    lastFenceWaitUs=us;\n'
+    '                    native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
+    '                    if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
+    '                    if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+    '                }\n'
+    '                *outE1={};outE1->fenceWaitUs=lastFenceWaitUs;\n'
+    '                fenceFor=nullptr;return true;\n'
+    '            }\n'
+    '            if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+    '            if(watch) {\n'
+    '                if(fenceTimer)fenceTimer->setTimeoutUS(8000);\n'
+    '            } else {\n'
+    '                disarmFenceWatch();\n'
+    '                if(fenceTimer)fenceTimer->setTimeoutUS(200);\n'
+    '            }\n'
+    '            return false;\n'
+    '        }'
+)
 for old_s, new_s, lbl in (
     (turnip_decl_old, turnip_decl_new, 'TurnipMetal display weak decls'),
     (turnip_disarm_old, turnip_disarm_new, 'TurnipMetal disarmFenceWatch'),
     (turnip_timeout_old, turnip_timeout_new, 'TurnipMetal fence timeout cleanup'),
     (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
     (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
+    (turnip_wrote_layers_old, turnip_wrote_layers_new, 'TurnipMetal gpuWroteLayers sync'),
     (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
 ):
     if new_s not in nld_txt:
@@ -1307,7 +1386,7 @@ probe_src.write_text(probe_txt)
 compile_cpp(probe_src, OUT / 'LegacyDisplayProbe.o')
 
 support = OUT / 'LegacyDisplaySupport27.cpp'
-support.write_text(LEGACY_DISPLAY_SUPPORT_CPP)
+support.write_text(display_support_source(has_planar_iosurface=HAS_PLANAR_IOSURFACE))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
 keystore_src = KITS / 'YudiKeyStoreProbe.cpp' if (KITS / 'YudiKeyStoreProbe.cpp').is_file() else KITS / 'KeyStoreProbe.cpp'

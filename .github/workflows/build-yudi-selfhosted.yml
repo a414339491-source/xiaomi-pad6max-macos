@@ -580,15 +580,16 @@ jobs:
           # Fast-forward GopFramebuffer -> 526b52c (PR #32: unified PM standby lock DAG, deferred physical wake off-gate,
           # protected GOP copies + PR #30 4-layer DPU/VBlank fixes) and Adreno740 -> 9bf9160 (PR #47/#48: Ring 0 idle
           # before CPU TTBR0 switch, dead idle-return preemption recovery, canceled scanout wait & UBWQ companion query).
-          GOP_SHA="526b52c"
+          GOP_SHA="9c23b508716d5aef18e2cbc319fcb7c8c1e00444"
           ADRENO_SHA="9bf9160"
           AKS_SHA="25b0619fcd700be9e3d0289c7a6b7404a6f69df5"
           if ! git -C UniXNU/drivers/GopFramebuffer cat-file -e "${GOP_SHA}^{commit}" 2>/dev/null; then
             git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
           fi
           git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
-          # Mark GopFramebuffer tracked file locally modified so unixnu/feeds.py preserves our 526b52c pin instead of reverting to 6a8a363's gitlink.
-          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          # Mark NativeGOPPresenter.cpp locally modified so unixnu/feeds.py preserves our 9c23b508 pin
+          # while keeping NativeDpuBackend.h at exact upstream 9c23b508 SHA-256.
+          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeGOPPresenter.cpp
           if ! git -C UniXNU/drivers/Adreno740 cat-file -e "${ADRENO_SHA}^{commit}" 2>/dev/null; then
             git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
           fi
@@ -617,12 +618,13 @@ jobs:
               (Path("yudi-port-lab/patches/applekeystore"), "*.patch"),
           ):
               if d.is_dir():
-                  for p in sorted(d.rglob(pat) if d.name == "YudiAth11k" else d.glob(pat)):
+                  for p in sorted(d.rglob(pat)):
                       if p.is_file():
                           h.update(p.as_posix().encode())
                           h.update(p.read_bytes())
           for p in (
               Path("yudi-port-lab/scripts/build-yudi-legacy-display-27.py"),
+              Path("yudi-port-lab/scripts/yudi_dpu81_frontend.py"),
               Path("yudi-port-lab/scripts/stage_yudi_device.py"),
               Path("yudi-port-lab/scripts/patch_unixnu_sm8475.py"),
               Path("yudi-port-lab/scripts/build-yudi-adreno730-kits.py"),
