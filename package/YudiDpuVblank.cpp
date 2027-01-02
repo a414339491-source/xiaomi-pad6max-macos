@@ -115,7 +115,7 @@ static volatile uint32_t *mapPageAligned(uint64_t pa, uint64_t bytes, IOMemoryMa
 }
 
 // S5-01: lock-free DISP_CC clock-gating MMIO guard preventing EL1 SError when clocks are off.
-// Always acquire OUTSIDE IOSimpleLockLockDisableInterrupts(gVb.intrLock).
+// Always acquire OUTSIDE IOSimpleLockLockDisableInterrupt(gVb.intrLock).
 struct VblankMmioGuard {
     bool active = false;
     bool paired = false;
@@ -172,12 +172,12 @@ static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
     if (gVb.mdpVa) {
         VblankClocksMmioGuard mmio;
         if (mmio.entered()) {
-            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupt(gVb.intrLock) : 0;
             const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
             yudi_dpu_vblank_stats[7] = cur;
             wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqAllManaged);
             wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqAllManaged);
-            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupt(gVb.intrLock, ist);
         }
     }
     if (&armcpu_spi_mask) {
@@ -189,7 +189,7 @@ static void extVblankApplyHw(bool enable) {
     if (!gVb.mdpVa || __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
     VblankClocksMmioGuard mmio;
     if (!mmio.entered()) return;
-    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupt(gVb.intrLock) : 0;
     const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
     if (enable) {
         __atomic_store_n(&gVb.extUnderrunMasked, 0u, __ATOMIC_RELEASE);
@@ -199,7 +199,7 @@ static void extVblankApplyHw(bool enable) {
         wr32(gVb.mdpVa, kMdpIntrEn, cur & ~(kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun));
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun);
     }
-    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupt(gVb.intrLock, ist);
     if (enable && &armcpu_spi_mask) (void)armcpu_spi_mask(kMdssGicIntId, false);
 }
 
@@ -210,7 +210,7 @@ static void vblankApplyHw(bool enable) {
         if (!enable) yudi_dpu_vblank_stats[1] = 0u;
         return;
     }
-    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupt(gVb.intrLock) : 0;
     const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
     if (enable) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
@@ -222,7 +222,7 @@ static void vblankApplyHw(bool enable) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
         yudi_dpu_vblank_stats[1] = 0u;
     }
-    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupt(gVb.intrLock, ist);
 }
 
 static void yudiDpuVblankIrq(void *) {
@@ -278,12 +278,12 @@ static void yudiDpuVblankIrq(void *) {
         handled = true;
         const uint32_t ur = __atomic_add_fetch(&gVb.extUnderruns, 1u, __ATOMIC_RELAXED);
         if (ur >= kExtUnderrunMax) {
-            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupt(gVb.intrLock) : 0;
             if (__atomic_exchange_n(&gVb.extUnderrunMasked, 1u, __ATOMIC_ACQ_REL) == 0u) {
                 const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
                 wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf0Underrun);
             }
-            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupt(gVb.intrLock, ist);
         }
     }
     if (handled) return;
