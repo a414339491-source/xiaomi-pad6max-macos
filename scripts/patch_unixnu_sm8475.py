@@ -467,6 +467,45 @@ def patch_wait_budget(source: Path) -> None:
     source.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def patch_wake_completion(submit: Path, publish: Path) -> None:
+    header = submit.with_suffix(".h")
+    decl = "    bool fencePending(uint32_t fence);"
+    signature = "bool NativeAdrenoSubmit::fencePending(uint32_t fence)\n{"
+    walk = """    for(FenceWaiter *w=g.waiters;w;w=w->next)
+        if(w->armed && !g.submit->fencePending(w->fence)) {w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);}"""
+    edits = (
+        (header, decl, decl + "\n    bool pendingForWake(uint32_t fence,uint32_t &confirmed);"),
+        (submit, signature, signature + """
+    uint32_t ignored;
+    return pendingForWake(fence,ignored);
+}
+bool NativeAdrenoSubmit::pendingForWake(uint32_t fence,uint32_t &confirmed)
+{
+    confirmed=0;"""),
+        (submit, "    return done<fence;", """    if(done<fence)return true;
+    if(done<=r->lastSubmitted())confirmed=fence;
+    return false;"""),
+        (publish, walk, """    // Only reuse a successful completion within this locked waiter walk.
+    uint32_t confirmed=0;
+    for(FenceWaiter *w=g.waiters;w;w=w->next) {
+        if(!w->armed)continue;
+        if((!confirmed || confirmed!=w->fence) && g.submit->pendingForWake(w->fence,confirmed))continue;
+        w->armed=false;++woken;IOLockWakeup(g.wake_lock,w,false);
+    }"""),
+    )
+    sources = {p: p.read_text(encoding="utf-8") for p in (header, submit, publish)}
+    for path, old, new in edits:
+        text = sources[path]
+        if text.count(new) == 1 and text.count(old) == new.count(old):
+            continue
+        if text.count(old) != 1 or new in text:
+            raise RuntimeError(f"Unexpected completion query in {path}")
+        sources[path] = text.replace(old, new)
+    for path, text in sources.items():
+        if text != path.read_text(encoding="utf-8"):
+            path.write_text(text, encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -481,6 +520,8 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
         patch_waiter_registration(publish)
         patch_final_status(publish)
         patch_wait_budget(publish)
+        if submit.is_file():
+            patch_wake_completion(submit, publish)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
