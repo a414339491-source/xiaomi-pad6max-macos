@@ -854,7 +854,7 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
             self.assertNotIn("outRaw[3584]", ev_txt)
             self.assertNotIn("oldBuf[kMaxPasscodeBytes]", ev_txt)
             self.assertNotIn("newBuf[kMaxPasscodeBytes]", ev_txt)
-            self.assertIn("memset(static_cast<void *>(sc), 0, sizeof(*sc));", ev_txt)
+            self.assertIn("memset(rawScratch, 0, sizeof(SyncScratch));", ev_txt)
             self.assertNotIn("\n    memset(sc, 0, sizeof(*sc));", ev_txt)
             # Only the single member `SlotImage slot_ = {};` is allowed as a raw SlotImage declaration
             raw_slot_decls = re.findall(r"^\s+SlotImage\s+\w+", kb_txt, re.MULTILINE)

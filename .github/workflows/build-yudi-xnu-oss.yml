@@ -146,14 +146,15 @@ jobs:
       - name: Pin GopFramebuffer & Adreno740 and populate driver caches
         run: |
           set -euo pipefail
-          GOP_SHA="526b52c107b3ed530683c0ae14dde0e400f4d24b"
+          GOP_SHA="9c23b508716d5aef18e2cbc319fcb7c8c1e00444"
           ADRENO_SHA="9bf9160945029173f2c64a688f8caed8d74927c5"
           if ! git -C UniXNU/drivers/GopFramebuffer cat-file -e "${GOP_SHA}^{commit}" 2>/dev/null; then
             git -C UniXNU/drivers/GopFramebuffer fetch --depth 1 origin "$GOP_SHA" || git -C UniXNU/drivers/GopFramebuffer fetch origin main
           fi
           git -C UniXNU/drivers/GopFramebuffer checkout --force "$GOP_SHA"
-          # Mark tracked file locally modified so unixnu/feeds.py preserves our 526b52c pin.
-          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          # Mark NativeGOPPresenter.cpp locally modified so unixnu/feeds.py preserves our 9c23b508 pin
+          # while keeping NativeDpuBackend.h at exact upstream 9c23b508 SHA-256.
+          printf '\n// yudi: pinned GopFramebuffer %s\n' "$GOP_SHA" >> UniXNU/drivers/GopFramebuffer/NativeGOPPresenter.cpp
 
           if ! git -C UniXNU/drivers/Adreno740 cat-file -e "${ADRENO_SHA}^{commit}" 2>/dev/null; then
             git -C UniXNU/drivers/Adreno740 fetch --depth 1 origin "$ADRENO_SHA" || git -C UniXNU/drivers/Adreno740 fetch origin main

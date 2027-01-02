@@ -27,6 +27,10 @@ extern "C" {
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx,
                       uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
 uint64_t mach_continuous_time(void);
 
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
@@ -110,6 +114,54 @@ static volatile uint32_t *mapPageAligned(uint64_t pa, uint64_t bytes, IOMemoryMa
     return reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + off);
 }
 
+// S5-01: lock-free DISP_CC clock-gating MMIO guard preventing EL1 SError when clocks are off.
+// Always acquire OUTSIDE IOSimpleLockLockDisableInterrupts(gVb.intrLock).
+struct VblankMmioGuard {
+    bool active = false;
+    bool paired = false;
+    VblankMmioGuard() {
+        if (&sheng_display_standby_mmio_enter != nullptr &&
+            &sheng_display_standby_mmio_exit != nullptr) {
+            active = sheng_display_standby_mmio_enter();
+            paired = active;
+        } else if (&sheng_display_standby_clocks_gated != nullptr) {
+            active = !sheng_display_standby_clocks_gated();
+        } else {
+            active = true;
+        }
+    }
+    ~VblankMmioGuard() {
+        if (paired && &sheng_display_standby_mmio_exit != nullptr) {
+            sheng_display_standby_mmio_exit();
+        }
+    }
+    bool entered() const { return active; }
+};
+
+// Clocks-only MMIO guard for clamshell external DP (INTF_0 VSYNC/UNDERRUN & fault shutoff):
+// permits MMIO whenever DISP_CC clocks are live even when internal panel mmioReady == 0.
+struct VblankClocksMmioGuard {
+    bool active = false;
+    bool paired = false;
+    VblankClocksMmioGuard() {
+        if (&sheng_display_standby_clocks_enter != nullptr &&
+            &sheng_display_standby_mmio_exit != nullptr) {
+            active = sheng_display_standby_clocks_enter();
+            paired = active;
+        } else if (&sheng_display_standby_clocks_gated != nullptr) {
+            active = !sheng_display_standby_clocks_gated();
+        } else {
+            active = true;
+        }
+    }
+    ~VblankClocksMmioGuard() {
+        if (paired && &sheng_display_standby_mmio_exit != nullptr) {
+            sheng_display_standby_mmio_exit();
+        }
+    }
+    bool entered() const { return active; }
+};
+
 static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
     __atomic_store_n(&gVb.faulted, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);
@@ -118,12 +170,15 @@ static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
     yudi_dpu_vblank_stats[6] = hwSt;
     yudi_dpu_vblank_stats[8] = mdpSt;
     if (gVb.mdpVa) {
-        IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
-        const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
-        yudi_dpu_vblank_stats[7] = cur;
-        wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqAllManaged);
-        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqAllManaged);
-        if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+        VblankClocksMmioGuard mmio;
+        if (mmio.entered()) {
+            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+            const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
+            yudi_dpu_vblank_stats[7] = cur;
+            wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqAllManaged);
+            wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqAllManaged);
+            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+        }
     }
     if (&armcpu_spi_mask) {
         (void)armcpu_spi_mask(kMdssGicIntId, true);
@@ -132,6 +187,8 @@ static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
 
 static void extVblankApplyHw(bool enable) {
     if (!gVb.mdpVa || __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
+    VblankClocksMmioGuard mmio;
+    if (!mmio.entered()) return;
     IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
     const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
     if (enable) {
@@ -148,6 +205,11 @@ static void extVblankApplyHw(bool enable) {
 
 static void vblankApplyHw(bool enable) {
     if (!gVb.mdpVa || __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
+    VblankMmioGuard mmio;
+    if (!mmio.entered()) {
+        if (!enable) yudi_dpu_vblank_stats[1] = 0u;
+        return;
+    }
     IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
     const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
     if (enable) {
@@ -310,7 +372,14 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
         // Self-heal (aligned with upstream ShengDisplayStandby 4913bab): if MDP_INTR_EN bit 27
         // was silently cleared by a display mode/ESD reset while wanted==1, re-arm it.
         if (enable && gVb.mdpVa && __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) == 0u) {
-            if ((rd32(gVb.mdpVa, kMdpIntrEn) & kMdpIrqIntf1Vsync) == 0u) {
+            bool needRearm = false;
+            {
+                VblankMmioGuard mmio;
+                if (mmio.entered()) {
+                    needRearm = (rd32(gVb.mdpVa, kMdpIntrEn) & kMdpIrqIntf1Vsync) == 0u;
+                }
+            }
+            if (needRearm) {
                 vblankApplyHw(true);
             }
         }
@@ -327,8 +396,9 @@ extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
 extern "C" void yudi_dpu_vblank_suspend(bool suspend) {
     if (__atomic_load_n(&gVb.initState, __ATOMIC_ACQUIRE) != 2u) return;
     const uint32_t val = suspend ? 1u : 0u;
-    __atomic_store_n(&gVb.suspended, val, __ATOMIC_RELEASE);
+    const uint32_t prev = __atomic_exchange_n(&gVb.suspended, val, __ATOMIC_ACQ_REL);
     yudi_dpu_vblank_stats[5] = val;
+    if (prev == val) return;
     if (suspend) {
         // Only mask internal INTF_1 VSYNC (bit 27); NEVER mask SPI 83 while external INTF_0 VSYNC is enabled.
         __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);

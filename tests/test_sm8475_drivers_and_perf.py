@@ -968,18 +968,36 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "native_dpu_ubwc_companion_matches",
             "kBackendAbiVersionV2",
             "kCapMultiLayer",
+            "kCapDefaultMultiLayer",
+            "kCapDedicatedCursor",
+            "kCapCursorPosition",
+            "kCapVideoCpuStore",
+            "kCapOpaqueRgbBase",
+            "kCapWakeCounters",
+            "kSsppMultirectOp       = 0x0170u",
             "kLmBlendOpPremulti",
             "sheng_dpu9_backend_probe",
+            "native_dpu_wake_counters",
+            "sheng_dpu9_kick_deferred_stop",
+            "IOMallocZero",
+            "initBackendStateDefaults",
+            "yudi_dpu81_pcc_diag",
+            "yudi_dpu81_acquire_external_pipes",
         ):
             self.assertIn(sym, dpu)
-        self.assertNotIn("kCapDefaultMultiLayer", dpu, "macOS 27.3 must default to 1-layer (dpu-layers=4 opt-in)")
 
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
         self.assertIn('txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)', patcher)
 
         wf = (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
-        self.assertIn('GOP_SHA="526b52c"', wf)
+        self.assertIn('GOP_SHA="9c23b508', wf)
+        self.assertIn('NativeGOPPresenter.cpp', wf)
+        self.assertIn('yudi_dpu81_frontend.py', wf)
+        self.assertIn('for p in sorted(d.rglob(pat)):', wf)
         self.assertIn('ADRENO_SHA="9bf9160"', wf)
+        wf_oss = (REPO / ".github/workflows/build-yudi-xnu-oss.yml").read_text(encoding="utf-8")
+        self.assertIn('GOP_SHA="9c23b508', wf_oss)
+        self.assertIn('NativeGOPPresenter.cpp', wf_oss)
 
         sup = (REPO / "scripts/yudi_patches/display_support.py").read_text(encoding="utf-8")
         self.assertNotIn("native_dpu_ubwc_ready(void) { return false; }", sup)
@@ -996,6 +1014,43 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         esd_cpp2 = (REPO / "package/YudiPanelEsd.cpp").read_text(encoding="utf-8")
         self.assertIn('extern "C" bool sheng_display_standby_mmio_ready(void)', esd_cpp2)
         self.assertIn('extern "C" bool sheng_display_standby_wait_awake(void)', esd_cpp2)
+        # D-04: every early abort/rollback path in enterPanelStandby() MUST restore mmioReady=1 and kick deferred stop
+        enter_start = esd_cpp2.index("static bool enterPanelStandby()")
+        enter_end = esd_cpp2.index("static void exitPanelStandby()", enter_start)
+        enter_fn = esd_cpp2[enter_start:enter_end]
+        self.assertGreaterEqual(enter_fn.count("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);"), 4)
+        self.assertGreaterEqual(enter_fn.count("if (&sheng_dpu9_kick_deferred_stop) sheng_dpu9_kick_deferred_stop();"), 4)
+        # S5-01: sleep_quiesce() must NOT clear mmioReady prematurely; notify(false) restores mmioReady; info() & YudiDpuVblank guard MMIO
+        quiesce_start = esd_cpp2.index('extern "C" void sheng_display_standby_sleep_quiesce(void)')
+        quiesce_end = esd_cpp2.index('extern "C" void sheng_display_standby_wake_async(void)', quiesce_start)
+        self.assertNotIn("gMmioGate.mmioReady, 0u", esd_cpp2[quiesce_start:quiesce_end])
+        notify_start = esd_cpp2.index('extern "C" void sheng_display_standby_notify(bool off)')
+        notify_end = esd_cpp2.index('extern "C" bool sheng_display_standby_mmio_enter(void)', notify_start)
+        self.assertIn("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);", esd_cpp2[notify_start:notify_end])
+        info_start = esd_cpp2.index('extern "C" size_t yudi_panel_esd_info(char *buf, size_t cap)')
+        info_end = esd_cpp2.index('extern "C" void sheng_display_standby_notify(bool off)', info_start)
+        self.assertIn("yudi_mmio_gate_enter(&gMmioGate)", esd_cpp2[info_start:info_end])
+        self.assertIn("yudi_mmio_gate_exit(&gMmioGate)", esd_cpp2[info_start:info_end])
+        vb_cpp = (REPO / "package/YudiDpuVblank.cpp").read_text(encoding="utf-8")
+        self.assertIn("struct VblankMmioGuard", vb_cpp)
+        self.assertIn("sheng_display_standby_mmio_enter", vb_cpp)
+        self.assertIn("sheng_display_standby_mmio_exit", vb_cpp)
+        self.assertIn("if (prev == val) return;", vb_cpp)
+        # R3-01: mmioReady=1 MUST precede yudi_dpu_vblank_suspend(false) in both doRecover() and exitPanelStandby()
+        rec_start = esd_cpp2.index("int doRecover()")
+        rec_end = esd_cpp2.index("enum PanelStandbyState", rec_start)
+        rec_fn = esd_cpp2[rec_start:rec_end]
+        self.assertLess(
+            rec_fn.index("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);"),
+            rec_fn.index("if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);"),
+        )
+        exit_start = esd_cpp2.index("static void exitPanelStandby()")
+        exit_end = esd_cpp2.index("void panelEsdWorker(", exit_start)
+        exit_fn = esd_cpp2[exit_start:exit_end]
+        self.assertLess(
+            exit_fn.index("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);"),
+            exit_fn.index("if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);"),
+        )
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("unixnu_dpu_ubwc_scanout", stg)
@@ -1878,6 +1933,113 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             hall_body.index("releaseInputs();"),
             "readHall() must disable cover (triggering yudi_mt_reset) BEFORE releaseInputs()",
         )
+
+    def test_dpu81_frontend_overlay_and_planar_abi(self) -> None:
+        import importlib.util
+
+        overlay_dir = REPO / "package/display"
+        for name in (
+            "GopFramebuffer.patch",
+            "ShengDpu9Motion.h",
+            "ShengDpu9Layers.inc",
+            "ShengDpu9Planes.inc",
+            "ShengDpu9Video.inc",
+        ):
+            self.assertTrue((overlay_dir / name).is_file(), f"Missing {name}")
+
+        layers_inc = (overlay_dir / "ShengDpu9Layers.inc").read_text(encoding="utf-8")
+        fallback_start = layers_inc.index("void publishSingleLayerFallback()")
+        fallback_block = layers_inc[fallback_start:fallback_start + 220]
+        self.assertIn('setProperty("IOMFBDisableFlip", kOSBooleanTrue);', fallback_block)
+        self.assertNotIn('removeProperty("IOMFBDisableFlip");', fallback_block)
+
+        spec = importlib.util.spec_from_file_location(
+            "display_support", REPO / "scripts/yudi_patches/display_support.py"
+        )
+        assert spec and spec.loader
+        ds_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ds_mod)
+        src_with_planar = ds_mod.display_support_source(has_planar_iosurface=True)
+        src_without_planar = ds_mod.display_support_source(has_planar_iosurface=False)
+        for fn in (
+            "native_legacy_surface_plane_offset",
+            "native_legacy_surface_plane_stride",
+            "native_legacy_surface_plane_width",
+            "native_legacy_surface_plane_height",
+            "native_legacy_surface_plane_element",
+            "native_legacy_surface_plane_size",
+            "native_legacy_surface_copy_value",
+        ):
+            self.assertNotIn(fn, src_with_planar)
+            self.assertIn(fn, src_without_planar)
+
+        bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        for sym, addr in (
+            ("_native_legacy_surface_plane_offset", "0xfffffe000aee28dc"),
+            ("_native_legacy_surface_plane_size", "0xfffffe000aee29a8"),
+            ("_native_legacy_surface_plane_width", "0xfffffe000aee2a74"),
+            ("_native_legacy_surface_plane_height", "0xfffffe000aee2b40"),
+            ("_native_legacy_surface_plane_stride", "0xfffffe000aee2da4"),
+            ("_native_legacy_surface_plane_element", "0xfffffe000aee2e70"),
+            ("_native_legacy_surface_copy_value", "0xfffffe000aee8898"),
+        ):
+            self.assertIn(sym, bld)
+            self.assertIn(addr, bld)
+        self.assertIn("NATIVE_LEGACY_HAS_PLANAR_IOSURFACE", bld)
+        self.assertIn("apply_dpu81_frontend", bld)
+        self.assertIn("turnip_timeout_old", bld)
+        self.assertIn("turnip_wrote_layers_old", bld)
+
+        fe_spec = importlib.util.spec_from_file_location(
+            "yudi_dpu81_frontend", REPO / "scripts/yudi_dpu81_frontend.py"
+        )
+        assert fe_spec and fe_spec.loader
+        fe_mod = importlib.util.module_from_spec(fe_spec)
+        fe_spec.loader.exec_module(fe_mod)
+        # Verify fail-closed on drifted input
+        with tempfile.TemporaryDirectory() as td:
+            gop = Path(td)
+            (gop / "NativeDpuBackend.h").write_text("drifted\n", encoding="utf-8")
+            (gop / "NativeLegacyDisplay.cpp").write_text("drifted\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fe_mod.apply_dpu81_frontend(gop, overlay_dir)
+
+    def test_dpu81_host_asan_ubsan_binaries(self) -> None:
+        import shutil
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        self.assertIsNotNone(cxx, "C++ compiler required for host ASan/UBSan tests")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dpu_exe = tdp / "yudi_dpu81_backend_host_test"
+            subprocess.run(
+                [
+                    cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-I", str(REPO / "tests/fixtures"),
+                    "-I", str(REPO / "package/display"),
+                    "-I", str(REPO / "package"),
+                    str(REPO / "tests/yudi_dpu81_backend_host_test.cpp"),
+                    "-o", str(dpu_exe),
+                ],
+                check=True,
+            )
+            out1 = subprocess.check_output([str(dpu_exe)], text=True)
+            self.assertIn("YUDI_DPU81_CONTRACT_HOST_TEST_PASS", out1)
+
+            esd_exe = tdp / "yudi_panel_esd_mmio_guard_host_test"
+            subprocess.run(
+                [
+                    cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-pthread",
+                    "-I", str(REPO / "package"),
+                    str(REPO / "tests/yudi_panel_esd_mmio_guard_host_test.cpp"),
+                    "-o", str(esd_exe),
+                ],
+                check=True,
+            )
+            out2 = subprocess.check_output([str(esd_exe)], text=True)
+            self.assertIn("YUDI_PANEL_ESD_MMIO_GUARD_HOST_TEST_PASS", out2)
 
 
 if __name__ == "__main__":

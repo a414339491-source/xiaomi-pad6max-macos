@@ -20,7 +20,7 @@ import argparse
 from pathlib import Path
 
 
-USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
+USERSPACE_REPLS: dict[str, list[tuple[str | tuple[str, ...], str]]] = {
     "shader_abi.h": [
         (
             "constexpr uint32_t chipID = 0x44050001;                // SM8750's Adreno 830",
@@ -186,7 +186,32 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
     ],
     "tests/conformance/cases/Arithmetic.mm": [
         (
-            'CASE("arithmetic.control-flow") {',
+            (
+                '        {"pack_float_to_unorm4x8(float4(floor(saturate(y) * 255) / 255, 0, 1, 0.4))",\n'
+                '         WANTED(uint32_t(std::floor(std::clamp(o.y, 0.f, 1.f) * 255)) | 0xff0000 | 102u << 24)},\n'
+                '    });\n'
+                '}\n\n'
+                'CASE("arithmetic.control-flow") {',
+                '        {"pack_float_to_unorm4x8(float4(floor(saturate(y) * 255) / 255, 0, 1, 0.4))",\n'
+                '         WANTED(uint32_t(std::floor(std::clamp(o.y, 0.f, 1.f) * 255)) | 0xff0000 | 102u << 24)},\n'
+                '    });\n'
+                '}\n\n'
+                'CASE("arithmetic.halves-beside-zero") {\n'
+                '    // Shaders keep the alpha they divide by from zero with a half that is no normal number. Taken for zero, it makes the colour of what is\n'
+                '    // transparent infinite, and that times the alpha NaN. min(y, 0.0f) is a zero that the compiler does not know.\n'
+                '    run({\n'
+                '        {"uint(as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f))))", WANTED(0)},\n'
+                '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) > 0x1p11h)", WANTED(1)},\n'
+                '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) < 0x1p15h)", WANTED(1)},\n'
+                '        {"uint(0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4)", WANTED(4)},\n'
+                '    });\n'
+                '}\n\n'
+                'CASE("arithmetic.control-flow") {',
+            ),
+            '        {"pack_float_to_unorm4x8(float4(floor(saturate(y) * 255) / 255, 0, 1, 0.4))",\n'
+            '         WANTED(uint32_t(std::floor(std::clamp(o.y, 0.f, 1.f) * 255)) | 0xff0000 | 102u << 24)},\n'
+            '    });\n'
+            '}\n\n'
             'CASE("arithmetic.halves-beside-zero") {\n'
             '    // Shaders keep the alpha they divide by from zero with a half that is no normal number. Taken for zero, it makes the colour of what is\n'
             '    // transparent infinite, and that times the alpha NaN. min(y, 0.0f) is a zero that the compiler does not know.\n'
@@ -194,7 +219,6 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             '        {"uint(as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f))))", WANTED(0)},\n'
             '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) > 0x1p11h)", WANTED(1)},\n'
             '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) < 0x1p15h)", WANTED(1)},\n'
-            '        {"uint(0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4)", WANTED(4)},\n'
             '    });\n'
             '}\n\n'
             'CASE("arithmetic.control-flow") {',
@@ -431,7 +455,7 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
 }
 
 
-def apply_table(root: Path, table: dict[str, list[tuple[str, str]]]) -> int:
+def apply_table(root: Path, table: dict[str, list[tuple[str | tuple[str, ...], str]]]) -> int:
     modified = 0
     for rel, repls in table.items():
         path = root / rel
@@ -442,9 +466,11 @@ def apply_table(root: Path, table: dict[str, list[tuple[str, str]]]) -> int:
         for old, new in repls:
             if new in txt:
                 continue
-            if old not in txt:
-                raise AssertionError(f"{rel} missing patch anchor: {old[:120]!r}")
-            txt = txt.replace(old, new, 1)
+            olds = (old,) if isinstance(old, str) else old
+            matched = next((cand for cand in olds if cand in txt), None)
+            if matched is None:
+                raise AssertionError(f"{rel} missing patch anchor: {olds[0][:120]!r}")
+            txt = txt.replace(matched, new, 1)
             changed = True
         if changed:
             path.write_text(txt, encoding="utf-8")

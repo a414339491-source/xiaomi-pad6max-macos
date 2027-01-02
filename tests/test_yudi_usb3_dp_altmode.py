@@ -112,9 +112,9 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         out = self._compile_and_run_cpp(
             ROOT / "tests/yudi_dpu81_backend_host_test.cpp",
             "dpu81_ext",
-            extra_inc=[str(fix_dir)],
+            extra_inc=[str(fix_dir), str(ROOT / "package/display")],
         )
-        self.assertIn("YUDI_DPU81_MULTILAYER_HOST_TEST_PASS", out)
+        self.assertIn("YUDI_DPU81_CONTRACT_HOST_TEST_PASS", out)
         self.assertIn("ext-pipe-handover", out)
 
     def test_invariant_1_16k_page_size_mmio_alignment(self) -> None:
