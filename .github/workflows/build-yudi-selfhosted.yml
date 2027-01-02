@@ -959,38 +959,13 @@ jobs:
           assert b"('options')" in kb, "FATAL: ArmDTPlatform::excludeList() missing ('options') in unprelinked kernel"
           PYDATA
 
-          # Build updated 4K ShengAudio.driver with responsive perceptual volume curve (fixes barely-audible bars 1-5)
-          if [ -f "UniXNU-sheng/scripts/build-sheng-audio-hal.py" ]; then
-            python3 - <<'PYVOL'
-          from pathlib import Path
-          p = Path("UniXNU-sheng/hal/ShengAudioPlugIn.c")
-          t = p.read_text(encoding="utf-8")
-          old = (
-              "static const Float32 kMinDb = -36.0f;\n"
-              "static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}\n"
-              "static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}\n"
-              "static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}"
-          )
-          new = (
-              "static const Float32 kMinDb = -26.0f;\n"
-              "static Float32 toDb(Float32 scalar) {const Float32 s = scalar < 0 ? 0 : scalar > 1 ? 1 : scalar; return s <= 0.0f ? kMinDb : kMinDb * (1.0f - powf(s, 0.55f));}\n"
-              "static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0.0f ? 1.0f : powf(1.0f - db / kMinDb, 1.0f / 0.55f);}\n"
-              "static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}"
-          )
-          t_norm = t.replace("\r\n", "\n")
-          assert old in t_norm, "Failed to match ShengAudioPlugIn.c volume curve"
-          p.write_text(t_norm.replace(old, new, 1), encoding="utf-8")
-          print("Patched ShengAudioPlugIn.c with responsive perceptual volume curve (-26..0 dB, s^0.55)")
-          PYVOL
-            python3 UniXNU-sheng/scripts/build-sheng-audio-hal.py artifacts/audio-hal arm64e-apple-macos27.0
-            if [ "$YUDI_HAL_PAGESIZE" != "4096" ]; then
-              codesign --force --sign - --pagesize "$YUDI_HAL_PAGESIZE" --identifier org.unixnu.sheng.audio artifacts/audio-hal/ShengAudio.driver
-              codesign --verify --strict artifacts/audio-hal/ShengAudio.driver
-              HAL_CDHASH=$(codesign --display --verbose=4 artifacts/audio-hal/ShengAudio.driver 2>&1 | awk -F= '/^CDHash=/{print $2}')
-              printf '{\n  "cdhash": "%s",\n  "pagesize": %s\n}\n' "$HAL_CDHASH" "$YUDI_HAL_PAGESIZE" > artifacts/audio-hal/trust.json
-              echo "Re-signed ShengAudio.driver for ${YUDI_HAL_PAGESIZE}B pages: CDHash=$HAL_CDHASH"
-            fi
-            git -C UniXNU-sheng checkout -- hal/ShengAudioPlugIn.c || true
+          # Build ShengAudio.driver with yudi linear perceived loudness curve (-60..0 dB) & symmetric S16 mixing
+          if [ -f "yudi-port-lab/scripts/build_yudi_audio_hal.py" ]; then
+            python3 yudi-port-lab/scripts/build_yudi_audio_hal.py \
+              --sheng UniXNU-sheng \
+              --out artifacts/audio-hal \
+              --target arm64e-apple-macos27.0 \
+              --pagesize "$YUDI_HAL_PAGESIZE"
           fi
 
           # Build YudiStats v4.0 + yudi-sleepd directly on M1 Pro (3s, zero cloud queue)

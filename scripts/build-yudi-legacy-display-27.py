@@ -14,6 +14,7 @@ import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from yudi_patches import apply_replacements
 from yudi_patches.adsp import ADSP_REPLS
+from yudi_patches.audio_service import patch_sheng_audio_service_source
 from yudi_patches.backlight import BL_REPLS
 from yudi_patches.battery_fastcharge import build_battery_fastcharge
 from yudi_patches.bluetooth import build_bluetooth
@@ -1958,7 +1959,9 @@ compile_c(KITS / 'YudiCs35l43.c', AUDIO_OUT / 'YudiCs35l43.o', extra=('-I', str(
 compile_c(KITS / 'YudiAudioReach.c', AUDIO_OUT / 'YudiAudioReach.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'ShengGpr.c', AUDIO_OUT / 'ShengGpr.o', extra=('-I', str(KITS)))
 compile_cpp(KITS / 'YudiAudioProbe.cpp', AUDIO_OUT / 'YudiAudioProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
-compile_cpp(KITS / 'ShengAudioService.cpp', AUDIO_OUT / 'ShengAudioService.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
+audio_svc_src = AUDIO_OUT / 'ShengAudioService.cpp'
+audio_svc_src.write_text(patch_sheng_audio_service_source((KITS / 'ShengAudioService.cpp').read_text()))
+compile_cpp(audio_svc_src, AUDIO_OUT / 'ShengAudioService.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
 audio_late = AUDIO_OUT / 'ShengAudioService.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
      AUDIO_OUT / 'ShengAudioService.o', audio_late])
