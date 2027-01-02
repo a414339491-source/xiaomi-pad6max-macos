@@ -1876,8 +1876,10 @@ compile_cpp(dwc_src, USB_OUT / 'QcomDwc3.o', usb_flags)
 compile_cpp(KITS / 'YudiUsbCdc.cpp', USB_OUT / 'YudiUsbCdc.o', ('-I', str(KITS), '-mgeneral-regs-only'))
 usb_probe_src = USB_OUT / 'UsbProbe.cpp'
 usb_probe_txt = (KITS / 'UsbProbe.cpp').read_text()
+usb_probe_decl_old = 'extern "C" void qcom_dwc3_host_load(int);'
+require(usb_probe_decl_old in usb_probe_txt, 'UsbProbe.cpp missing qcom_dwc3_host_load declaration')
 usb_probe_txt = usb_probe_txt.replace(
-    'extern "C" void qcom_dwc3_host_load(int);',
+    usb_probe_decl_old,
     'extern "C" void qcom_dwc3_host_load(int);\n'
     'extern "C" bool qcom_dwc3_bring_up_beside(void);\n'
     'extern "C" bool qcom_dwc3_publish_beside(int (*)(void), int (*)(void));\n'
@@ -1888,8 +1890,10 @@ usb_probe_txt = usb_probe_txt.replace(
     'extern "C" int boot_reset_mark_bootloader(char *, unsigned);',
     1
 )
+usb_probe_sleep_old = '    IOSleep(3000);\n'
+require(usb_probe_sleep_old in usb_probe_txt, 'UsbProbe.cpp missing IOSleep(3000) anchor')
 usb_probe_txt = usb_probe_txt.replace(
-    '    IOSleep(3000);\n',
+    usb_probe_sleep_old,
     '    unsigned usbDelay = 3000;\n'
     '    PE_parse_boot_argn("usb-delay", &usbDelay, sizeof usbDelay);\n'
     '    if (usbDelay > 60000) usbDelay = 60000;\n'
@@ -1907,12 +1911,19 @@ usb_probe_txt = usb_probe_txt.replace(
     '    if (yudiCdc) {\n'
     '        yudi_usb_cdc_start_async();\n'
     '        if (usbEnabled && qcom_dwc3_bring_up_beside()) {\n'
-    '            qcom_dwc3_host_load((int)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI"));\n'
-    '            void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n'
-    '            if (handle) {\n'
-    '                qcom_dwc3_static_init();\n'
-    '                if (!OSMetaClass::postModLoad(handle)) {\n'
-    '                    (void)qcom_dwc3_publish_beside(&yudi_usb_cdc_pause, &yudi_usb_cdc_resume);\n'
+    '            const OSReturn xdciLoaded = OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI");\n'
+    '            native_usb_stats[21] = (uint32_t)xdciLoaded;\n'
+    '            IOLog("[YUDI-USB] beside AppleUSBXDCI load=0x%x\\n", (unsigned)xdciLoaded);\n'
+    '            if (xdciLoaded != kOSReturnSuccess && xdciLoaded != kOSKextReturnStartStopError) {\n'
+    '                native_usb_stats[0] = (uint32_t)-9;\n'
+    '            } else {\n'
+    '                qcom_dwc3_host_load((int)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI"));\n'
+    '                void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n'
+    '                if (!handle) native_usb_stats[0] = (uint32_t)-10;\n'
+    '                else {\n'
+    '                    qcom_dwc3_static_init();\n'
+    '                    if (OSMetaClass::postModLoad(handle)) native_usb_stats[0] = (uint32_t)-11;\n'
+    '                    else (void)qcom_dwc3_publish_beside(&yudi_usb_cdc_pause, &yudi_usb_cdc_resume);\n'
     '                }\n'
     '            }\n'
     '        }\n'
@@ -1920,8 +1931,10 @@ usb_probe_txt = usb_probe_txt.replace(
     '    }\n',
     1
 )
+usb_probe_en_old = '    unsigned enabled = 0;\n    if (!PE_parse_boot_argn("usb", &enabled, sizeof enabled) || !enabled) return;'
+require(usb_probe_en_old in usb_probe_txt, 'UsbProbe.cpp missing sheng_usb_probe enabled guard')
 usb_probe_txt = usb_probe_txt.replace(
-    '    unsigned enabled = 0;\n    if (!PE_parse_boot_argn("usb", &enabled, sizeof enabled) || !enabled) return;',
+    usb_probe_en_old,
     '    unsigned enabled = 0, yudiCdc = 0;\n    PE_parse_boot_argn("usb", &enabled, sizeof enabled);\n    PE_parse_boot_argn("yudi-cdc", &yudiCdc, sizeof yudiCdc);\n    if (!enabled && !yudiCdc) return;',
     1
 )
@@ -1935,8 +1948,10 @@ usb_probe_new = (
 )
 require(usb_probe_old in usb_probe_txt, 'UsbProbe.cpp missing qcom_dwc3_publish')
 usb_probe_txt = usb_probe_txt.replace(usb_probe_old, usb_probe_new, 1)
+usb_probe_xdci_old = 'if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {native_usb_stats[0] = (uint32_t)-9; thread_terminate(current_thread());}'
+require(usb_probe_xdci_old in usb_probe_txt, 'UsbProbe.cpp missing AppleUSBXDCI load check')
 usb_probe_txt = usb_probe_txt.replace(
-    'if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {native_usb_stats[0] = (uint32_t)-9; thread_terminate(current_thread());}',
+    usb_probe_xdci_old,
     'IOLog("[YUDI-USB] AppleUSBXDCI load=0x%x\\n", (unsigned)loaded);\n'
     '        if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {native_usb_stats[0] = (uint32_t)-9; thread_terminate(current_thread());}',
     1
