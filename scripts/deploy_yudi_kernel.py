@@ -145,6 +145,15 @@ def pack_boot_image(
         else SCRATCH / "assets/SILICIUM_UEFI_yudi_darwinboot_10g_high.fd"
     )
     env = dict(os.environ, LIMA_HOME=str(SCRATCH / "lima-home"))
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_adt = stage_dir / f"{adt_host.stem}.noeff.adt"
+    run([
+        sys.executable,
+        str(CI_DIR / "scripts/patch_yudi_adt.py"),
+        str(adt_host),
+        "-o", str(staged_adt),
+        "--no-effaceable-storage",
+    ])
 
     cmd = [
         str(LIMA_BIN), "shell", "yudi-linux", "--",
@@ -153,7 +162,7 @@ def pack_boot_image(
         "--uefi-fd", vm_path(uefi_fd),
         "--stock-dtb", vm_path(SCRATCH / "assets/yudi-stock/yudi-capep-0x213.dtb"),
         "--kernel-macho", vm_path(kernel_macho),
-        "--adt", vm_path(adt_host),
+        "--adt", vm_path(staged_adt),
         "--root-policies", vm_path(SCRATCH / "assets/vroot-26C5035r/root-policies.bin"),
         "--trustcache", vm_path(trustcache),
         "--data-ramdisk", vm_path(SCRATCH / "assets/flashable-26C5035r/data-seed/scratch-data.img"),

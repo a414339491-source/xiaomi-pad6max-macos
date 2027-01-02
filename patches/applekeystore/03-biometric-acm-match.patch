@@ -1,65 +1,277 @@
 diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index 19984c5..48d6b46 100644
 --- a/NativeKeyStoreEvents.cpp
 +++ b/NativeKeyStoreEvents.cpp
-@@ -420,5 +420,7 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
-     unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
-     if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
+@@ -539,6 +539,163 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
      return writeRc;
  }
-+
-+extern "C" int yudi_fp_consume_acm_match(const uint8_t *acm_ctx, size_t acm_len, uint32_t *uid_out) __attribute__((weak_import));
  
-@@ -711,7 +713,24 @@ class AppleKeyStoreUserClient final : public IOUserClient {
++#if defined(NATIVE_AKS_HOST_TEST)
++extern "C" __attribute__((weak)) int yudi_fp_consume_acm_match(const uint8_t *acm_ctx, size_t acm_len, uint32_t *uid_out) {
++    (void)acm_ctx;
++    (void)acm_len;
++    (void)uid_out;
++    return 0;
++}
++#else
++extern "C" int yudi_fp_consume_acm_match(const uint8_t *acm_ctx, size_t acm_len, uint32_t *uid_out) __attribute__((weak_import));
++#endif
++
++static __attribute__((noinline)) IOReturn tryAcmMatchUnlock(uint64_t acmAddr, uint64_t acmLenRaw, uint32_t uid) {
++    if (&yudi_fp_consume_acm_match == nullptr || acmAddr == 0 || acmLenRaw == 0 || acmLenRaw > 256u) {
++        return kAksUnsupported;
++    }
++    uint8_t acmBuf[256];
++    const size_t acmLen = static_cast<size_t>(acmLenRaw);
++    IOReturn rc = kAksUnsupported;
++    if (native_aks_keybag_copyin(acmAddr, acmBuf, acmLen) == 0) {
++        KeybagLockGuard guard;
++        if (!gKeybag.isLocked() && !gKeybag.isLocked(uid) &&
++            yudi_fp_consume_acm_match(acmBuf, acmLen, nullptr) == 1) {
++            bio_unlock_clear();
++            __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++            rc = kIOReturnSuccess;
++        }
++    }
++    unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn verifyPasswordCall(IOExternalMethodArguments *args) {
++    if (!keybagModeEnabled()) return kAksUnsupported;
++    if (args->scalarInputCount != 5 || !args->scalarInput) return kIOReturnBadArgument;
++    if (isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) return kAksNotFound;
++    KeybagSnapshot snap = snapshotKeybag(passcodeUid(args->scalarInput[0]));
++    if (!snap.initialized) return kAksUnsupported;
++    if (snap.corrupted) return kAksNotPermitted;
++    if (!snap.hasPasscode || !snap.hasEntry) return kAksNotFound;
++
++    const bool withAcm = args->scalarInput[4] != 0;
++    const uint64_t packedAddr = args->scalarInput[2];
++    const uint64_t packedLen = args->scalarInput[3];
++    if (packedAddr == 0 || packedLen == 0u || packedLen > kMaxPackedVerifyBytes || (!withAcm && packedLen < 8u)) {
++        return kIOReturnBadArgument;
++    }
++
++    uint8_t *packed = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kMaxPackedVerifyBytes));
++    if (!packed) return kIOReturnNoMemory;
++    auto freePacked = [&]() {
++        unixnu::aks_crypto::wipeMemory(packed, kMaxPackedVerifyBytes);
++        native_aks_keybag_free_scratch(packed, kMaxPackedVerifyBytes);
++    };
++
++    memset(packed, 0, kMaxPackedVerifyBytes);
++    if (native_aks_keybag_copyin(packedAddr, packed, static_cast<size_t>(packedLen)) != 0) {
++        freePacked();
++        return kIOReturnBadArgument;
++    }
++
++    uint32_t itemCount = 0u, passLen = 0u;
++    bool unpackedOk = false;
++    if (packedLen >= 8u) {
++        itemCount = static_cast<uint32_t>(packed[0]) | (static_cast<uint32_t>(packed[1]) << 8) |
++                    (static_cast<uint32_t>(packed[2]) << 16) | (static_cast<uint32_t>(packed[3]) << 24);
++        passLen = static_cast<uint32_t>(packed[4]) | (static_cast<uint32_t>(packed[5]) << 8) |
++                  (static_cast<uint32_t>(packed[6]) << 16) | (static_cast<uint32_t>(packed[7]) << 24);
++        unpackedOk = (itemCount > 0u && passLen <= kMaxPasscodeBytes &&
++                      static_cast<uint64_t>(8u) + passLen <= packedLen);
++    }
++    if (!withAcm && (!unpackedOk || passLen == 0u)) {
++        freePacked();
++        return kIOReturnBadArgument;
++    }
++
++    uint32_t passHash = 2166136261u;
++    size_t passLenEff = 0u;
++    if (unpackedOk && passLen > 0u) {
++        for (uint32_t i = 0; i < passLen; ++i) {
++            passHash ^= packed[8u + i];
++            passHash *= 16777619u;
++        }
++        passLenEff = passLen;
++        for (uint32_t i = 0; i < passLen; ++i) {
++            if (packed[8u + i] == 0u) { passLenEff = i; break; }
++        }
++    }
++    if (!withAcm && passLenEff == 0u) {
++        freePacked();
++        return kIOReturnBadArgument;
++    }
++
++    auto cb = makeKeybagCallbacks();
++    if (unpackedOk && passLenEff > 0u) {
++        UserKeys keys;
++        const bool derived = keys.derive(cb, packed + 8u, passLenEff, snap);
++        if (!derived) {
++            freePacked();
++            return kIOReturnBadArgument;
++        }
++        int32_t verified = unixnu::aks_keybag::kStatusWrongPasscode;
++        {
++            KeybagLockGuard guard;
++            verified = gKeybag.verifyWithPrepared(keys.current, cb, snap.uid, &keys.pending, !withAcm);
++        }
++        if (verified == unixnu::aks_keybag::kStatusSuccess) {
++            freePacked();
++            return kIOReturnSuccess;
++        }
++        if (&native_aks_call_detail) {
++            native_aks_call_detail(0x4000u + passLen, 1u, passHash, verified);
++        }
++        if (!withAcm) {
++            freePacked();
++            return static_cast<IOReturn>(verified);
++        }
++        if (verified != unixnu::aks_keybag::kStatusWrongPasscode) {
++            freePacked();
++            return static_cast<IOReturn>(verified);
++        }
++    }
++
++    // withAcm fallback: authorize via Touch ID only when keybag is already unlocked (never cold-boot locked)
++    // and a fresh one-shot Goodix TA ACM match token matches item 1, item 0, or the raw payload.
++    IOReturn rc = kAksUnsupported;
++    if (withAcm && &yudi_fp_consume_acm_match != nullptr) {
++        KeybagLockGuard guard;
++        if (!gKeybag.isLocked() && !gKeybag.isLocked(snap.uid)) {
++            bool matched = false;
++            if (unpackedOk && itemCount >= 2u) {
++                const uint64_t off1 = 8u + ((static_cast<uint64_t>(passLen) + 3u) & ~3ULL);
++                if (off1 + 4u <= packedLen) {
++                    const uint32_t item1Len = static_cast<uint32_t>(packed[off1]) |
++                                              (static_cast<uint32_t>(packed[off1 + 1u]) << 8) |
++                                              (static_cast<uint32_t>(packed[off1 + 2u]) << 16) |
++                                              (static_cast<uint32_t>(packed[off1 + 3u]) << 24);
++                    if (item1Len > 0u && item1Len <= 256u && off1 + 4u + item1Len <= packedLen &&
++                        yudi_fp_consume_acm_match(packed + off1 + 4u, item1Len, nullptr) == 1) {
++                        matched = true;
++                    }
++                }
++            }
++            if (!matched && unpackedOk && passLen > 0u && passLen <= 256u &&
++                yudi_fp_consume_acm_match(packed + 8u, passLen, nullptr) == 1) {
++                matched = true;
++            }
++            if (!matched && packedLen <= 256u &&
++                yudi_fp_consume_acm_match(packed, static_cast<size_t>(packedLen), nullptr) == 1) {
++                matched = true;
++            }
++            if (matched) rc = kIOReturnSuccess;
++        }
++    }
++    freePacked();
++    return rc;
++}
++
+ struct DerWriter {
+     uint8_t *p; size_t cap, n = 0; bool ok = true;
+     void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
+@@ -974,8 +1131,10 @@ public:
+                                             args->scalarInputCount >= 3 && args->scalarInput[2] != 0;
                      if (scalarPass) {
                          if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {
 -                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.
+-                            rc = kAksUnsupported;
 +                            // ACM handle: never verify as passcode (wrong guess counts toward backoff).
 +                            // Authorize via Touch ID only when keybag is already unlocked (never cold-boot locked)
 +                            // and a fresh one-shot Goodix TA ACM match token matches this handle.
-                             rc = kAksUnsupported;
-+                            if (&yudi_fp_consume_acm_match != nullptr &&
-+                                args->scalarInput[1] != 0 &&
-+                                args->scalarInput[2] > 0 &&
-+                                args->scalarInput[2] <= 256u) {
-+                                uint8_t acmBuf[256];
-+                                const size_t acmLen = static_cast<size_t>(args->scalarInput[2]);
-+                                if (native_aks_keybag_copyin(args->scalarInput[1], acmBuf, acmLen) == 0) {
-+                                    KeybagLockGuard guard;
-+                                    if (!gKeybag.isLocked() &&
-+                                        yudi_fp_consume_acm_match(acmBuf, acmLen, nullptr) == 1) {
-+                                        rc = kIOReturnSuccess;
-+                                    }
-+                                }
-+                                unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);
-+                            }
++                            rc = tryAcmMatchUnlock(args->scalarInput[1], args->scalarInput[2], snap.uid);
                              break;
                          }
                          if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {
-@@ -917,9 +936,26 @@ class AppleKeyStoreUserClient final : public IOUserClient {
-                 rc = kAksNotFound;
-                 break;
+@@ -1185,94 +1344,7 @@ public:
              }
-             if (args->scalarInput[4] != 0) {
--                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.
-+                // ACM handle: never verify as passcode (wrong guess counts toward backoff).
-+                // Authorize via Touch ID only when keybag is already unlocked (never cold-boot locked)
-+                // and a fresh one-shot Goodix TA ACM match token matches this handle.
-                 rc = kAksUnsupported;
-+                if (&yudi_fp_consume_acm_match != nullptr &&
-+                    args->scalarInput[2] != 0 &&
-+                    args->scalarInput[3] > 0 &&
-+                    args->scalarInput[3] <= 256u) {
-+                    uint8_t acmBuf[256];
-+                    const size_t acmLen = static_cast<size_t>(args->scalarInput[3]);
-+                    if (native_aks_keybag_copyin(args->scalarInput[2], acmBuf, acmLen) == 0) {
-+                        KeybagLockGuard guard;
-+                        if (!gKeybag.isLocked() &&
-+                            yudi_fp_consume_acm_match(acmBuf, acmLen, nullptr) == 1) {
-+                            rc = kIOReturnSuccess;
-+                        }
-+                    }
-+                    unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);
-+                }
-                 break;
-             }
-             const uint64_t packedAddr = args->scalarInput[2];
+             break;
+         }
+-        case kSelVerifyPassword: {
+-            if (!keybagModeEnabled()) break;
+-            if (args->scalarInputCount != 5 || !args->scalarInput) {
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            if (isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+-                rc = kAksNotFound;
+-                break;
+-            }
+-            KeybagSnapshot snap = snapshotKeybag(passcodeUid(args->scalarInput[0]));
+-            if (!snap.initialized) break;
+-            if (snap.corrupted) {
+-                rc = kAksNotPermitted;
+-                break;
+-            }
+-            if (!snap.hasPasscode || !snap.hasEntry) {
+-                rc = kAksNotFound;
+-                break;
+-            }
+-            // MKBVerifyACMPasswordWithContext sets input[4]: item 0 is still the typed passcode and item 1 carries
+-            // the ACM data. Verify item 0; on mismatch report Unsupported without counting a passcode guess, so a
+-            // caller that passes an ACM handle in item 0 does not consume the user's failed attempts.
+-            const bool withAcm = args->scalarInput[4] != 0;
+-            const uint64_t packedAddr = args->scalarInput[2];
+-            const uint64_t packedLen = args->scalarInput[3];
+-            if (packedAddr == 0 || packedLen < 8u || packedLen > kMaxPackedVerifyBytes) {
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            uint8_t packed[kMaxPackedVerifyBytes];
+-            memset(packed, 0, sizeof packed);
+-            if (native_aks_keybag_copyin(packedAddr, packed, static_cast<size_t>(packedLen)) != 0) {
+-                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            // _aks_pack_data layout: LE u32 item count, then per item LE u32 length + payload padded to 4 bytes.
+-            // Item 0 is the typed passcode; an optional item 1 carries ACM data for the with-ACM call.
+-            const uint32_t itemCount = static_cast<uint32_t>(packed[0]) |
+-                                       (static_cast<uint32_t>(packed[1]) << 8) |
+-                                       (static_cast<uint32_t>(packed[2]) << 16) |
+-                                       (static_cast<uint32_t>(packed[3]) << 24);
+-            const uint32_t passLen = static_cast<uint32_t>(packed[4]) |
+-                                     (static_cast<uint32_t>(packed[5]) << 8) |
+-                                     (static_cast<uint32_t>(packed[6]) << 16) |
+-                                     (static_cast<uint32_t>(packed[7]) << 24);
+-            if (itemCount == 0u || passLen == 0u || passLen > kMaxPasscodeBytes ||
+-                static_cast<uint64_t>(8u) + passLen > packedLen) {
+-                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            // PAM treats the passcode as a C string. The password sheet's LACSecureData can include a NUL
+-            // terminator and padding after it; truncate at the first NUL before deriving the key.
+-            uint32_t passHash = 2166136261u;
+-            for (uint32_t i = 0; i < passLen; ++i) {
+-                passHash ^= packed[8u + i];
+-                passHash *= 16777619u;
+-            }
+-            size_t passLenEff = passLen;
+-            for (uint32_t i = 0; i < passLen; ++i) {
+-                if (packed[8u + i] == 0u) { passLenEff = i; break; }
+-            }
+-            if (passLenEff == 0u) {
+-                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            auto cb = makeKeybagCallbacks();
+-            UserKeys keys;
+-            const bool derived = keys.derive(cb, packed + 8, passLenEff, snap);
+-            unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+-            if (!derived) {
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            KeybagLockGuard guard;
+-            int32_t verified = gKeybag.verifyWithPrepared(keys.current, cb, snap.uid, &keys.pending, !withAcm);
+-            if (verified != unixnu::aks_keybag::kStatusSuccess && &native_aks_call_detail) {
+-                // Keep the failed call's raw item-0 length and non-reversible FNV hash in the diagnostic ring
+-                // (selector 0x4000 + length) so the caller's passcode data can be identified without logging it.
+-                native_aks_call_detail(0x4000u + passLen, 1u, passHash, verified);
+-            }
+-            if (withAcm && verified == unixnu::aks_keybag::kStatusWrongPasscode) verified = kAksUnsupported;
+-            rc = static_cast<IOReturn>(verified);
+-            break;
+-        }
++        case kSelVerifyPassword: rc = verifyPasswordCall(args); break;
+         case kSelSaveBag: {
+             if (!keybagModeEnabled()) break;
+             if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0) {

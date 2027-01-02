@@ -140,6 +140,32 @@ def main() -> int:
             "so --data-ramdisk (scratch-data.img) is required or DarwinBoot will refuse boot!"
         )
 
+    # Guard against APFS Error 92 / SecureToken failure when /defaults/no-effaceable-storage != 1.
+    adt_no_effaceable = False
+    if not args.allow_unsafe_args:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import patch_yudi_adt  # noqa: E402
+        try:
+            adt_root = patch_yudi_adt.parse_adt(adt_bytes)
+        except Exception as exc:
+            raise SystemExit(
+                f"ABORT: {args.adt} failed ADT parse while verifying /defaults/no-effaceable-storage=1: {exc}"
+            ) from exc
+        defaults_node = adt_root.find("/defaults")
+        no_eff_val = None
+        if defaults_node is not None:
+            for pname, _, pval in defaults_node.properties:
+                if pname == "no-effaceable-storage":
+                    no_eff_val = pval
+                    break
+        if no_eff_val != b"\x01\x00\x00\x00":
+            raise SystemExit(
+                f"ABORT: {args.adt} missing /defaults/no-effaceable-storage=1 "
+                f"(got {no_eff_val!r}); patch with scripts/patch_yudi_adt.py --no-effaceable-storage "
+                "to prevent APFS Error 92 / SecureToken password-change failure!"
+            )
+        adt_no_effaceable = True
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     payload_img = args.out_dir / "payload.img"
     boot_img = args.out_dir / "boot-yudi-macos-26C5035r.img"
@@ -241,6 +267,7 @@ def main() -> int:
         "payload_size_mib": size_mib,
         "kernel_macho_sha256": hashlib.sha256(args.kernel_macho.read_bytes()).hexdigest(),
         "adt_sha256": hashlib.sha256(args.adt.read_bytes()).hexdigest(),
+        "adt_no_effaceable_storage": adt_no_effaceable,
         "root_policies_sha256": hashlib.sha256(args.root_policies.read_bytes()).hexdigest(),
         "kernel_args": args.kernel_args,
         "ram_test_command": f"fastboot boot {boot_img}",

@@ -1152,7 +1152,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
     def test_aks_offstack_slot_io_patch_and_compiled_cpp17(self) -> None:
         patch_02 = (REPO / "patches/applekeystore/02-keybag-offstack-slot-io.patch").read_text(encoding="utf-8")
         for req in (
-            "-        uint8_t raw[kSlotSize];",
+            "-    uint8_t raw_[kSlotSize] = {};",
+            "+class ScopedSlotImage {",
             "+        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));",
             "+        cb.freeScratch(cb.ctx, raw, kSlotSize);",
             "-            uint8_t zeros[kSlotSize];",
@@ -1163,7 +1164,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "+            err = ENOMEM;",
             "+            IOFreeData(zeros, unixnu::aks_keybag::kSlotSize);",
             "-    uint8_t outRaw[3584];",
-            "+    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));",
+            "+    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kTotalCap));",
         ):
             self.assertIn(req, patch_02)
 

@@ -549,6 +549,7 @@ jobs:
           # before CPU TTBR0 switch, dead idle-return preemption recovery, canceled scanout wait & UBWQ companion query).
           GOP_SHA="526b52c"
           ADRENO_SHA="9bf9160"
+          AKS_SHA="25b0619fcd700be9e3d0289c7a6b7404a6f69df5"
           if ! git -C UniXNU/drivers/GopFramebuffer cat-file -e "${GOP_SHA}^{commit}" 2>/dev/null; then
             git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin "$GOP_SHA" || git_retry git -C UniXNU/drivers/GopFramebuffer fetch --unshallow origin || git_retry git -C UniXNU/drivers/GopFramebuffer fetch origin main
           fi
@@ -559,8 +560,17 @@ jobs:
             git_retry git -C UniXNU/drivers/Adreno740 fetch origin "$ADRENO_SHA" || git_retry git -C UniXNU/drivers/Adreno740 fetch --unshallow origin || git_retry git -C UniXNU/drivers/Adreno740 fetch origin main
           fi
           git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
+          if [ -e UniXNU/drivers/AppleKeyStoreState/.git ]; then
+            git -C UniXNU/drivers/AppleKeyStoreState reset --hard HEAD >/dev/null 2>&1 || true
+            git -C UniXNU/drivers/AppleKeyStoreState clean -fdx >/dev/null 2>&1 || true
+            if ! git -C UniXNU/drivers/AppleKeyStoreState cat-file -e "${AKS_SHA}^{commit}" 2>/dev/null; then
+              git_retry git -C UniXNU/drivers/AppleKeyStoreState fetch --depth=1 origin "$AKS_SHA" || git_retry git -C UniXNU/drivers/AppleKeyStoreState fetch --unshallow origin || git_retry git -C UniXNU/drivers/AppleKeyStoreState fetch origin main
+            fi
+            git -C UniXNU/drivers/AppleKeyStoreState checkout --force "$AKS_SHA"
+          fi
           echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
           echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
+          echo "Pinned AppleKeyStore  @ $(git -C UniXNU/drivers/AppleKeyStoreState rev-parse --short HEAD)"
           # Refresh driver archives inside persistent out/ when driver SHAs or yudi patch sources change (preserves build/xnu cache!)
           STAMP_FILE="UniXNU/out/.yudi_drv_stamp"
           DRV_PATCH_HASH=$(python3 - <<'PYDRVSTAMP'
@@ -571,6 +581,7 @@ jobs:
               (Path("yudi-port-lab/package"), "*"),
               (Path("yudi-port-lab/scripts/yudi_patches"), "*.py"),
               (Path("yudi-port-lab/drivers/YudiAth11k"), "*"),
+              (Path("yudi-port-lab/patches/applekeystore"), "*.patch"),
           ):
               if d.is_dir():
                   for p in sorted(d.rglob(pat) if d.name == "YudiAth11k" else d.glob(pat)):
@@ -591,11 +602,11 @@ jobs:
           print(h.hexdigest()[:24])
           PYDRVSTAMP
           )
-          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_stage149_sp_nc_v110_rc8_bt_aks_stack_${DRV_PATCH_HASH}"
+          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_${AKS_SHA}_stage149_sp_nc_v110_rc8_bt_aks_stack_${DRV_PATCH_HASH}"
           if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$NEW_STAMP" ]; then
             echo "Driver SHA/patch hash changed -> refreshing cached driver archives (preserving build/xnu)..."
-            find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "adreno740-accelerator" -o -name "sheng-ufs" -o -name "native-legacy-display" -o -name "sheng-source-storage" -o -name "armdt-platform" \) -exec rm -rf {} + 2>/dev/null || true
-            find UniXNU/out/yudi -maxdepth 6 \( -path "*/tree/drivers/GopFramebuffer" -o -path "*/tree/drivers/Adreno740" -o -path "*/tree/drivers/ArmDTPlatform" \) -exec rm -rf {} + 2>/dev/null || true
+            find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "adreno740-accelerator" -o -name "sheng-ufs" -o -name "native-legacy-display" -o -name "sheng-source-storage" -o -name "armdt-platform" -o -name "apple-key-store-state" \) -exec rm -rf {} + 2>/dev/null || true
+            find UniXNU/out/yudi -maxdepth 6 \( -path "*/tree/drivers/GopFramebuffer" -o -path "*/tree/drivers/Adreno740" -o -path "*/tree/drivers/ArmDTPlatform" -o -path "*/tree/drivers/AppleKeyStoreState" \) -exec rm -rf {} + 2>/dev/null || true
             mkdir -p UniXNU/out
             printf '%s\n' "$NEW_STAMP" > "$STAMP_FILE"
           fi
@@ -777,7 +788,7 @@ jobs:
           set -euo pipefail
           cd "$WS_ROOT/yudi-port-lab"
           python3 -m unittest -v test_memory
-          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 -m unittest discover -s tests -t . -v
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" AKS_UPSTREAM_DIR="$WS_ROOT/UniXNU/drivers/AppleKeyStoreState" python3 -m unittest discover -s tests -t . -v
           python3 tests/run_yudi_video_host.py "$WS_ROOT/.cache-qcom-iris"
           UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 scripts/build-yudi-fingerprint-app.py /tmp/yudi-biometricd-ci
           rm -rf /tmp/yudi-biometricd-ci

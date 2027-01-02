@@ -8,6 +8,9 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+#include <sys/kauth.h>
+#endif
 #include "AksDiagExport.h"
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreIdentityFile.h")
 #include "NativeKeyStoreIdentityFile.h"
@@ -147,6 +150,28 @@ int native_aks_caller_is_lastatus(void) {
     proc_selfname(name, (int)sizeof(name));
     name[sizeof(name) - 1] = '\0';
     return strcmp(name, "lastatus") == 0 ? 1 : 0;
+}
+int native_aks_per_user_enabled(void) {
+    static int cached = -2;
+    if (cached == -2) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        int mode = 1;
+#else
+        int mode = 0;
+#endif
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-per-user", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+uint32_t native_aks_caller_uid(void) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    return static_cast<uint32_t>(kauth_getuid());
+#else
+    return 0u;
+#endif
 }
 #ifdef SHENG_HAVE_AKS_KEYBAG_FILE
 static IOLock *volatile gKeybagLock = nullptr;

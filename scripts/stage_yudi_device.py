@@ -1605,6 +1605,9 @@ archives = [
   "build-yudi-legacy-display-27.py",
   "build-yudi-diag-stubs.py"
 ]
+
+[adt.defaults.u32]
+"no-effaceable-storage" = 1
 """
 
 DEFCONFIG_TXT = """\

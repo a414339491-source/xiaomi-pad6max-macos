@@ -1091,7 +1091,7 @@ support.write_text(LEGACY_DISPLAY_SUPPORT_CPP)
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
 keystore_src = KITS / 'YudiKeyStoreProbe.cpp' if (KITS / 'YudiKeyStoreProbe.cpp').is_file() else KITS / 'KeyStoreProbe.cpp'
-compile_cpp(keystore_src, OUT / 'KeyStoreProbe.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/AppleKeyStoreState'), '-DXNU_TARGET_OS_OSX=1'))
+compile_cpp(keystore_src, OUT / 'KeyStoreProbe.o', ('-I', str(KITS), '-I', str(ROOT / 'drivers/AppleKeyStoreState'), '-DXNU_TARGET_OS_OSX=1', '-Wframe-larger-than=1024'))
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'

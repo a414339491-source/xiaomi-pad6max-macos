@@ -90,3 +90,6 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "macos-27.3-26C5035r" = "yudi_macos_26C5035r_defconfig"
+
+[adt.defaults.u32]
+"no-effaceable-storage" = 1

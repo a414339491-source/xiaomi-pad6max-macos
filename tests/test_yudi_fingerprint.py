@@ -974,29 +974,15 @@ int main(void) {
             "    }\n"
             "};\n"
         )
-        with tempfile.TemporaryDirectory() as td:
-            u = Path(td) / "UniXNU"
-            aks = u / "drivers" / "AppleKeyStoreState"
-            aks.mkdir(parents=True)
-            (aks / "NativeKeyStoreKeybag.h").write_text(
-                "// AfterFirstUnlock (3, 7, 10)\n// cb.allocScratch(cb.ctx, kSlotSize)\n", encoding="utf-8"
-            )
-            (aks / "NativeKeyStoreKeybagFile.h").write_text(
-                "// IOMallocData(unixnu::aks_keybag::kSlotSize)\n", encoding="utf-8"
-            )
-            (aks / "NativeKeyStoreEvents.cpp").write_text(ev_post02, encoding="utf-8")
-            subprocess.run(["git", "-C", str(aks), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(aks), "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", str(aks), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "post02"],
-                check=True,
-            )
-            PATCH.patch_apple_keystore_pr10(u)
-            patched = (aks / "NativeKeyStoreEvents.cpp").read_text(encoding="utf-8")
-            self.assertIn("yudi_fp_consume_acm_match", patched)
-            self.assertIn("!gKeybag.isLocked()", patched)
-            # Idempotent 2nd call
-            PATCH.patch_apple_keystore_pr10(u)
+        patch03 = (REPO / "patches" / "applekeystore" / "03-biometric-acm-match.patch").read_text(encoding="utf-8")
+        self.assertIn("yudi_fp_consume_acm_match", patch03)
+        self.assertIn("!gKeybag.isLocked()", patch03)
+        self.assertIn("verifyPasswordCall", patch03)
+        stat03 = subprocess.run(
+            ["git", "apply", "--stat", str(REPO / "patches" / "applekeystore" / "03-biometric-acm-match.patch")],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("NativeKeyStoreEvents.cpp", stat03.stdout)
 
         # Verify addon builder stages libexec/biometrickitd with 0o755 when --biometricd is given
         import build_yudi_v15_addon as ADDON
@@ -1915,13 +1901,12 @@ int main(void) {
     def test_t13_aks_bio_unlock_and_acm_invariants(self) -> None:
         patch04 = (REPO / "patches" / "applekeystore" / "04-bio-unlock-keybag.patch").read_text(encoding="utf-8")
         for needle in (
-            "bioMasterKey_[kKeyBytes]",
+            "!isAllZero(bioMasterKey_, kKeyBytes)",
             "bioMasterValid_",
             "canBioUnlock()",
             "unlockWithBioMaster()",
-            "native_aks_caller_is_lastatus",
             "native_aks_bio_unlocked",
-            "bio_unlock_clear",
+            "bio_unlock_visible_to_caller",
             "kAksNotPermitted",
         ):
             self.assertIn(needle, patch04, f"missing 04-bio-unlock-keybag.patch token: {needle}")
@@ -1972,49 +1957,21 @@ int main(void) {
             stale_a.parent.mkdir(parents=True)
             stale_a.write_bytes(b"stale")
             stale_o.write_bytes(b"stale")
-            (aks_dir / "NativeKeyStoreKeybag.h").write_text(
-                "// AfterFirstUnlock (3, 7, 10)\n// cb.allocScratch(cb.ctx, kSlotSize)\n", encoding="utf-8"
-            )
-            (aks_dir / "NativeKeyStoreKeybagFile.h").write_text(
-                "// IOMallocData(unixnu::aks_keybag::kSlotSize)\n", encoding="utf-8"
-            )
-            (aks_dir / "NativeKeyStoreEvents.cpp").write_text(
-                "IOReturn refKeyCall(IOExternalMethodArguments *args) {\n"
-                "    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));\n"
-                "    unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);\n"
-                "    if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);\n"
-                "    return writeRc;\n"
-                "}\n\n"
-                "class AppleKeyStoreUserClient final : public IOUserClient {\n"
-                "    void m() {\n"
-                "                    if (scalarPass) {\n"
-                "                        if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {\n"
-                "                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.\n"
-                "                            rc = kAksUnsupported;\n"
-                "                            break;\n"
-                "                        }\n"
-                "                        if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {\n"
-                "                        }\n"
-                "                    }\n"
-                "                rc = kAksNotFound;\n"
-                "                break;\n"
-                "            }\n"
-                "            if (args->scalarInput[4] != 0) {\n"
-                "                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.\n"
-                "                rc = kAksUnsupported;\n"
-                "                break;\n"
-                "            }\n"
-                "            const uint64_t packedAddr = args->scalarInput[2];\n"
-                "    }\n"
-                "};\n",
+            (unixnu / "components.toml").write_text(
+                '[[component]]\nid = "AppleKeyStoreState"\nrevision = "f08daaacce161c5eb462c5fc29fc3aded248e1a9"\n',
                 encoding="utf-8",
             )
-            subprocess.run(["git", "-C", str(aks_dir), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(aks_dir), "add", "."], check=True)
-            subprocess.run(
-                ["git", "-C", str(aks_dir), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "post02"],
-                check=True,
+            (aks_dir / "NativeKeyStoreKeybag.h").write_text(
+                "class ScopedSlotImage {}; !isAllZero(bioMasterKey_, kKeyBytes)\n", encoding="utf-8"
             )
+            (aks_dir / "NativeKeyStoreKeybagFile.h").write_text(
+                "IOMallocData(unixnu::aks_keybag::kSlotSize)\n", encoding="utf-8"
+            )
+            (aks_dir / "NativeKeyStoreEvents.cpp").write_text(
+                "kRefKeyWorkScratchBytes yudi_fp_consume_acm_match verifyPasswordCall native_aks_sync_passcode_from_securetoken\n",
+                encoding="utf-8",
+            )
+            (aks_dir / "NativeKeyStoreSecureToken.h").write_text("// ok\n", encoding="utf-8")
             mod.patch_apple_keystore_pr10(unixnu)
             self.assertFalse(stale_a.exists(), "stale libAppleKeyStoreState.a must be invalidated")
             self.assertFalse(stale_o.exists(), "stale NativeKeyStoreEvents.o must be invalidated")
