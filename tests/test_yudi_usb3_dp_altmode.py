@@ -456,6 +456,318 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0, "Expected plural IOSimpleLockLockDisableInterrupts to fail syntax check")
         self.assertIn("IOSimpleLockLockDisableInterrupts", bad.stderr)
 
+    def test_final_xnu_link_weak_imports_and_ubwc_hbb_coalescing(self) -> None:
+        import ast
+        import platform
+
+        # 1. C-Linkage Source Contract (portable across gDpu81 and main's gState)
+        dpu_path = ROOT / "package/YudiDpu81Backend.cpp"
+        dpu_src = dpu_path.read_text(encoding="utf-8")
+        idx_fn = dpu_src.index("uint32_t native_dpu_ubwc_hbb(void)")
+        idx_extc = dpu_src.rindex('extern "C" {', 0, idx_fn)
+        idx_extc_end = dpu_src.index('\n} // extern "C"', idx_extc) if '\n} // extern "C"' in dpu_src[idx_extc:] else dpu_src.rindex("\n}")
+        self.assertLess(idx_extc, idx_fn, 'native_dpu_ubwc_hbb must follow extern "C" {')
+        self.assertLess(idx_fn, idx_extc_end, 'native_dpu_ubwc_hbb must sit inside extern "C" { ... }')
+        self.assertNotIn("\nnamespace {", dpu_src[idx_extc:idx_fn])
+        self.assertNotIn('\n} // extern "C"', dpu_src[idx_extc:idx_fn])
+        fn_body = dpu_src[idx_fn:dpu_src.index("\n}", idx_fn)]
+        self.assertIn("kUbwcDefaultHbb", fn_body)
+        self.assertIn("13u", fn_body)
+        self.assertIn("20u", fn_body)
+
+        # Extract YudiDiagStubs.c payload directly from stage_yudi_device.DIAG_STUBS_PY via AST
+        stg_ast = ast.parse((ROOT / "scripts/stage_yudi_device.py").read_text(encoding="utf-8"))
+        diag_stubs_py = None
+        for node in stg_ast.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "DIAG_STUBS_PY":
+                        diag_stubs_py = ast.literal_eval(node.value)
+        self.assertIsNotNone(diag_stubs_py, "DIAG_STUBS_PY not found in stage_yudi_device.py")
+        stubs_ast = ast.parse(diag_stubs_py)
+        stubs_c = None
+        for node in ast.walk(stubs_ast):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "write_text"
+                and node.args
+            ):
+                stubs_c = ast.literal_eval(node.args[0])
+                break
+        self.assertIsNotNone(stubs_c, "YudiDiagStubs.c write_text payload not found in DIAG_STUBS_PY")
+        self.assertIn('__attribute__((weak, visibility("hidden"))) void boot_log_step(const char *stage)', stubs_c)
+        self.assertIn('__attribute__((weak, visibility("hidden"))) uint32_t native_dpu_ubwc_hbb(void)', stubs_c)
+
+        with tempfile.TemporaryDirectory(prefix="yudi_xnu_link_", dir="/tmp") as td:
+            tmp = Path(td)
+            stubs_src = tmp / "YudiDiagStubs.c"
+            stubs_src.write_text(stubs_c, encoding="utf-8")
+
+            # 2. DIAG_STUBS_PY compile & weak-symbol verification (unmodified arm64 source on Darwin/arm64)
+            if sys.platform == "darwin" or platform.machine() in ("arm64", "aarch64"):
+                stubs_arm64_obj = tmp / "YudiDiagStubs_arm64.o"
+                stubs_arm64_arc = tmp / "libYudiDiagStubs_arm64.a"
+                arm64_cc = [
+                    "clang",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-c",
+                    str(stubs_src),
+                    "-o",
+                    str(stubs_arm64_obj),
+                ]
+                if sys.platform == "darwin":
+                    arm64_cc[1:1] = ["-target", "arm64-apple-macos15.0"]
+                comp_stubs = subprocess.run(arm64_cc, capture_output=True, text=True)
+                self.assertEqual(comp_stubs.returncode, 0, f"YudiDiagStubs.c compile failed:\n{comp_stubs.stderr}")
+                subprocess.run(["ar", "rcs", str(stubs_arm64_arc), str(stubs_arm64_obj)], check=True)
+                if sys.platform == "darwin":
+                    nm_m = subprocess.check_output(["nm", "-m", str(stubs_arm64_arc)], text=True)
+                    self.assertRegex(nm_m, r"weak private external.*_boot_log_step")
+                    self.assertRegex(nm_m, r"weak private external.*_native_dpu_ubwc_hbb")
+
+            # 3. Darwin Kernel.framework -mkernel -c strong export audit
+            if sys.platform == "darwin":
+                sdk_res = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+                kf_headers = Path(sdk_res.stdout.strip()) / "System/Library/Frameworks/Kernel.framework/Headers"
+                if sdk_res.returncode == 0 and (kf_headers / "IOKit/IOLocks.h").is_file():
+                    res_inc = Path(subprocess.check_output(["clang++", "-print-resource-dir"], text=True).strip()) / "include"
+                    dpu_kobj = tmp / "YudiDpu81Backend_kern.o"
+                    iolib_h = kf_headers / "IOKit/IOLib.h"
+                    extra_compat: list[str] = []
+                    if iolib_h.is_file() and "IOMallocData" not in iolib_h.read_text(encoding="utf-8", errors="ignore"):
+                        compat_h = tmp / "xnu12377_iokit_compat.h"
+                        compat_h.write_text(
+                            "#pragma once\n"
+                            "#include <IOKit/IOLib.h>\n"
+                            "#ifndef IOMallocData\n"
+                            'extern "C" void *IOMallocData(vm_size_t size);\n'
+                            "#endif\n"
+                            "#ifndef IOFreeData\n"
+                            'extern "C" void IOFreeData(void *address, vm_size_t size);\n'
+                            "#endif\n",
+                            encoding="utf-8",
+                        )
+                        extra_compat = ["-include", str(compat_h)]
+                    kcmd = [
+                        "clang++",
+                        "-std=gnu++17",
+                        "-target",
+                        "arm64-apple-macos15.0",
+                        "-mkernel",
+                        "-DXNU_TARGET_OS_OSX=1",
+                        "-nostdinc",
+                        "-nostdinc++",
+                        f"-I{kf_headers}",
+                        f"-I{res_inc}",
+                        f"-I{ROOT / 'tests/fixtures'}",
+                        f"-I{ROOT / 'package'}",
+                        f"-I{ROOT / 'package/display'}",
+                        *extra_compat,
+                        "-mgeneral-regs-only",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-Wno-unused-parameter",
+                        "-Wno-unused-function",
+                        "-c",
+                        str(dpu_path),
+                        "-o",
+                        str(dpu_kobj),
+                    ]
+                    kc = subprocess.run(kcmd, capture_output=True, text=True)
+                    self.assertEqual(kc.returncode, 0, f"YudiDpu81Backend.cpp -mkernel compile failed:\n{kc.stderr}")
+                    nm_g = subprocess.check_output(["nm", "-g", str(dpu_kobj)], text=True)
+                    self.assertRegex(nm_g, r"(?m)\bT _native_dpu_ubwc_hbb$")
+                    nm_m_k = subprocess.check_output(["nm", "-m", str(dpu_kobj)], text=True)
+                    self.assertRegex(nm_m_k, r"external _native_dpu_ubwc_hbb")
+                    self.assertNotRegex(nm_m_k, r"weak.*_native_dpu_ubwc_hbb")
+
+            # 4. Host ASan+UBSan ld64 link coalescing + negative unresolved-symbol counterexample
+            host_stubs_c = stubs_c
+            if platform.machine() not in ("arm64", "aarch64"):
+                host_stubs_c = host_stubs_c.replace('__asm__ volatile("dsb sy" ::: "memory");', "__atomic_thread_fence(__ATOMIC_SEQ_CST);")
+            host_stubs_src = tmp / "YudiDiagStubs_host.c"
+            host_stubs_obj = tmp / "YudiDiagStubs_host.o"
+            host_stubs_arc = tmp / "libYudiDiagStubs.a"
+            host_stubs_src.write_text(host_stubs_c, encoding="utf-8")
+            subprocess.run(
+                ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-c", str(host_stubs_src), "-o", str(host_stubs_obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(["ar", "rcs", str(host_stubs_arc), str(host_stubs_obj)], check=True)
+
+            dpu_host_obj = tmp / "YudiDpu81Backend_host.o"
+            late_arc = tmp / "libLate.a"
+            comp_dpu = subprocess.run(
+                [
+                    "clang++",
+                    "-DYUDI_DPU81_HOST_TEST=1",
+                    "-std=gnu++17",
+                    f"-I{ROOT / 'tests/fixtures'}",
+                    f"-I{ROOT / 'package'}",
+                    f"-I{ROOT / 'package/display'}",
+                    "-fsanitize=address,undefined",
+                    "-c",
+                    str(dpu_path),
+                    "-o",
+                    str(dpu_host_obj),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp_dpu.returncode, 0, f"YudiDpu81Backend host compile failed:\n{comp_dpu.stderr}")
+            subprocess.run(["ar", "rcs", str(late_arc), str(dpu_host_obj)], check=True)
+
+            caller_stubs_only = tmp / "caller_stubs.cpp"
+            caller_stubs_only.write_text(
+                '#include <assert.h>\n'
+                '#include <stdint.h>\n'
+                'extern "C" {\n'
+                'void boot_log_step(const char *) __attribute__((weak_import));\n'
+                'uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));\n'
+                '}\n'
+                'int main() {\n'
+                '    boot_log_step("dp");\n'
+                '    assert(native_dpu_ubwc_hbb() == 16u);\n'
+                '    return 0;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            caller_coalesce = tmp / "caller_coalesce.cpp"
+            caller_coalesce.write_text(
+                '#include <assert.h>\n'
+                '#include <stdint.h>\n'
+                'extern "C" {\n'
+                'void boot_log_step(const char *) __attribute__((weak_import));\n'
+                'uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));\n'
+                'const void *yudi_dpu81_backend_ops(void);\n'
+                '__attribute__((weak)) bool sheng_display_standby_mmio_ready(void) { return true; }\n'
+                '__attribute__((weak)) bool sheng_display_standby_clocks_gated(void) { return false; }\n'
+                '__attribute__((weak)) bool sheng_display_standby_mmio_enter(void) { return true; }\n'
+                '__attribute__((weak)) bool sheng_display_standby_clocks_enter(void) { return true; }\n'
+                '__attribute__((weak)) void sheng_display_standby_mmio_exit(void) {}\n'
+                '}\n'
+                'int main() {\n'
+                '    assert(yudi_dpu81_backend_ops() != nullptr);\n'
+                '    boot_log_step("dp");\n'
+                '    assert(native_dpu_ubwc_hbb() == 16u);\n'
+                '    return 0;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            strong_17_src = tmp / "strong_17.cpp"
+            strong_17_obj = tmp / "strong_17.o"
+            strong_17_arc = tmp / "libStrong17.a"
+            strong_17_src.write_text(
+                '#include <stdint.h>\n'
+                'extern "C" {\n'
+                'uint32_t native_dpu_ubwc_hbb(void) { return 17u; }\n'
+                'const void *yudi_dpu81_backend_ops(void) { static const int kTag = 1; return &kTag; }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", "-c", str(strong_17_src), "-o", str(strong_17_obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(["ar", "rcs", str(strong_17_arc), str(strong_17_obj)], check=True)
+            caller_strong_17 = tmp / "caller_strong_17.cpp"
+            caller_strong_17.write_text(
+                '#include <assert.h>\n'
+                '#include <stdint.h>\n'
+                'extern "C" {\n'
+                'void boot_log_step(const char *) __attribute__((weak_import));\n'
+                'uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));\n'
+                'const void *yudi_dpu81_backend_ops(void);\n'
+                '}\n'
+                'int main() {\n'
+                '    assert(yudi_dpu81_backend_ops() != nullptr);\n'
+                '    boot_log_step("dp");\n'
+                '    assert(native_dpu_ubwc_hbb() == 17u);\n'
+                '    return 0;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            force_flag = f"-Wl,-force_load,{host_stubs_arc}" if sys.platform == "darwin" else f"-Wl,--whole-archive,{host_stubs_arc},--no-whole-archive"
+
+            # 4a. Negative link test: without libYudiDiagStubs.a / libLate.a
+            neg_bin = tmp / "neg_bin"
+            neg = subprocess.run(
+                ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", str(caller_stubs_only), "-o", str(neg_bin)],
+                capture_output=True,
+                text=True,
+            )
+            if sys.platform == "darwin":
+                self.assertNotEqual(neg.returncode, 0, "Expected unresolved weak_import symbols to fail ld64 link")
+                self.assertIn("boot_log_step", neg.stderr)
+                self.assertIn("native_dpu_ubwc_hbb", neg.stderr)
+            else:
+                # On ELF (Linux), __attribute__((weak_import)) lowers to STB_WEAK undefined (resolves to 0x0).
+                if neg.returncode == 0:
+                    neg_run = subprocess.run([str(neg_bin)], capture_output=True, text=True)
+                    self.assertNotEqual(neg_run.returncode, 0, "Expected unresolved ELF STB_WEAK call to crash/fail")
+                else:
+                    self.assertIn("boot_log_step", neg.stderr)
+                    self.assertIn("native_dpu_ubwc_hbb", neg.stderr)
+                caller_strong_imp = tmp / "caller_strong_imp.cpp"
+                caller_strong_imp.write_text(
+                    caller_stubs_only.read_text(encoding="utf-8").replace("__attribute__((weak_import))", ""),
+                    encoding="utf-8",
+                )
+                neg_strong_bin = tmp / "neg_strong_bin"
+                neg_strong = subprocess.run(
+                    ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", str(caller_strong_imp), "-o", str(neg_strong_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(neg_strong.returncode, 0, "Expected unresolved strong symbols to fail ELF link")
+                self.assertIn("boot_log_step", neg_strong.stderr)
+                self.assertIn("native_dpu_ubwc_hbb", neg_strong.stderr)
+                ok_strong_bin = tmp / "ok_strong_bin"
+                ok_strong = subprocess.run(
+                    ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", str(caller_strong_imp), force_flag, "-o", str(ok_strong_bin)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(ok_strong.returncode, 0, f"Strong-import ELF link with stubs failed:\n{ok_strong.stderr}")
+
+            # 4b. Standalone stub link: caller + -Wl,-force_load,libYudiDiagStubs.a
+            stub_bin = tmp / "stub_bin"
+            st_link = subprocess.run(
+                ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", str(caller_stubs_only), force_flag, "-o", str(stub_bin)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(st_link.returncode, 0, f"Standalone stub link failed:\n{st_link.stderr}")
+            st_run = subprocess.run([str(stub_bin)], capture_output=True, text=True)
+            self.assertEqual(st_run.returncode, 0, f"Standalone stub run failed:\n{st_run.stderr}")
+
+            # 4c. Coalesced link in BOTH archive orders (YudiDpu81Backend + strong-17 override proof)
+            for tag, caller_src, link_args in (
+                ("late_first", caller_coalesce, [str(late_arc), force_flag]),
+                ("stubs_first", caller_coalesce, [force_flag, str(late_arc)]),
+                ("strong17_first", caller_strong_17, [str(strong_17_arc), force_flag]),
+                ("stubs_before_strong17", caller_strong_17, [force_flag, str(strong_17_arc)]),
+            ):
+                cbin = tmp / f"coalesce_{tag}"
+                cl = subprocess.run(
+                    ["clang++", "-std=gnu++17", "-fsanitize=address,undefined", str(caller_src), *link_args, "-o", str(cbin)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(cl.returncode, 0, f"Coalesced link ({tag}) failed:\n{cl.stderr}")
+                cr = subprocess.run([str(cbin)], capture_output=True, text=True)
+                self.assertEqual(cr.returncode, 0, f"Coalesced run ({tag}) failed:\n{cr.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

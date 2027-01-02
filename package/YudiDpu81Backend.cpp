@@ -2057,9 +2057,9 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     }
     unsigned hbbArg = kUbwcDefaultHbb;
     if (PE_parse_boot_argn("gpu-hbb", &hbbArg, sizeof(hbbArg)) && hbbArg >= 13u && hbbArg <= 17u) {
-        st->hbb = hbbArg;
+        __atomic_store_n(&st->hbb, hbbArg, __ATOMIC_RELEASE);
     } else {
-        st->hbb = kUbwcDefaultHbb;
+        __atomic_store_n(&st->hbb, kUbwcDefaultHbb, __ATOMIC_RELEASE);
     }
 #else
     if (!st->io.rdMdp) return false;
@@ -2846,6 +2846,12 @@ void sheng_dpu9_kick_deferred_stop(void) {
 bool native_dpu_ubwc_ready(void) {
     auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     return st ? __atomic_load_n(&st->ubwcReady, __ATOMIC_ACQUIRE) : false;
+}
+
+uint32_t native_dpu_ubwc_hbb(void) {
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    const uint32_t hbb = st ? __atomic_load_n(&st->hbb, __ATOMIC_ACQUIRE) : 0u;
+    return (hbb >= 13u && hbb <= 20u) ? hbb : kUbwcDefaultHbb;
 }
 
 bool native_adreno_dpu_ubwc_ready(void) {
