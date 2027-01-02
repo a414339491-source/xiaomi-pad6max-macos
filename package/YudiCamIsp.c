@@ -8,8 +8,9 @@
  *   2. 10-bit black-level subtraction (blk = 64 -> 0..959 linear range)
  *   3. Temporal EMA auto-exposure & gray-world AWB (7/8 history + 1/8 new, flicker-free)
  *   4. 3x3 fixed-point sRGB Color Correction Matrix (unit row sums -> neutral white, vivid color)
- *   5. 1024-entry piecewise sRGB 2.2 gamma LUT (clean shadows, zero 8-bit posterization)
- *   6. Fast 2-pixel paired BT.601 YUY2 (YUYV 4:2:2) & NV12 output + AE telemetry export
+ *   5. 1024-entry piecewise sRGB 2.2 gamma LUT + gentle Q8 tone contrast curve
+ *   6. Fast 2-pixel paired ITU-R BT.709 limited-range YUY2 (YUYV 4:2:2) & NV12 output
+ *      with shadow-attenuated ~1.28x chroma saturation boost + AE telemetry export
  */
 #include "QcomCamIsp.h"
 
@@ -165,6 +166,58 @@ static inline uint8_t clamp_u8(int32_t v)
     if (v < 0) return 0U;
     if (v > 255) return 255U;
     return (uint8_t)v;
+}
+
+static inline uint8_t clamp_range_u8(int32_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo) return (uint8_t)lo;
+    if (v > hi) return (uint8_t)hi;
+    return (uint8_t)v;
+}
+
+/* Signed division by 65536 with round-to-nearest-zero-symmetric (UBSan-clean, no negative right-shift). */
+static inline int32_t div_round_65536(int32_t x)
+{
+    if (x >= 0) return (x + 32768) / 65536;
+    return -((-x + 32768) / 65536);
+}
+
+/* Gentle Q8 S-curve tone contrast (monotonic, 0->0, 128->128, 255->255, neutral gray preserved). */
+static inline uint8_t apply_tone_contrast(uint8_t x)
+{
+    const int32_t ix = (int32_t)x;
+    const int32_t d  = ix - 128;
+    const int32_t w  = ix * (255 - ix);
+    const int32_t num = d * w;
+    const int32_t delta = (num >= 0) ? ((num + 65536) / 131072) : -((-num + 65536) / 131072);
+    return clamp_u8(ix + delta);
+}
+
+/* Exact ITU-R BT.709 limited-range luma [16, 235]. */
+static inline uint8_t rgb_to_bt709_y(int32_t r, int32_t g, int32_t b)
+{
+    return clamp_range_u8(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16, 16, 235);
+}
+
+/* Shadow-attenuated chroma saturation Q8 (~1.28x = 328/256 for mid/highlights, rolling off for Y < 56). */
+static inline int32_t bt709_sat_q8(int32_t ym)
+{
+    if (ym >= 56) return 328;
+    const int32_t scale = (ym > 16) ? (ym - 16) : 0; /* 0..40 */
+    return (328 * scale) / 40;
+}
+
+/* Exact ITU-R BT.709 limited-range Cb/Cr [16, 240] with exact 128 for neutral gray (R==G==B). */
+static inline void rgb_to_bt709_uv(int32_t r, int32_t g, int32_t b, int32_t sat_q8,
+                                   int32_t *out_du, int32_t *out_dv,
+                                   uint8_t *out_u, uint8_t *out_v)
+{
+    const int32_t du = div_round_65536((-26 * r - 86 * g + 112 * b) * sat_q8);
+    const int32_t dv = div_round_65536((112 * r - 102 * g - 10 * b) * sat_q8);
+    if (out_du) *out_du = du;
+    if (out_dv) *out_dv = dv;
+    *out_u = clamp_range_u8(du + 128, 16, 240);
+    *out_v = clamp_range_u8(dv + 128, 16, 240);
 }
 
 static inline int32_t clamp_10(int32_t v)
@@ -363,13 +416,16 @@ static inline void debayer_px_srgb(const uint8_t *r0, const uint8_t *r1, uint32_
 
     /* Natural 3x3 sRGB Color Correction Matrix (Q8, exact row sums = 256 -> white balance preserved,
      * gentle off-diagonals prevent green-channel underflow / magenta cast in dark eyes & shadows). */
-    const int32_t rc = (333 * rw - 51 * gw -  26 * bw + 128) >> 8;
-    const int32_t gc = (-38 * rw + 332 * gw - 38 * bw + 128) >> 8;
-    const int32_t bc = (-26 * rw - 51 * gw + 333 * bw + 128) >> 8;
+    const int32_t rc_num = 333 * rw - 51 * gw -  26 * bw;
+    const int32_t gc_num = -38 * rw + 332 * gw - 38 * bw;
+    const int32_t bc_num = -26 * rw - 51 * gw + 333 * bw;
+    const int32_t rc = (rc_num >= 0) ? ((rc_num + 128) / 256) : -((-rc_num + 128) / 256);
+    const int32_t gc = (gc_num >= 0) ? ((gc_num + 128) / 256) : -((-gc_num + 128) / 256);
+    const int32_t bc = (bc_num >= 0) ? ((bc_num + 128) / 256) : -((-bc_num + 128) / 256);
 
-    *out_r = gamma10_to_srgb8(rc);
-    *out_g = gamma10_to_srgb8(gc);
-    *out_b = gamma10_to_srgb8(bc);
+    *out_r = apply_tone_contrast(gamma10_to_srgb8(rc));
+    *out_g = apply_tone_contrast(gamma10_to_srgb8(gc));
+    *out_b = apply_tone_contrast(gamma10_to_srgb8(bc));
 }
 
 int qcom_cam_debayer_raw10_to_nv12(const uint8_t *raw, uint32_t raw_w, uint32_t raw_h,
@@ -409,10 +465,11 @@ int qcom_cam_debayer_raw10_to_nv12(const uint8_t *raw, uint32_t raw_w, uint32_t 
             uint8_t r8, g8, b8;
             debayer_px_srgb(r0, r1, sx, fmt, blk, gain_r, gain_g, gain_b, &r8, &g8, &b8);
 
-            y_row[dx] = clamp_u8(((66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8) + 16);
+            const uint8_t yv = rgb_to_bt709_y(r8, g8, b8);
+            y_row[dx] = yv;
             if (uv_row && ((dx & 1U) == 0U)) {
-                uv_row[dx]      = clamp_u8(((-38 * r8 - 74 * g8 + 112 * b8 + 128) >> 8) + 128);
-                uv_row[dx + 1U] = clamp_u8(((112 * r8 - 94 * g8 - 18 * b8 + 128) >> 8) + 128);
+                const int32_t sat_q8 = bt709_sat_q8((int32_t)yv);
+                rgb_to_bt709_uv(r8, g8, b8, sat_q8, NULL, NULL, &uv_row[dx], &uv_row[dx + 1U]);
             }
         }
     }
@@ -467,19 +524,14 @@ int qcom_cam_debayer_raw10_to_yuy2(const uint8_t *raw, uint32_t raw_w, uint32_t 
             const int32_t gm = ((int32_t)g0p + (int32_t)g1p + 1) >> 1;
             const int32_t bm = ((int32_t)b0p + (int32_t)b1p + 1) >> 1;
 
-            const uint8_t y0 = clamp_u8(((66 * r0p + 129 * g0p + 25 * b0p + 128) >> 8) + 16);
-            const uint8_t y1 = clamp_u8(((66 * r1p + 129 * g1p + 25 * b1p + 128) >> 8) + 16);
-            int32_t du = (-38 * rm - 74 * gm + 112 * bm + 128) >> 8;
-            int32_t dv = (112 * rm - 94 * gm -  18 * bm + 128) >> 8;
-            /* Shadow chroma roll-off: suppress high-gain color noise in dark regions (eyes/hair/shadows) */
+            const uint8_t y0 = rgb_to_bt709_y(r0p, g0p, b0p);
+            const uint8_t y1 = rgb_to_bt709_y(r1p, g1p, b1p);
+            /* Shadow-attenuated BT.709 chroma saturation boost (~1.28x, rolling off below Y=56) */
             const int32_t ym = ((int32_t)y0 + (int32_t)y1) >> 1;
-            if (ym < 56) {
-                const int32_t scale = (ym > 16) ? (ym - 16) : 0; /* 0..40 */
-                du = (du * scale) / 40;
-                dv = (dv * scale) / 40;
-            }
-            const uint8_t u8 = clamp_u8(du + 128);
-            const uint8_t v8 = clamp_u8(dv + 128);
+            const int32_t sat_q8 = bt709_sat_q8(ym);
+            int32_t du = 0, dv = 0;
+            uint8_t u8 = 128U, v8 = 128U;
+            rgb_to_bt709_uv(rm, gm, bm, sat_q8, &du, &dv, &u8, &v8);
 
             dst_row[dx * 2U + 0U] = y0;
             dst_row[dx * 2U + 1U] = u8;

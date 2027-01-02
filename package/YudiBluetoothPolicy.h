@@ -518,6 +518,507 @@ static inline int yudi_bt_sco_tx(struct yudi_bt_acl_credits *c, uint8_t length)
     return 0;
 }
 
+/* --- Wideband Speech (HFP mSBC #776) H4 TX/RX compatibility shim --- */
+#define YUDI_BT_NO_HANDLE 0xffffu
+
+typedef void (*yudi_bt_emit_fn)(void *ctx, const uint8_t *data, size_t len);
+typedef size_t (*yudi_bt_rx_emit_fn)(void *ctx, const uint8_t *data, size_t len);
+
+struct yudi_bt_wbs_shim {
+    uint16_t wbs_handle;
+    uint8_t  pending_enhanced_setup;
+    uint8_t  pending_enhanced_accept;
+    uint8_t  tx_type;
+    uint8_t  tx_hdr[4];
+    uint16_t tx_have;
+    uint16_t tx_need;
+    uint16_t tx_body;
+    uint8_t  tx_cmd[260];
+    uint8_t  rx_type;
+    uint8_t  rx_hdr[7];
+    uint16_t rx_have;
+    uint16_t rx_need;
+    uint16_t rx_body;
+    uint8_t  rx_pending[32];
+    uint8_t  rx_pending_off;
+    uint8_t  rx_pending_len;
+};
+
+static inline void yudi_bt_wbs_reset(struct yudi_bt_wbs_shim *s)
+{
+    if (!s)
+        return;
+    memset(s, 0, sizeof(*s));
+    s->wbs_handle = YUDI_BT_NO_HANDLE;
+}
+
+static inline void yudi_bt_wbs_reset_tx_session(struct yudi_bt_wbs_shim *s)
+{
+    if (!s)
+        return;
+    s->wbs_handle = YUDI_BT_NO_HANDLE;
+    s->pending_enhanced_setup = 0u;
+    s->pending_enhanced_accept = 0u;
+    s->tx_type = 0u;
+    s->tx_have = 0u;
+    s->tx_need = 0u;
+    s->tx_body = 0u;
+    s->rx_pending_off = 0u;
+    s->rx_pending_len = 0u;
+}
+
+static inline bool yudi_bt_wbs_has_pending_host(const struct yudi_bt_wbs_shim *s)
+{
+    return s && s->rx_pending_off < s->rx_pending_len;
+}
+
+static inline bool yudi_bt_wbs_flush_pending(struct yudi_bt_wbs_shim *s,
+                                             yudi_bt_rx_emit_fn rx_emit, void *ctx)
+{
+    if (!s)
+        return true;
+    while (s->rx_pending_off < s->rx_pending_len) {
+        const size_t rem = (size_t)(s->rx_pending_len - s->rx_pending_off);
+        const size_t took = rx_emit ? rx_emit(ctx, s->rx_pending + s->rx_pending_off, rem) : rem;
+        if (took == 0u)
+            return false;
+        const size_t adv = (took < rem) ? took : rem;
+        s->rx_pending_off = (uint8_t)(s->rx_pending_off + adv);
+        if (s->rx_pending_off == s->rx_pending_len) {
+            s->rx_pending_off = 0u;
+            s->rx_pending_len = 0u;
+            return true;
+        }
+        if (adv < rem)
+            return false;
+    }
+    return true;
+}
+
+static inline void yudi_bt_wbs_emit_host_buffered(struct yudi_bt_wbs_shim *s,
+                                                  const uint8_t *buf, size_t n,
+                                                  yudi_bt_rx_emit_fn rx_emit, void *ctx)
+{
+    if (!s || !buf || !n)
+        return;
+    size_t start = 0u;
+    if (yudi_bt_wbs_flush_pending(s, rx_emit, ctx)) {
+        const size_t took = rx_emit ? rx_emit(ctx, buf, n) : n;
+        start = (took < n) ? took : n;
+        if (start == n)
+            return;
+    }
+    const size_t rem = n - start;
+    if (s->rx_pending_off > 0u) {
+        const size_t keep = (size_t)(s->rx_pending_len - s->rx_pending_off);
+        if (keep > 0u)
+            memmove(s->rx_pending, s->rx_pending + s->rx_pending_off, keep);
+        s->rx_pending_off = 0u;
+        s->rx_pending_len = (uint8_t)keep;
+    }
+    const size_t cap = sizeof(s->rx_pending) - (size_t)s->rx_pending_len;
+    const size_t copy = (rem < cap) ? rem : cap;
+    if (copy > 0u) {
+        memcpy(s->rx_pending + s->rx_pending_len, buf + start, copy);
+        s->rx_pending_len = (uint8_t)(s->rx_pending_len + copy);
+    }
+}
+
+static inline void yudi_bt_wbs_set_wideband(struct yudi_bt_wbs_shim *s, bool enable,
+                                            const uint8_t handle_le[2])
+{
+    if (!s || !handle_le)
+        return;
+    const uint16_t handle = (uint16_t)handle_le[0] | ((uint16_t)(handle_le[1] & 0x0fu) << 8);
+    if (enable)
+        s->wbs_handle = handle;
+    else if (s->wbs_handle == handle)
+        s->wbs_handle = YUDI_BT_NO_HANDLE;
+}
+
+static inline void yudi_bt_wbs_handle_tx_cmd(struct yudi_bt_wbs_shim *s,
+                                             yudi_bt_emit_fn emit_ctrl,
+                                             yudi_bt_rx_emit_fn emit_host, void *ctx)
+{
+    const uint8_t *cmd = s->tx_cmd;
+    const uint16_t op = (uint16_t)cmd[1] | ((uint16_t)cmd[2] << 8);
+    const uint8_t plen = cmd[3];
+    const uint8_t *p = cmd + 4u;
+
+    if (op == 0x0c03u) {
+        s->wbs_handle = YUDI_BT_NO_HANDLE;
+        s->pending_enhanced_setup = 0u;
+        s->pending_enhanced_accept = 0u;
+        if (emit_ctrl)
+            emit_ctrl(ctx, cmd, 4u + (size_t)plen);
+        return;
+    }
+
+    if (op == 0xfdd0u) {
+        if (plen == 5u && p[0] == 0x07u && p[1] == 0x04u) {
+            yudi_bt_wbs_set_wideband(s, p[2] != 0u, p + 3u);
+            const uint8_t ev[9] = {0x04u, 0x0eu, 0x06u, 0x01u, 0xd0u, 0xfdu, 0x00u, 0x07u, 0x04u};
+            yudi_bt_wbs_emit_host_buffered(s, ev, sizeof(ev), emit_host, ctx);
+        } else {
+            const uint8_t ev[9] = {
+                0x04u, 0x0eu, 0x06u, 0x01u, 0xd0u, 0xfdu, 0x01u,
+                (uint8_t)((plen >= 1u) ? p[0] : 0x00u),
+                (uint8_t)((plen >= 2u) ? p[1] : 0x00u),
+            };
+            yudi_bt_wbs_emit_host_buffered(s, ev, sizeof(ev), emit_host, ctx);
+        }
+        return;
+    }
+
+    if (op == 0xfd02u) {
+        if (plen == 5u) {
+            yudi_bt_wbs_set_wideband(s, p[0] != 0u, p + 3u);
+            const uint8_t ev[7] = {0x04u, 0x0eu, 0x04u, 0x01u, 0x02u, 0xfdu, 0x00u};
+            yudi_bt_wbs_emit_host_buffered(s, ev, sizeof(ev), emit_host, ctx);
+        } else {
+            const uint8_t ev[9] = {
+                0x04u, 0x0eu, 0x06u, 0x01u, 0x02u, 0xfdu, 0x01u,
+                (uint8_t)((plen >= 1u) ? p[0] : 0x00u),
+                (uint8_t)((plen >= 2u) ? p[1] : 0x00u),
+            };
+            yudi_bt_wbs_emit_host_buffered(s, ev, sizeof(ev), emit_host, ctx);
+        }
+        return;
+    }
+
+    if (op == 0xfc7eu) {
+        const uint8_t ev[7] = {
+            0x04u, 0x0eu, 0x04u, 0x01u, 0x7eu, 0xfcu,
+            (uint8_t)((plen >= 1u) ? 0x00u : 0x12u),
+        };
+        yudi_bt_wbs_emit_host_buffered(s, ev, sizeof(ev), emit_host, ctx);
+        return;
+    }
+
+    if (op == 0x0428u || op == 0x0429u) {
+        const bool accept = (op == 0x0429u);
+        const size_t link = accept ? 6u : 2u;
+        if ((size_t)plen == link + 15u) {
+            const uint8_t *f = p + link;
+            const uint16_t handle = (uint16_t)p[0] | ((uint16_t)(p[1] & 0x0fu) << 8);
+            uint8_t air = 0u, host_fmt = 0u;
+            uint16_t host_bps = 0u;
+            bool translate = true;
+            switch (f[10] & 0x03u) {
+            case 0x00u:
+                if (accept ? (s->wbs_handle != YUDI_BT_NO_HANDLE) : (s->wbs_handle == handle)) {
+                    air = 0x05u; host_fmt = 0x04u; host_bps = 32000u;
+                } else {
+                    air = 0x02u; host_fmt = 0x04u; host_bps = 16000u;
+                }
+                break;
+            case 0x03u:
+                if (!accept && s->wbs_handle == handle) {
+                    air = 0x05u; host_fmt = 0x04u; host_bps = 32000u;
+                } else {
+                    air = 0x03u; host_fmt = 0x03u; host_bps = 8000u;
+                }
+                break;
+            default:
+                translate = false;
+                break;
+            }
+            if (translate) {
+                uint8_t enh[4u + 6u + 57u];
+                const size_t enh_plen = link + 57u;
+                memset(enh, 0, sizeof(enh));
+                enh[0] = 0x01u;
+                enh[1] = accept ? 0x3eu : 0x3du;
+                enh[2] = 0x04u;
+                enh[3] = (uint8_t)enh_plen;
+                memcpy(enh + 4u, p, link);
+                uint8_t *e = enh + 4u + link;
+                memcpy(e, f, 8u);
+                e[8]  = air;
+                e[13] = air;
+                e[18] = 60u;
+                e[20] = 60u;
+                e[22] = (uint8_t)(host_bps & 0xffu);
+                e[23] = (uint8_t)(host_bps >> 8);
+                e[26] = (uint8_t)(host_bps & 0xffu);
+                e[27] = (uint8_t)(host_bps >> 8);
+                e[30] = host_fmt;
+                e[35] = host_fmt;
+                e[40] = 16u;
+                e[42] = 16u;
+                e[44] = 2u;
+                e[45] = 2u;
+                e[52] = f[8];
+                e[53] = f[9];
+                e[54] = f[13];
+                e[55] = f[14];
+                e[56] = f[12];
+                if (accept) {
+                    if (s->pending_enhanced_accept < 255u)
+                        s->pending_enhanced_accept++;
+                } else {
+                    if (s->pending_enhanced_setup < 255u)
+                        s->pending_enhanced_setup++;
+                }
+                if (emit_ctrl)
+                    emit_ctrl(ctx, enh, 4u + enh_plen);
+                return;
+            }
+        }
+    }
+
+    if (emit_ctrl)
+        emit_ctrl(ctx, cmd, 4u + (size_t)plen);
+}
+
+static inline void yudi_bt_wbs_tx_feed(struct yudi_bt_wbs_shim *s, const uint8_t *data, size_t len,
+                                       yudi_bt_emit_fn emit_ctrl, yudi_bt_rx_emit_fn emit_host, void *ctx)
+{
+    if (!s || (!data && len))
+        return;
+    size_t i = 0u;
+    while (i < len) {
+        if (!s->tx_type) {
+            const uint8_t t = data[i++];
+            if (t == YUDI_BT_H4_CMD) {
+                s->tx_type = t;
+                s->tx_cmd[0] = t;
+                s->tx_have = 1u;
+                s->tx_need = 3u;
+                s->tx_body = 0u;
+            } else if (t == YUDI_BT_H4_ACL || t == YUDI_BT_H4_SCO ||
+                       t == YUDI_BT_H4_EVT || t == YUDI_BT_H4_ISO) {
+                s->tx_type = t;
+                s->tx_have = 0u;
+                s->tx_need = (t == YUDI_BT_H4_SCO) ? 3u : (t == YUDI_BT_H4_EVT ? 2u : 4u);
+                s->tx_body = 0u;
+                if (emit_ctrl)
+                    emit_ctrl(ctx, &t, 1u);
+            } else {
+                if (emit_ctrl)
+                    emit_ctrl(ctx, &t, 1u);
+            }
+            continue;
+        }
+
+        if (s->tx_type == YUDI_BT_H4_CMD) {
+            if (s->tx_need) {
+                s->tx_cmd[s->tx_have++] = data[i++];
+                if (--s->tx_need == 0u) {
+                    s->tx_body = s->tx_cmd[3];
+                    if (s->tx_body == 0u) {
+                        yudi_bt_wbs_handle_tx_cmd(s, emit_ctrl, emit_host, ctx);
+                        s->tx_type = 0u;
+                        s->tx_have = 0u;
+                    }
+                }
+            } else {
+                size_t take = len - i;
+                if (take > s->tx_body)
+                    take = s->tx_body;
+                memcpy(s->tx_cmd + s->tx_have, data + i, take);
+                s->tx_have = (uint16_t)(s->tx_have + take);
+                s->tx_body = (uint16_t)(s->tx_body - take);
+                i += take;
+                if (s->tx_body == 0u) {
+                    yudi_bt_wbs_handle_tx_cmd(s, emit_ctrl, emit_host, ctx);
+                    s->tx_type = 0u;
+                    s->tx_have = 0u;
+                }
+            }
+            continue;
+        }
+
+        if (s->tx_need) {
+            const uint8_t b = data[i++];
+            s->tx_hdr[s->tx_have++] = b;
+            if (emit_ctrl)
+                emit_ctrl(ctx, &b, 1u);
+            if (--s->tx_need == 0u) {
+                if (s->tx_type == YUDI_BT_H4_SCO)
+                    s->tx_body = s->tx_hdr[2];
+                else if (s->tx_type == YUDI_BT_H4_EVT)
+                    s->tx_body = s->tx_hdr[1];
+                else {
+                    s->tx_body = (uint16_t)s->tx_hdr[2] | ((uint16_t)s->tx_hdr[3] << 8);
+                    if (s->tx_type == YUDI_BT_H4_ISO)
+                        s->tx_body &= 0x3fffu;
+                }
+                if (s->tx_body == 0u) {
+                    s->tx_type = 0u;
+                    s->tx_have = 0u;
+                }
+            }
+        } else {
+            size_t take = len - i;
+            if (take > s->tx_body)
+                take = s->tx_body;
+            if (emit_ctrl && take)
+                emit_ctrl(ctx, data + i, take);
+            i += take;
+            s->tx_body = (uint16_t)(s->tx_body - take);
+            if (s->tx_body == 0u) {
+                s->tx_type = 0u;
+                s->tx_have = 0u;
+            }
+        }
+    }
+}
+
+static inline void yudi_bt_wbs_flush_rx_evt_hdr(struct yudi_bt_wbs_shim *s,
+                                                yudi_bt_rx_emit_fn emit_host, void *ctx)
+{
+    const uint8_t evt = s->rx_hdr[1];
+    const uint16_t total = (uint16_t)(3u + s->rx_hdr[2]);
+    if (evt == 0x0fu && total >= 7u && s->rx_have >= 7u) {
+        const uint16_t op = (uint16_t)s->rx_hdr[5] | ((uint16_t)s->rx_hdr[6] << 8);
+        if (op == 0x043du && s->pending_enhanced_setup > 0u) {
+            s->rx_hdr[5] = 0x28u;
+            s->rx_hdr[6] = 0x04u;
+            s->pending_enhanced_setup--;
+        } else if (op == 0x043eu && s->pending_enhanced_accept > 0u) {
+            s->rx_hdr[5] = 0x29u;
+            s->rx_hdr[6] = 0x04u;
+            s->pending_enhanced_accept--;
+        }
+    } else if (evt == 0x0eu && total >= 6u && s->rx_have >= 6u) {
+        const uint16_t op = (uint16_t)s->rx_hdr[4] | ((uint16_t)s->rx_hdr[5] << 8);
+        if (op == 0x043du && s->pending_enhanced_setup > 0u) {
+            s->rx_hdr[4] = 0x28u;
+            s->rx_hdr[5] = 0x04u;
+            s->pending_enhanced_setup--;
+        } else if (op == 0x043eu && s->pending_enhanced_accept > 0u) {
+            s->rx_hdr[4] = 0x29u;
+            s->rx_hdr[5] = 0x04u;
+            s->pending_enhanced_accept--;
+        }
+    } else if (evt == 0x05u && total >= 6u && s->rx_have >= 6u && s->rx_hdr[3] == 0x00u) {
+        const uint16_t handle = (uint16_t)s->rx_hdr[4] | ((uint16_t)(s->rx_hdr[5] & 0x0fu) << 8);
+        if (s->wbs_handle == handle)
+            s->wbs_handle = YUDI_BT_NO_HANDLE;
+    }
+    if (s->rx_have)
+        yudi_bt_wbs_emit_host_buffered(s, s->rx_hdr, s->rx_have, emit_host, ctx);
+}
+
+static inline size_t yudi_bt_wbs_rx_feed(struct yudi_bt_wbs_shim *s, const uint8_t *data, size_t len,
+                                         yudi_bt_rx_emit_fn emit_host, void *ctx)
+{
+    if (!s || (!data && len))
+        return 0u;
+    if (!yudi_bt_wbs_flush_pending(s, emit_host, ctx))
+        return 0u;
+    size_t i = 0u;
+    while (i < len) {
+        if (!s->rx_type) {
+            const uint8_t t = data[i];
+            if (t == YUDI_BT_H4_EVT) {
+                s->rx_type = t;
+                s->rx_hdr[0] = t;
+                s->rx_have = 1u;
+                s->rx_need = 2u;
+                s->rx_body = 0u;
+                i++;
+            } else if (t == YUDI_BT_H4_ACL || t == YUDI_BT_H4_SCO ||
+                       t == YUDI_BT_H4_CMD || t == YUDI_BT_H4_ISO) {
+                if (emit_host && emit_host(ctx, &t, 1u) < 1u)
+                    return i;
+                s->rx_type = t;
+                s->rx_have = 0u;
+                s->rx_need = (t == YUDI_BT_H4_SCO || t == YUDI_BT_H4_CMD) ? 3u : 4u;
+                s->rx_body = 0u;
+                i++;
+            } else {
+                if (emit_host && emit_host(ctx, &t, 1u) < 1u)
+                    return i;
+                i++;
+            }
+            continue;
+        }
+
+        if (s->rx_type == YUDI_BT_H4_EVT) {
+            if (s->rx_need) {
+                s->rx_hdr[s->rx_have++] = data[i++];
+                if (--s->rx_need == 0u) {
+                    const uint16_t plen = s->rx_hdr[2];
+                    if (s->rx_have == 3u) {
+                        const uint16_t capture = (plen < 4u) ? plen : 4u;
+                        s->rx_body = (uint16_t)(plen - capture);
+                        if (capture > 0u) {
+                            s->rx_need = capture;
+                        } else {
+                            yudi_bt_wbs_flush_rx_evt_hdr(s, emit_host, ctx);
+                            s->rx_type = 0u;
+                            s->rx_have = 0u;
+                            if (yudi_bt_wbs_has_pending_host(s))
+                                return i;
+                        }
+                    } else {
+                        yudi_bt_wbs_flush_rx_evt_hdr(s, emit_host, ctx);
+                        if (s->rx_body == 0u) {
+                            s->rx_type = 0u;
+                            s->rx_have = 0u;
+                        }
+                        if (yudi_bt_wbs_has_pending_host(s))
+                            return i;
+                    }
+                }
+            } else {
+                size_t take = len - i;
+                if (take > s->rx_body)
+                    take = s->rx_body;
+                const size_t took = (emit_host && take) ? emit_host(ctx, data + i, take) : take;
+                const size_t adv = (took < take) ? took : take;
+                i += adv;
+                s->rx_body = (uint16_t)(s->rx_body - adv);
+                if (s->rx_body == 0u) {
+                    s->rx_type = 0u;
+                    s->rx_have = 0u;
+                }
+                if (adv < take)
+                    return i;
+            }
+            continue;
+        }
+
+        if (s->rx_need) {
+            const uint8_t b = data[i];
+            if (emit_host && emit_host(ctx, &b, 1u) < 1u)
+                return i;
+            s->rx_hdr[s->rx_have++] = b;
+            i++;
+            if (--s->rx_need == 0u) {
+                if (s->rx_type == YUDI_BT_H4_SCO || s->rx_type == YUDI_BT_H4_CMD)
+                    s->rx_body = s->rx_hdr[2];
+                else {
+                    s->rx_body = (uint16_t)s->rx_hdr[2] | ((uint16_t)s->rx_hdr[3] << 8);
+                    if (s->rx_type == YUDI_BT_H4_ISO)
+                        s->rx_body &= 0x3fffu;
+                }
+                if (s->rx_body == 0u) {
+                    s->rx_type = 0u;
+                    s->rx_have = 0u;
+                }
+            }
+        } else {
+            size_t take = len - i;
+            if (take > s->rx_body)
+                take = s->rx_body;
+            const size_t took = (emit_host && take) ? emit_host(ctx, data + i, take) : take;
+            const size_t adv = (took < take) ? took : take;
+            i += adv;
+            s->rx_body = (uint16_t)(s->rx_body - adv);
+            if (s->rx_body == 0u) {
+                s->rx_type = 0u;
+                s->rx_have = 0u;
+            }
+            if (adv < take)
+                return i;
+        }
+    }
+    return i;
+}
+
 #ifdef __cplusplus
 }
 #endif

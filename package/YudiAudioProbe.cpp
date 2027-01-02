@@ -24,8 +24,11 @@
 #include <mach/kmod.h>
 #include <mach/vm_param.h>
 #include <kern/thread.h>
+#include <kern/sched.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+// osfmk/kern/sched.h and bsd/sys/param.h (via sys/systm.h) both define MAXPRI.
+#undef MAXPRI
 #include <sys/systm.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -37,6 +40,7 @@ extern "C" {
 #include "YudiCs35l43.h"
 #include "YudiSpeakerRoute.h"
 #include "YudiMicCodec.h"
+#include "YudiAudioPeriodPolicy.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
 #include "QcomRpmh.h"
@@ -46,6 +50,7 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 extern "C" void sheng_audio_service_start(void);
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) __attribute__((weak_import));
@@ -72,18 +77,22 @@ constexpr uint32_t kMessage = 128;
 constexpr uint32_t kPort = 0x2001;
 constexpr uint32_t kRate = SHENG_AUDIO_RATE;
 constexpr uint32_t kChannels = SHENG_AUDIO_OUT_CHANNELS;
-constexpr uint32_t kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
-constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2;
 constexpr uint32_t kSlots = 8;
 constexpr uint32_t kBufferBytes = 64 * 1024;
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
-constexpr uint32_t kInFlight = 4;
-constexpr uint32_t kLeadFrames = 30 * kPeriodFrames;
 constexpr uint32_t kKeepMs = 5000;
-constexpr uint32_t kCapBytes = kPeriodFrames * 2;
 constexpr uint32_t kCapOffset = 32 * 1024;
 constexpr uint32_t kCapSlots = 8;
-constexpr int64_t  kDriftLimit = 3 * kPeriodFrames;
+
+static_assert((kCapOffset % 64u) == 0u &&
+              ((2u * (kRate / 1000u) * sizeof(int16_t)) % 64u) == 0u,
+              "2 ms mono S16 capture buffer must be 64-byte Hexagon cache-line aligned");
+static_assert(kSlots * (YUDI_AUDIO_MAX_PERIOD_MS * (kRate / 1000u) * kChannels * 2u) <= kCapOffset,
+              "playback DMA slots must fit before capture offset");
+static_assert(kCapOffset + kCapSlots * (YUDI_AUDIO_MAX_PERIOD_MS * (kRate / 1000u) * 2u) <= kBufferBytes,
+              "capture DMA slots must fit in shared low DMA buffer");
+static_assert(YUDI_AUDIO_MAX_INFLIGHT < kSlots && YUDI_AUDIO_MAX_INFLIGHT < kCapSlots,
+              "in-flight periods must be strictly smaller than DMA slot ring");
 
 // SM8475 (yudi) verified hardware addresses (capep.dts + yudi-dtbo.dts + MemoryMapLib.c)
 constexpr uint64_t kGcc        = 0x00100000ULL;
@@ -196,6 +205,7 @@ struct YudiAudioState {
     uint32_t mode, toneMs, atten, gainDb, sdLine, toneLr, micDma;
     uint32_t micRoute, micDec, micGain, micDvol;
     uint32_t smmuApproved, doReset;
+    YudiAudioTiming timing;
     IOBufferMemoryDescriptor *control, *outRing, *inRing;
     ShengAudioControl *ctl;
     int16_t *out;
@@ -455,12 +465,28 @@ bool setupShared() {
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
     ShengAudioControl *c = gAudio.ctl;
+    if (!gAudio.timing.period_frames) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        constexpr bool kIsOsx = true;
+#else
+        constexpr bool kIsOsx = false;
+#endif
+        yudi_audio_compute_timing(kIsOsx, gAudio.mode, false, 0, false, 0, false, 0, false, 0, false, &gAudio.timing);
+    }
     c->rate = kRate;
     c->out_channels = SHENG_AUDIO_OUT_CHANNELS;
     c->in_channels = SHENG_AUDIO_IN_CHANNELS;
-    c->period_frames = kPeriodFrames;
+    c->period_frames = gAudio.timing.period_frames;
     c->ring_frames = kRingFrames;
-    c->lead_frames = kLeadFrames;
+    c->lead_frames = gAudio.timing.lead_frames;
+    c->in_lead_frames = gAudio.timing.in_lead_frames;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const uint32_t maxSafety = gAudio.timing.lead_frames > gAudio.timing.in_lead_frames
+                                   ? gAudio.timing.lead_frames : gAudio.timing.in_lead_frames;
+    c->zero_period_frames = maxSafety > 4096u ? kRingFrames : 8192u;
+#else
+    c->zero_period_frames = kRingFrames;
+#endif
     c->ticks_per_frame_q32 = (uint64_t)(((__uint128_t)1000000000ULL * tb.denom << 32) / ((uint64_t)kRate * tb.numer));
     c->out_anchor_host = mach_absolute_time();
     c->in_anchor_host = c->out_anchor_host;
@@ -717,30 +743,36 @@ uint64_t framesNow() {
 }
 
 void syncPlayback() {
+    const uint32_t periodFrames = gAudio.timing.period_frames;
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
+    const uint32_t leadFrames = gAudio.timing.lead_frames;
+    const int64_t driftLimit = gAudio.timing.drift_limit;
     const uint64_t now = framesNow(), played = gAudio.done - gAudio.first;
-    const int64_t lead = (int64_t)(gAudio.next * kPeriodFrames) - (int64_t)now;
-    if (played < 2 * kInFlight) return;
-    if (played == 2 * kInFlight) {
+    const int64_t lead = (int64_t)(gAudio.next * periodFrames) - (int64_t)now;
+    if (played < 2 * inFlightMax) return;
+    if (played == 2 * inFlightMax) {
         gAudio.baseLead = lead;
         native_audio_sync[4] = (int32_t)lead;
-        const int64_t want = lead + 2 * (int64_t)kPeriodFrames;
-        gAudio.ctl->lead_frames = (uint32_t)(want < (int64_t)kLeadFrames ? kLeadFrames : (want > 24000 ? 24000 : want));
+        const int64_t want = lead + 2 * (int64_t)periodFrames;
+        gAudio.ctl->lead_frames = (uint32_t)(want < (int64_t)leadFrames ? leadFrames : (want > 24000 ? 24000 : want));
         return;
     }
     const int64_t drift = lead - gAudio.baseLead;
     if (drift < native_audio_sync[1]) native_audio_sync[1] = (int32_t)drift;
     if (drift > native_audio_sync[2]) native_audio_sync[2] = (int32_t)drift;
-    if (drift > kDriftLimit || drift < -kDriftLimit) {
-        gAudio.next = (uint64_t)((int64_t)now + gAudio.baseLead + kPeriodFrames / 2) / kPeriodFrames;
+    if (drift > driftLimit || drift < -driftLimit) {
+        gAudio.next = (uint64_t)((int64_t)now + gAudio.baseLead + periodFrames / 2) / periodFrames;
         native_audio_sync[0] = native_audio_sync[0] + 1;
     }
 }
 
 void syncCapture() {
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
+    const int64_t driftLimit = gAudio.timing.drift_limit;
     const int64_t gap = (int64_t)framesNow() - (int64_t)gAudio.capPos;
-    if (gAudio.capDone < 2 * kInFlight) return;
-    if (gAudio.capDone == 2 * kInFlight) { gAudio.baseCapture = gap; return; }
-    if (gap - gAudio.baseCapture > kDriftLimit || gAudio.baseCapture - gap > kDriftLimit) {
+    if (gAudio.capDone < 2 * inFlightMax) return;
+    if (gAudio.capDone == 2 * inFlightMax) { gAudio.baseCapture = gap; return; }
+    if (gap - gAudio.baseCapture > driftLimit || gAudio.baseCapture - gap > driftLimit) {
         gAudio.capPos = (uint64_t)((int64_t)gAudio.capPos + gap - gAudio.baseCapture);
         native_audio_sync[3] = native_audio_sync[3] + 1;
     }
@@ -749,19 +781,21 @@ void syncCapture() {
 bool submit(uint64_t n) {
     if (!gAudio.handle) return false;
     uint8_t b[GPR_MAX_PACKET];
+    const uint32_t periodFrames = gAudio.timing.period_frames;
+    const uint32_t periodBytes = gAudio.timing.period_bytes;
     const uint32_t slot = (uint32_t)(n % kSlots);
-    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
-    const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames);
-    const uint32_t head = (kRingFrames - at < kPeriodFrames) ? (kRingFrames - at) : kPeriodFrames;
+    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * periodBytes);
+    const uint32_t at = (uint32_t)((n * periodFrames) % kRingFrames);
+    const uint32_t head = (kRingFrames - at < periodFrames) ? (kRingFrames - at) : periodFrames;
     memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
-    if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
+    if (head < periodFrames) memcpy(dst + head * kChannels, gAudio.out, (periodFrames - head) * kChannels * 2);
     if (!gAudio.tone) {
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
-        if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
-        notePeak(dst, kPeriodFrames * kChannels, 0);
+        if (head < periodFrames) memset(gAudio.out, 0, (periodFrames - head) * kChannels * 2);
+        notePeak(dst, periodFrames * kChannels, 0);
     }
-    cacheClean(dst, kPeriodBytes);
-    if (!sendPkt(b, yar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes)))
+    cacheClean(dst, periodBytes);
+    if (!sendPkt(b, yar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * periodBytes, gAudio.handle, periodBytes)))
         return false;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
@@ -788,12 +822,14 @@ void startOutput() {
     }
     ShengAudioControl *c = gAudio.ctl;
     if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
-    gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
+    const uint32_t periodFrames = gAudio.timing.period_frames;
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
+    gAudio.next = gAudio.done = gAudio.first = (framesNow() + periodFrames - 1) / periodFrames;
     c->out_frames = 0;
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
     gAudio.running = true;
-    while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+    while (gAudio.inFlight < inFlightMax && submit(gAudio.next)) gAudio.next++;
     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + 1;
 }
@@ -811,8 +847,9 @@ void stopOutput() {
 bool askCapture(uint64_t n) {
     if (!gAudio.handle) return false;
     uint8_t b[GPR_MAX_PACKET];
+    const uint32_t capBytes = gAudio.timing.cap_bytes;
     const uint32_t slot = (uint32_t)(n % kCapSlots);
-    if (!sendPkt(b, yar_read(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes)))
+    if (!sendPkt(b, yar_read(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + kCapOffset + slot * capBytes, gAudio.handle, capBytes)))
         return false;
     gAudio.capInFlight++;
     return true;
@@ -834,7 +871,8 @@ void startInput() {
     gAudio.capNext = gAudio.capDone = 0;
     gAudio.capInFlight = 0;
     gAudio.capturing = true;
-    while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
+    while (gAudio.capInFlight < inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
     __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 8);
 }
@@ -851,18 +889,20 @@ void stopInput() {
 void captured(const YArAnswer &a) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
     if (!gAudio.capturing) return;
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
+    const uint32_t capBytes = gAudio.timing.cap_bytes;
     if (a.status != 0) {
         native_mic_capture[1] = (int32_t)a.status;
-        while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+        while (gAudio.capInFlight < inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
         return;
     }
     const uint64_t base = gAudio.dspAddr + kCapOffset;
     if (a.address < base) return;
-    const uint32_t slot = (uint32_t)((a.address - base) / kCapBytes) % kCapSlots;
-    const uint32_t offset = a.offset < kCapBytes ? (a.offset & ~1u) : 0;
-    const uint32_t bytes = a.data_bytes < (kCapBytes - offset) ? a.data_bytes : (kCapBytes - offset);
+    const uint32_t slot = (uint32_t)((a.address - base) / capBytes) % kCapSlots;
+    const uint32_t offset = a.offset < capBytes ? (a.offset & ~1u) : 0;
+    const uint32_t bytes = a.data_bytes < (capBytes - offset) ? a.data_bytes : (capBytes - offset);
     __asm__ volatile("dmb oshld" ::: "memory");
-    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
+    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * capBytes + offset);
     const uint32_t count = bytes / 2;
     syncCapture();
     const uint64_t t = gAudio.capPos;
@@ -881,7 +921,7 @@ void captured(const YArAnswer &a) {
     gAudio.capDone++;
     gAudio.ctl->in_frames = gAudio.ctl->in_frames + count;
     if (gAudio.capturing) {
-        while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+        while (gAudio.capInFlight < inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
     }
 }
 
@@ -891,10 +931,10 @@ void handle(const YArAnswer &a) {
         if (a.status) native_audio_stats[1] = (int32_t)a.status;
         if (gAudio.inFlight) gAudio.inFlight--;
         gAudio.done++;
-        gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * kPeriodFrames;
+        gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * gAudio.timing.period_frames;
         if (gAudio.running) {
             if (!gAudio.tone) syncPlayback();
-            while (gAudio.inFlight < kInFlight && submit(gAudio.next)) gAudio.next++;
+            while (gAudio.inFlight < gAudio.timing.in_flight && submit(gAudio.next)) gAudio.next++;
         }
         if (gAudio.running && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {
             readAmpStatus();
@@ -1079,28 +1119,30 @@ bool micSelfTest() {
     yudi_mic_hw_unmute(&kMicOps, &gAudio.micHw);
 
     for (unsigned i = 1; i < 8; ++i) native_mic_capture[i] = 0;
-    constexpr uint32_t kTestPeriods = 60u; // 600 ms (28,800 samples at 48 kHz)
+    const uint32_t testPeriods = gAudio.timing.self_test_periods;
+    const uint32_t capBytes = gAudio.timing.cap_bytes;
+    const uint32_t inFlightMax = gAudio.timing.in_flight;
     uint32_t asked = 0, back = 0;
     uint64_t sum = 0, samples = 0;
     int32_t peak = 0, nonzero = 0;
     auto askOne = [&](uint32_t n) -> bool {
         const uint32_t slot = n % kCapSlots;
-        volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
-        for (uint32_t i = 0; i < kCapBytes / 4u; ++i) dst[i] = 0u;
+        volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(gAudio.bufferVa + kCapOffset + slot * capBytes);
+        for (uint32_t i = 0; i < capBytes / 4u; ++i) dst[i] = 0u;
         __asm__ volatile("dsb sy" ::: "memory");
         if (!sendPkt(b, yar_read(b, sizeof b, kPort, 0x79000000u | n,
-                                 gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes))) {
+                                 gAudio.dspAddr + kCapOffset + slot * capBytes, gAudio.handle, capBytes))) {
             return false;
         }
         ++asked;
         native_mic_capture[2] = (int32_t)asked;
         return true;
     };
-    for (uint32_t n = 0; n < kInFlight; ++n) {
+    for (uint32_t n = 0; n < inFlightMax; ++n) {
         if (!askOne(n)) { native_mic_capture[0] = -12; break; }
     }
     const uint64_t deadline = nowMs() + 3000;
-    while (native_mic_capture[0] > 0 && back < kTestPeriods && nowMs() < deadline) {
+    while (native_mic_capture[0] > 0 && back < testPeriods && nowMs() < deadline) {
         YArAnswer a;
         if (!nextAnswer(a, 1000)) { native_mic_capture[0] = -12; break; }
         if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == YAR_OP_READ && a.status != 0) {
@@ -1114,10 +1156,10 @@ bool micSelfTest() {
             native_mic_capture[0] = -12;
             break;
         }
-        const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
-        const uint32_t bytes = a.data_bytes <= kCapBytes ? a.data_bytes : kCapBytes;
+        const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / capBytes) % kCapSlots;
+        const uint32_t bytes = a.data_bytes <= capBytes ? a.data_bytes : capBytes;
         __asm__ volatile("dmb oshld" ::: "memory");
-        const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+        const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * capBytes);
         const uint32_t count = bytes / 2u;
         for (uint32_t i = 0; i < count; ++i) {
             const int32_t v = p[i] < 0 ? -p[i] : p[i];
@@ -1132,9 +1174,9 @@ bool micSelfTest() {
         native_mic_capture[5] = peak;
         native_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
         native_mic_capture[7] = nonzero;
-        if (asked < kTestPeriods && !askOne(asked)) { native_mic_capture[0] = -12; break; }
+        if (asked < testPeriods && !askOne(asked)) { native_mic_capture[0] = -12; break; }
     }
-    if (back != kTestPeriods) native_mic_capture[0] = -12;
+    if (back != testPeriods) native_mic_capture[0] = -12;
     for (uint32_t sg : kMicDown) {
         if (!command(yar_graph_command(b, sizeof b, kPort, ++gAudio.token, YAR_OP_GRAPH_STOP, sg), b, YAR_OP_GRAPH_STOP)) {
             native_mic_capture[0] = -13;
@@ -1325,12 +1367,38 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     gAudio.gainDb = yudi_spk_clamp_gain(gAudio.gainDb);
     if (gAudio.sdLine != 1u && gAudio.sdLine != 2u) gAudio.sdLine = YUDI_SPK_SD_LINE;
     if (gAudio.toneLr > YudiSpkToneRight) gAudio.toneLr = YudiSpkToneBoth;
+    uint32_t reqPeriodMs = 0, reqInFlight = 0, reqLeadMs = 0, reqInLeadMs = 0, oddMicArg = 0;
+    const bool hasPeriod = PE_parse_boot_argn("audio-period-ms", &reqPeriodMs, sizeof reqPeriodMs);
+    const bool hasInFlight = PE_parse_boot_argn("audio-inflight", &reqInFlight, sizeof reqInFlight);
+    const bool hasLead = PE_parse_boot_argn("audio-lead-ms", &reqLeadMs, sizeof reqLeadMs);
+    const bool hasInLead = PE_parse_boot_argn("audio-in-lead-ms", &reqInLeadMs, sizeof reqInLeadMs);
+    (void)PE_parse_boot_argn("audio-odd-mic-period", &oddMicArg, sizeof oddMicArg);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    constexpr bool kIsOsx = true;
+#else
+    constexpr bool kIsOsx = false;
+#endif
+    yudi_audio_compute_timing(kIsOsx, mode,
+                              hasPeriod, reqPeriodMs,
+                              hasInFlight, reqInFlight,
+                              hasLead, reqLeadMs,
+                              hasInLead, reqInLeadMs,
+                              oddMicArg != 0u,
+                              &gAudio.timing);
+    if (gAudio.timing.odd_mic_rounded) {
+        IOLog("[YUDI-AUDIO] odd audio-period-ms=%u rounded up to %u ms for 64B Hexagon DMA alignment\n",
+              reqPeriodMs, gAudio.timing.period_ms);
+    }
     native_audio_stats[0] = 1;
     gAudio.lock = IOLockAlloc();
     gAudio.ringLock = IOSimpleLockAlloc();
     if (!gAudio.lock || !gAudio.ringLock) { fail(2); return -12; }
     thread_t th = nullptr;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (kernel_thread_start_priority(audioThread, nullptr, BASEPRI_PREEMPT_HIGH, &th) != KERN_SUCCESS) { fail(3); return -5; }
+#else
     if (kernel_thread_start(audioThread, nullptr, &th) != KERN_SUCCESS) { fail(3); return -5; }
+#endif
     thread_deallocate(th);
     return 0;
 }

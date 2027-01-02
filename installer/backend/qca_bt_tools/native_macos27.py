@@ -56,6 +56,11 @@ VENDOR_SITE = 0x100211b28        # sub w8, w0, #1
 VENDOR_EPILOGUE = 0x100211ca8
 VENDOR_OPS = 0x100bb4060
 VENDOR_OPS_BYTES = 0xb68
+SRS_WRITE_WBS_ENABLE = 0x1000a6708
+VENDOR_OPS_WBS_ENABLE = 0x100bb43b0
+SRS_TEMPLATE_WBS_FIXUP = 0x100b34b70
+SRS_TEMPLATE_WBS_EXPECTED = 0x80180000000a6708
+PACIZA_X16 = 0xdac123f0
 VENDOR_HOOKS = (0x100bb3798, 0x100bb37b8, 0x100bb33b8, 0x100bb4bc8)
 VENDOR_OPCODES = 0x100bb4bd0
 CALLBACKS = ((0x10021229c, 0x100212384), (0x1002123c4, 0x100212474))   # site, epilogue
@@ -225,9 +230,15 @@ class NativeImage(ios.NativeImage):
             lambda pc: branch(pc, REGISTER_ACCEPT), 0x51000509,
             lambda pc: branch(pc, REGISTER_SITE + 4)])
         self.put(REGISTER_SITE, [branch(REGISTER_SITE, entry)], [0x51000509])
-        # Only type zero skips the vendor backend: its tables are cleared and the call returns 0 through the native epilogue.
+        # Only type zero skips the vendor backend: its tables are cleared, WBS enable hook is populated with
+        # PAC IA/0 signed _SRS_WriteWBSEnable so HFP mSBC emits 0xfdd0 07 04, and the call returns 0 through the epilogue.
+        if self.fixups.get(SRS_TEMPLATE_WBS_FIXUP) != SRS_TEMPLATE_WBS_EXPECTED:
+            raise ValueError(f'SRS WBS template fixup differs: {self.fixups.get(SRS_TEMPLATE_WBS_FIXUP)!r}')
         start = self.cursor
-        words = [None] + self.address_words(0, VENDOR_OPS) + [mov_w(1, VENDOR_OPS_BYTES), lambda pc: branch(pc, BZERO, True)]
+        words = ([None] + self.address_words(0, VENDOR_OPS) + [mov_w(1, VENDOR_OPS_BYTES), lambda pc: branch(pc, BZERO, True)] +
+                 self.address_words(16, SRS_WRITE_WBS_ENABLE) +
+                 [PACIZA_X16, lambda pc: adrp(pc, 8, VENDOR_OPS_WBS_ENABLE),
+                  memory(0xf9000000, 16, 8, VENDOR_OPS_WBS_ENABLE & 4095, 8)])
         for address in VENDOR_HOOKS:
             words.extend([lambda pc, a=address: adrp(pc, 8, a), memory(0xf9000000, 31, 8, address & 4095, 8)])
         words.extend([lambda pc: adrp(pc, 8, VENDOR_OPCODES), memory(0xb9000000, 31, 8, VENDOR_OPCODES & 4095, 4),
