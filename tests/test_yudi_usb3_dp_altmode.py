@@ -158,6 +158,30 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
             self.assertIn(sym, cdc_cpp)
         # P1-3: YudiUsbCdc pause/resume generation counter
         self.assertIn("gPauseAckGen", cdc_cpp)
+        # C-linkage forward prototypes for all 5 YudiUsbCdc APIs must sit inside top-of-file extern "C" { ... }
+        idx_extc = cdc_cpp.index('extern "C" {')
+        idx_extc_end = cdc_cpp.index("\n}\n", idx_extc)
+        idx_ns = cdc_cpp.index("namespace YudiCdc")
+        idx_worker = cdc_cpp.index("cdcWorkerThread")
+        idx_run_def = cdc_cpp.index('extern "C" void yudi_usb_cdc_run(void)')
+        self.assertLess(idx_extc, idx_extc_end)
+        self.assertLess(idx_extc_end, idx_ns)
+        self.assertLess(idx_ns, idx_worker)
+        self.assertLess(idx_worker, idx_run_def)
+        for proto in (
+            "bool yudi_usb_cdc_smmu_slot_bank(unsigned *slot, unsigned *bank);",
+            "int yudi_usb_cdc_pause(void);",
+            "int yudi_usb_cdc_resume(void);",
+            "void yudi_usb_cdc_start_async(void);",
+            "void yudi_usb_cdc_run(void);",
+        ):
+            idx_proto = cdc_cpp.index(proto)
+            self.assertLess(idx_extc, idx_proto, f"{proto} must follow extern \"C\" {{")
+            self.assertLess(idx_proto, idx_extc_end, f"{proto} must precede closing }} of extern \"C\" block")
+
+        # No unused preGuctl1 in usb_dwc3.py (-Werror,-Wunused-variable)
+        dwc_py = (ROOT / "scripts/yudi_patches/usb_dwc3.py").read_text()
+        self.assertNotIn("preGuctl1", dwc_py)
 
         dp_cpp = (ROOT / "package/ShengDp.cpp").read_text()
         self.assertNotIn("0x994000", dp_cpp)
@@ -184,6 +208,7 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         self.assertIn("qcom_qmp_set_dp_mode", patched)
         self.assertIn("qcom_usb_fast_pairs", patched)
         self.assertIn("kYudiQmpUsb3Init", patched)
+        self.assertNotIn("preGuctl1", patched)
         # P1-1: qcom_dp_phy_power must re-vote mmcx.lvl on every hotplug (no static bool voted)
         dp_pwr_body = patched.split('qcom_dp_phy_power(void)', 1)[1].split('static void qmpSet', 1)[0]
         self.assertNotIn("static bool voted", dp_pwr_body)
@@ -293,6 +318,70 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         stg = (ROOT / "scripts/stage_yudi_device.py").read_text()
         for fname in ("PortRole.h", "ShengDpCore.h", "ShengDp.h", "ShengDp.cpp", "ShengExternalDisplay.cpp"):
             self.assertIn(f'"{fname}"', stg, f"stage_yudi_device.py missing {fname}")
+
+        # Verify if (yudiCdc) beside-mode XDCI kext load ordering & non-CDC AppleUSBXDCI patch in build script
+        self.assertEqual(bld.count('[YUDI-USB] beside AppleUSBXDCI load='), 1)
+        self.assertEqual(bld.count('[YUDI-USB] AppleUSBXDCI load='), 1)
+        yudi_cdc_block = bld.split("if (yudiCdc) {", 1)[1].split("thread_terminate(current_thread());", 1)[0]
+        ordered_tokens = (
+            "yudi_usb_cdc_start_async();",
+            'OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI")',
+            "native_usb_stats[21]",
+            "kOSReturnSuccess",
+            "kOSKextReturnStartStopError",
+            "native_usb_stats[0] = (uint32_t)-9;",
+            "} else {",
+            'OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI")',
+            "OSMetaClass::preModLoad",
+            "native_usb_stats[0] = (uint32_t)-10;",
+            "qcom_dwc3_static_init();",
+            "OSMetaClass::postModLoad",
+            "native_usb_stats[0] = (uint32_t)-11;",
+            "qcom_dwc3_publish_beside",
+        )
+        prev = -1
+        for tok in ordered_tokens:
+            pos = yudi_cdc_block.find(tok, prev + 1)
+            self.assertGreater(pos, prev, f"Missing or out-of-order token in if (yudiCdc): {tok}")
+            prev = pos
+
+    def test_upstream_sheng_usb_probe_patch(self) -> None:
+        usb_probe_txt = self._read_pinned_sheng_file("package/UsbProbe.cpp")
+        bld = (ROOT / "scripts/build-yudi-legacy-display-27.py").read_text()
+        start = bld.index("usb_probe_decl_old = ")
+        end = bld.index("usb_probe_src.write_text(usb_probe_txt)")
+        block = bld[start:end]
+
+        def require(cond: bool, msg: str) -> None:
+            self.assertTrue(cond, msg)
+
+        ns: dict[str, object] = {"usb_probe_txt": usb_probe_txt, "require": require}
+        exec(block, ns)
+        patched = str(ns["usb_probe_txt"])
+        self.assertEqual(patched.count('[YUDI-USB] beside AppleUSBXDCI load='), 1)
+        self.assertEqual(patched.count('[YUDI-USB] AppleUSBXDCI load='), 1)
+        yudi_cdc_block = patched.split("if (yudiCdc) {", 1)[1].split("thread_terminate(current_thread());", 1)[0]
+        ordered_tokens = (
+            "yudi_usb_cdc_start_async();",
+            'OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI")',
+            "native_usb_stats[21]",
+            "kOSReturnSuccess",
+            "kOSKextReturnStartStopError",
+            "native_usb_stats[0] = (uint32_t)-9;",
+            "} else {",
+            'OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI")',
+            "OSMetaClass::preModLoad",
+            "native_usb_stats[0] = (uint32_t)-10;",
+            "qcom_dwc3_static_init();",
+            "OSMetaClass::postModLoad",
+            "native_usb_stats[0] = (uint32_t)-11;",
+            "qcom_dwc3_publish_beside",
+        )
+        prev = -1
+        for tok in ordered_tokens:
+            pos = yudi_cdc_block.find(tok, prev + 1)
+            self.assertGreater(pos, prev, f"Missing or out-of-order token in expanded UsbProbe.cpp if (yudiCdc): {tok}")
+            prev = pos
 
     def test_upstream_sheng_resolver_and_no_hardcoded_user_path(self) -> None:
         self_src = Path(__file__).read_text(encoding="utf-8")

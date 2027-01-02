@@ -159,6 +159,11 @@ extern volatile uint32_t vt_host_errors __attribute__((weak_import));
 extern volatile uint32_t vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
+bool yudi_usb_cdc_smmu_slot_bank(unsigned *slot, unsigned *bank);
+int yudi_usb_cdc_pause(void);
+int yudi_usb_cdc_resume(void);
+void yudi_usb_cdc_start_async(void);
+void yudi_usb_cdc_run(void);
 }
 
 namespace YudiCdc {

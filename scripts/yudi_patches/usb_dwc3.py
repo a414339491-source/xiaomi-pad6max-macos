@@ -488,7 +488,7 @@ DWC_REPLS = [
     ('    IOReturn XDCI_CONTROLLER_RESET() override {\n'
      '        const IOReturn result = AppleUSBXDCI::XDCI_CONTROLLER_RESET();',
      '    IOReturn XDCI_CONTROLLER_RESET() override {\n'
-     '        const uint32_t preBus0 = read(0x100), preBus1 = read(0x104), preGuctl1 = read(0x11c);\n'
+     '        const uint32_t preBus0 = read(0x100), preBus1 = read(0x104);\n'
      '        const IOReturn result = AppleUSBXDCI::XDCI_CONTROLLER_RESET();'),
     ('        write(0x110, (gctl & ~(3u << 12)) | 2u << 12);',
      '        write(0x110, (gctl & ~(3u << 12)) | (2u << 12) | 1u);'),
