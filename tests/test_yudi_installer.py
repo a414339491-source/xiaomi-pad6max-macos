@@ -2,8 +2,11 @@
 """Unit tests for the Xiaomi Pad 6 Max 14 (yudi) on-tablet Linux installer."""
 from __future__ import annotations
 
+import ast
+import builtins
 import hashlib
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -998,6 +1001,378 @@ out.write_bytes(bytes(buf))
             self.assertEqual(sent[-1]["screen"], "welcome")
 
         self.assertNotIn("_late_batt", spawned)
+
+    @staticmethod
+    def _make_synthetic_macho(page_shift: int = 14) -> bytes:
+        """Build a minimal valid 64-bit arm64 Mach-O with LC_CODE_SIGNATURE + CodeDirectory."""
+        cd = bytearray(48)
+        struct.pack_into(">II", cd, 0, 0xFADE0C02, len(cd))  # CSMAGIC_CODEDIRECTORY
+        cd[37] = 2  # CS_HASHTYPE_SHA256
+        cd[39] = page_shift  # 14 -> 16384, 12 -> 4096
+        sb_len = 12 + 8 + len(cd)
+        sb = bytearray(sb_len)
+        struct.pack_into(">III", sb, 0, 0xFADE0CC0, sb_len, 1)  # CSMAGIC_EMBEDDED_SIGNATURE
+        struct.pack_into(">II", sb, 12, 0, 20)  # CSSLOT_CODEDIRECTORY at offset 20
+        sb[20:] = cd
+        hdr = bytearray(64)
+        hdr[:4] = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64
+        struct.pack_into("<I", hdr, 16, 1)  # ncmds = 1
+        struct.pack_into("<IIII", hdr, 32, 0x1D, 16, 64, len(sb))  # LC_CODE_SIGNATURE
+        return bytes(hdr) + bytes(sb)
+
+    def test_collect_userland_addon_entries_yudistats_launchagent(self) -> None:
+        if str(INSTALLER / "backend") not in sys.path:
+            sys.path.insert(0, str(INSTALLER / "backend"))
+        import yudi_assemble  # noqa: E402
+
+        macho_16k = self._make_synthetic_macho(page_shift=14)
+        macho_4k = self._make_synthetic_macho(page_shift=12)
+        expected_cdh = yudi_assemble.extract_macho_cdhash(macho_16k)
+        self.assertIsNotNone(expected_cdh)
+        self.assertEqual(len(expected_cdh), 20)
+
+        # 1. Auto-generated LaunchAgent when YudiStats.app is staged without explicit plist
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            u_dir = tdp / "userland"
+            app_bin = u_dir / "YudiStats.app/Contents/MacOS/YudiStats"
+            app_plist = u_dir / "YudiStats.app/Contents/Info.plist"
+            app_bin.parent.mkdir(parents=True)
+            app_bin.write_bytes(macho_16k)
+            app_bin.chmod(0o755)
+            app_plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.yudi.stats"}))
+
+            entries, cdhashes = yudi_assemble.collect_userland_addon_entries(
+                u_dir,
+                include_modem_bt=False,
+                release_version="v1.2.0",
+                fw_dir=tdp / "empty_fw",
+            )
+            paths = [p for p, _, _ in entries]
+            self.assertEqual(len(paths), len(set(paths)), msg=f"Duplicate paths in addon_entries: {paths}")
+            by_path = {p: (mode, data) for p, mode, data in entries}
+            self.assertIn("Applications/YudiStats.app/Contents/MacOS/YudiStats", by_path)
+            self.assertIn("Applications/YudiStats.app/Contents/Info.plist", by_path)
+            self.assertIn(expected_cdh, cdhashes)
+
+            self.assertIn("Library/LaunchAgents/com.yudi.stats.plist", by_path)
+            la_mode, la_bytes = by_path["Library/LaunchAgents/com.yudi.stats.plist"]
+            self.assertEqual(la_mode, 0o644)
+            la_obj = plistlib.loads(la_bytes)
+            self.assertEqual(la_obj["Label"], "com.yudi.stats")
+            self.assertEqual(
+                la_obj["ProgramArguments"],
+                ["/Applications/YudiStats.app/Contents/MacOS/YudiStats"],
+            )
+            self.assertIs(la_obj["RunAtLoad"], True)
+            self.assertEqual(la_obj["LimitLoadToSessionType"], "Aqua")
+
+            # 2. Explicit plist in u_dir is preserved without duplication
+            explicit_plist = plistlib.dumps({"Label": "com.yudi.stats", "Custom": True})
+            explicit_path = u_dir / "Library/LaunchAgents/com.yudi.stats.plist"
+            explicit_path.parent.mkdir(parents=True)
+            explicit_path.write_bytes(explicit_plist)
+            entries2, _ = yudi_assemble.collect_userland_addon_entries(
+                u_dir,
+                include_modem_bt=False,
+                release_version="v1.2.0",
+                fw_dir=tdp / "empty_fw",
+            )
+            paths2 = [p for p, _, _ in entries2]
+            self.assertEqual(paths2.count("Library/LaunchAgents/com.yudi.stats.plist"), 1)
+            by_path2 = {p: data for p, _, data in entries2}
+            self.assertEqual(by_path2["Library/LaunchAgents/com.yudi.stats.plist"], explicit_plist)
+
+            # 3. 4K-signed YudiStats binary is rejected
+            app_bin.write_bytes(macho_4k)
+            with self.assertRaises(RuntimeError):
+                yudi_assemble.collect_userland_addon_entries(
+                    u_dir,
+                    include_modem_bt=False,
+                    release_version="v1.2.0",
+                    fw_dir=tdp / "empty_fw",
+                )
+
+    @staticmethod
+    def _find_undefined_names(source: str, filename: str = "<mem>") -> list[tuple[int, str]]:
+        """Lexical AST scope analyzer detecting undefined names across module/function/class/comp scopes."""
+        tree = ast.parse(source, filename=filename)
+        future_annotations = any(
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.module == "__future__"
+            and any(alias.name == "annotations" for alias in stmt.names)
+            for stmt in tree.body
+        )
+
+        def collect_target(node: ast.AST, out: set[str]) -> None:
+            if isinstance(node, ast.Name):
+                out.add(node.id)
+            elif isinstance(node, (ast.Tuple, ast.List)):
+                for elt in node.elts:
+                    collect_target(elt, out)
+            elif isinstance(node, ast.Starred):
+                collect_target(node.value, out)
+
+        def collect_walrus_in_expr(expr: ast.AST, out: set[str]) -> None:
+            if isinstance(expr, (ast.Lambda,)):
+                return
+            if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
+                out.add(expr.target.id)
+            for child in ast.iter_child_nodes(expr):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                collect_walrus_in_expr(child, out)
+
+        def collect_scope_bindings(stmts: list[ast.stmt]) -> set[str]:
+            bound: set[str] = set()
+            globals_or_nonlocals: set[str] = set()
+
+            def walk_stmt(s: ast.stmt) -> None:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bound.add(s.name)
+                    return
+                if isinstance(s, ast.Import):
+                    for alias in s.names:
+                        bound.add(alias.asname or alias.name.split(".")[0])
+                    return
+                if isinstance(s, ast.ImportFrom):
+                    for alias in s.names:
+                        if alias.name != "*":
+                            bound.add(alias.asname or alias.name)
+                    return
+                if isinstance(s, (ast.Global, ast.Nonlocal)):
+                    globals_or_nonlocals.update(s.names)
+                    return
+                if isinstance(s, ast.Assign):
+                    for tgt in s.targets:
+                        collect_target(tgt, bound)
+                    collect_walrus_in_expr(s.value, bound)
+                    return
+                if isinstance(s, ast.AnnAssign):
+                    if isinstance(s.target, ast.Name) and (s.value is not None or s.simple):
+                        bound.add(s.target.id)
+                    if s.value is not None:
+                        collect_walrus_in_expr(s.value, bound)
+                    return
+                if isinstance(s, ast.AugAssign):
+                    collect_target(s.target, bound)
+                    collect_walrus_in_expr(s.value, bound)
+                    return
+                if isinstance(s, (ast.For, ast.AsyncFor)):
+                    collect_target(s.target, bound)
+                    collect_walrus_in_expr(s.iter, bound)
+                    for sub in (*s.body, *s.orelse):
+                        walk_stmt(sub)
+                    return
+                if isinstance(s, (ast.With, ast.AsyncWith)):
+                    for item in s.items:
+                        collect_walrus_in_expr(item.context_expr, bound)
+                        if item.optional_vars is not None:
+                            collect_target(item.optional_vars, bound)
+                    for sub in s.body:
+                        walk_stmt(sub)
+                    return
+                if isinstance(s, ast.Try):
+                    for sub in (*s.body, *s.orelse, *s.finalbody):
+                        walk_stmt(sub)
+                    for handler in s.handlers:
+                        if handler.name:
+                            bound.add(handler.name)
+                        for sub in handler.body:
+                            walk_stmt(sub)
+                    return
+                if isinstance(s, (ast.If, ast.While)):
+                    collect_walrus_in_expr(s.test, bound)
+                    for sub in (*s.body, *s.orelse):
+                        walk_stmt(sub)
+                    return
+                if isinstance(s, ast.Delete):
+                    for tgt in s.targets:
+                        collect_target(tgt, bound)
+                    return
+                for child in ast.iter_child_nodes(s):
+                    if isinstance(child, ast.expr):
+                        collect_walrus_in_expr(child, bound)
+
+            for stmt in stmts:
+                walk_stmt(stmt)
+            return bound - globals_or_nonlocals
+
+        def arg_names(args: ast.arguments) -> set[str]:
+            names: set[str] = set()
+            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                names.add(a.arg)
+            if args.vararg is not None:
+                names.add(args.vararg.arg)
+            if args.kwarg is not None:
+                names.add(args.kwarg.arg)
+            return names
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__",
+            "__name__",
+            "__doc__",
+            "__package__",
+            "__spec__",
+            "__builtins__",
+            "__annotations__",
+        }
+        env_stack: list[tuple[str, set[str]]] = [
+            ("module", builtin_names | collect_scope_bindings(tree.body))
+        ]
+        undefined: list[tuple[int, str]] = []
+
+        def is_defined(name: str) -> bool:
+            # Innermost scope always visible (including class body to itself)
+            if name in env_stack[-1][1]:
+                return True
+            # Outer scopes: skip class scopes (Python lexical scoping rule)
+            for kind, names in reversed(env_stack[:-1]):
+                if kind == "class":
+                    continue
+                if name in names:
+                    return True
+            return False
+
+        def visit_args_outer(args: ast.arguments) -> None:
+            for d in args.defaults:
+                visit(d)
+            for d in args.kw_defaults:
+                if d is not None:
+                    visit(d)
+            if not future_annotations:
+                for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    if a.annotation is not None:
+                        visit(a.annotation)
+                if args.vararg is not None and args.vararg.annotation is not None:
+                    visit(args.vararg.annotation)
+                if args.kwarg is not None and args.kwarg.annotation is not None:
+                    visit(args.kwarg.annotation)
+
+        def visit_comp(node: ast.AST, generators: list[ast.comprehension], body_exprs: list[ast.expr]) -> None:
+            visit(generators[0].iter)
+            comp_locals: set[str] = set()
+            env_stack.append(("comp", comp_locals))
+            try:
+                for idx, gen in enumerate(generators):
+                    if idx > 0:
+                        visit(gen.iter)
+                    collect_target(gen.target, comp_locals)
+                    for cond in gen.ifs:
+                        visit(cond)
+                for expr in body_exprs:
+                    visit(expr)
+            finally:
+                env_stack.pop()
+
+        def visit(node: ast.AST) -> None:
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load) and not is_defined(node.id):
+                    undefined.append((node.lineno, node.id))
+                return
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    visit(dec)
+                visit_args_outer(node.args)
+                if not future_annotations and node.returns is not None:
+                    visit(node.returns)
+                fn_locals = arg_names(node.args) | collect_scope_bindings(node.body)
+                env_stack.append(("function", fn_locals))
+                try:
+                    for stmt in node.body:
+                        visit(stmt)
+                finally:
+                    env_stack.pop()
+                return
+            if isinstance(node, ast.Lambda):
+                visit_args_outer(node.args)
+                env_stack.append(("function", arg_names(node.args)))
+                try:
+                    visit(node.body)
+                finally:
+                    env_stack.pop()
+                return
+            if isinstance(node, ast.ClassDef):
+                for dec in node.decorator_list:
+                    visit(dec)
+                for base in node.bases:
+                    visit(base)
+                for kw in node.keywords:
+                    visit(kw.value)
+                env_stack.append(("class", collect_scope_bindings(node.body)))
+                try:
+                    for stmt in node.body:
+                        visit(stmt)
+                finally:
+                    env_stack.pop()
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                visit_comp(node, node.generators, [node.elt])
+                return
+            if isinstance(node, ast.DictComp):
+                visit_comp(node, node.generators, [node.key, node.value])
+                return
+            if isinstance(node, ast.AnnAssign):
+                if not future_annotations and node.annotation is not None:
+                    visit(node.annotation)
+                if node.value is not None:
+                    visit(node.value)
+                if not isinstance(node.target, ast.Name):
+                    visit(node.target)
+                return
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal)):
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        for stmt in tree.body:
+            visit(stmt)
+        return undefined
+
+    def test_all_staged_installer_python_files_have_zero_undefined_names(self) -> None:
+        # 1. Self-test the lexical AST scope analyzer on all 4 negative cases first
+        undef1 = self._find_undefined_names("def f():\n    return plistlib.dumps({})\n")
+        self.assertIn("plistlib", {n for _, n in undef1})
+
+        undef2 = self._find_undefined_names(
+            "def a():\n    import foo\n    return foo\ndef b():\n    return foo.bar()\n"
+        )
+        self.assertIn("foo", {n for _, n in undef2})
+
+        undef3 = self._find_undefined_names("class C:\n    x = 1\n    def m(self):\n        return x\n")
+        self.assertIn("x", {n for _, n in undef3})
+
+        asm_src = (INSTALLER / "backend/yudi_assemble.py").read_text(encoding="utf-8")
+        self.assertIn("import plistlib\n", asm_src)
+        undef4 = self._find_undefined_names(asm_src.replace("import plistlib\n", "", 1), "yudi_assemble.py")
+        self.assertIn("plistlib", {n for _, n in undef4})
+
+        # 2. Scan ALL staged installer Python files
+        staged_files: list[Path] = sorted((INSTALLER / "backend").glob("*.py"))
+        staged_files.append(INSTALLER / "backend/yudi-net")
+        staged_files.extend(sorted((INSTALLER / "backend/qca_bt_tools").glob("*.py")))
+        staged_files.append(REPO / "tools/yudi-ota.py")
+        for script_name in (
+            "build_yudi_boot_image.py",
+            "build_yudi_v15_addon.py",
+            "yudi_hidpi.py",
+            "patch_yudi_adt.py",
+            "yudi_identity.py",
+            "merge_addon_trustcache.py",
+            "local_prelink_yudi.py",
+            "pure_zstd.py",
+            "yudi_start_image.py",
+        ):
+            staged_files.append(REPO / "scripts" / script_name)
+
+        failures: list[str] = []
+        for py_path in staged_files:
+            self.assertTrue(py_path.is_file(), msg=f"Missing staged Python file: {py_path}")
+            undef = self._find_undefined_names(py_path.read_text(encoding="utf-8"), str(py_path))
+            if undef:
+                rel = py_path.relative_to(REPO)
+                failures.append(f"{rel}: {undef}")
+        self.assertEqual(failures, [], msg="Undefined names found in staged installer Python files:\n" + "\n".join(failures))
 
     def test_init_adsp_split_mdt_and_workflow_pd_mapper_closure(self) -> None:
         init_path = INSTALLER / "backend/init"
