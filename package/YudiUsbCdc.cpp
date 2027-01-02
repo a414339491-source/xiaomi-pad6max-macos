@@ -681,7 +681,7 @@ static int parseIntList(const char *s, int32_t *out, int maxN) {
 static void handleConsoleCmd(const char *cmd) {
     char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | clocks | gpu | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | video | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | gpu | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | paths | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | video | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
     } else if (!strcmp(cmd, "gpu")) {
         if (&native_gpu_perf_vote) {
             const uint32_t dcvsOn = &native_gpu_dcvs ? native_gpu_dcvs[0] : 0u;
@@ -835,6 +835,17 @@ static void handleConsoleCmd(const char *cmd) {
             }
             snprintf(buf + pos, sizeof(buf) - (size_t)pos, "\r\n");
             conPrint(buf);
+        }
+    } else if (!strcmp(cmd, "paths")) {
+        // Best-effort cumulative events, not unique frames. Rotated copies bypass these counters.
+        if (&native_legacy_formats) {
+            snprintf(buf, sizeof(buf),
+                     "paths direct_submit=%u gpu_accept8=%u gpu_accept16f=%u cpu_path8=%u cpu_path16f=%u\r\n",
+                     native_legacy_formats[5], native_legacy_formats[6], native_legacy_formats[7],
+                     native_legacy_formats[8], native_legacy_formats[9]);
+            conPrint(buf);
+        } else {
+            conPrint("paths unavailable\r\n");
         }
     } else if (!strcmp(cmd, "dpu")) {
         if (&native_dpu_stats) {
