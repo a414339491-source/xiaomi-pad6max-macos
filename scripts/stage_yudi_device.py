@@ -1043,6 +1043,14 @@ extern uint32_t yudi_vp9_ok __attribute__((weak_import));
 extern uint32_t yudi_vp9_err __attribute__((weak_import));
 extern uint32_t yudi_vp9_sessions __attribute__((weak_import));
 extern uint32_t yudi_vp9_active __attribute__((weak_import));
+extern uint32_t yudi_h264_enc_ok __attribute__((weak_import));
+extern uint32_t yudi_h264_enc_err __attribute__((weak_import));
+extern uint32_t yudi_h264_enc_sessions __attribute__((weak_import));
+extern uint32_t yudi_h264_enc_active __attribute__((weak_import));
+extern uint32_t yudi_hevc_enc_ok __attribute__((weak_import));
+extern uint32_t yudi_hevc_enc_err __attribute__((weak_import));
+extern uint32_t yudi_hevc_enc_sessions __attribute__((weak_import));
+extern uint32_t yudi_hevc_enc_active __attribute__((weak_import));
 
 /* Probe readiness precedes firmware boot. Count visible pictures returned by
  * Iris for H.264, HEVC and VP9, and expose failures even if VT could not register. */
@@ -1054,7 +1062,8 @@ static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
       "vpu=%d rc=%d vt=%u h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u "
       "hevc_ok=%u hevc_err=%u hevc_sessions=%u hevc_active=%u "
       "vp9_ok=%u vp9_err=%u vp9_sessions=%u vp9_active=%u "
-      "core=%d last_error=%d recoveries=%d",
+      "core=%d last_error=%d recoveries=%d "
+      "h264_enc=%u/%u/%u/%u hevc_enc=%u/%u/%u/%u",
       v ? v[0] : 0, v ? v[1] : 0, YUDI_LOAD32(vt_paravirt_stage),
       YUDI_LOAD32(yudi_h264_ok), YUDI_LOAD32(yudi_h264_err),
       YUDI_LOAD32(yudi_h264_sessions), YUDI_LOAD32(yudi_h264_active),
@@ -1062,7 +1071,11 @@ static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
       YUDI_LOAD32(yudi_hevc_sessions), YUDI_LOAD32(yudi_hevc_active),
       YUDI_LOAD32(yudi_vp9_ok), YUDI_LOAD32(yudi_vp9_err),
       YUDI_LOAD32(yudi_vp9_sessions), YUDI_LOAD32(yudi_vp9_active),
-      v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0);
+      v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0,
+      YUDI_LOAD32(yudi_h264_enc_ok), YUDI_LOAD32(yudi_h264_enc_err),
+      YUDI_LOAD32(yudi_h264_enc_sessions), YUDI_LOAD32(yudi_h264_enc_active),
+      YUDI_LOAD32(yudi_hevc_enc_ok), YUDI_LOAD32(yudi_hevc_enc_err),
+      YUDI_LOAD32(yudi_hevc_enc_sessions), YUDI_LOAD32(yudi_hevc_enc_active));
   if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
   return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }

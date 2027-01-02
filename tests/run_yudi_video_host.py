@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import platform
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from yudi_patches import apply_replacements
 from yudi_patches.video_venus import (
     IRIS_SESSION_VPU2_REPLS, IRIS_MEDIA_VPU2_REPLS, IRIS_BUFFERS_VPU2_REPLS,
-    VTHOST_VPU2_REPLS, VTHOST_DELIVERY_REPLS,
+    VTHOST_VPU2_REPLS, VTHOST_DELIVERY_REPLS, VTHOST_YUDI_REPLS,
 )
 
 # Observe actual packets at the firmware boundary, including the second word
@@ -56,7 +57,9 @@ CHECK_PACKETS = """
 COUNTERS = (
     'extern "C" { extern uint32_t yudi_h264_ok, yudi_h264_err, yudi_h264_active, yudi_h264_sessions;'
     ' extern uint32_t yudi_hevc_ok, yudi_hevc_err, yudi_hevc_active, yudi_hevc_sessions;'
-    ' extern uint32_t yudi_vp9_ok, yudi_vp9_err, yudi_vp9_active, yudi_vp9_sessions; }\n'
+    ' extern uint32_t yudi_vp9_ok, yudi_vp9_err, yudi_vp9_active, yudi_vp9_sessions;'
+    ' extern uint32_t yudi_h264_enc_ok, yudi_h264_enc_err, yudi_h264_enc_active, yudi_h264_enc_sessions;'
+    ' extern uint32_t yudi_hevc_enc_ok, yudi_hevc_enc_err, yudi_hevc_enc_active, yudi_hevc_enc_sessions; }\n'
 )
 
 
@@ -89,7 +92,9 @@ def guest_test(iris):
         ("    CHECK(vt_host_errors == 0);",
          "    CHECK(vt_host_errors == 0);\n"
          "    CHECK(yudi_h264_ok == 3 && !yudi_h264_err && yudi_h264_sessions == 2 && !yudi_h264_active);\n"
-         "    CHECK(!yudi_hevc_active && !yudi_vp9_active && yudi_hevc_sessions == 2 && yudi_vp9_sessions == 2);"),
+         "    CHECK(!yudi_hevc_active && !yudi_vp9_active && yudi_hevc_sessions == 2 && yudi_vp9_sessions == 2);\n"
+         "    CHECK(yudi_h264_enc_ok > 0 && !yudi_h264_enc_err && yudi_h264_enc_sessions >= 2 && !yudi_h264_enc_active);\n"
+         "    CHECK(yudi_hevc_enc_ok > 0 && !yudi_hevc_enc_err && yudi_hevc_enc_sessions >= 1 && !yudi_hevc_enc_active);"),
         ("sz[3] == 96 && sz[4] == 8192", "sz[3] == 96 && sz[4] == 4096"),
     ], "vthost_host.cpp")
 
@@ -103,7 +108,7 @@ def run(iris, out):
     for path, patches in (("src/IrisSession.c", IRIS_SESSION_VPU2_REPLS),
                           ("src/IrisBuffers.c", IRIS_BUFFERS_VPU2_REPLS),
                           ("kernel/IrisMedia.cpp", IRIS_MEDIA_VPU2_REPLS),
-                          ("kernel/VtHost.cpp", VTHOST_VPU2_REPLS + VTHOST_DELIVERY_REPLS)):
+                          ("kernel/VtHost.cpp", VTHOST_VPU2_REPLS + VTHOST_DELIVERY_REPLS + VTHOST_YUDI_REPLS)):
         src = iris / path
         (out / src.name).write_text(apply_replacements(src.read_text(), patches, path))
     guest = out / "guest.cpp"
@@ -121,12 +126,21 @@ def run(iris, out):
         subprocess.run([*cc, *flags, *extra, "-c", src, "-o", dest], check=True)
         return dest
 
+    hfi_src = iris / "src/IrisHfi.c"
+    if platform.machine() not in ("arm64", "aarch64"):
+        hfi_staged = out / "IrisHfi.c"
+        hfi_staged.write_text(
+            hfi_src.read_text().replace('__asm__ volatile("dsb sy" ::: "memory");', "/* host fence */")
+        )
+        hfi_src = hfi_staged
     common = [compile_obj(src) for src in (deps / "iris_vpu_buffer.c", out / "IrisBuffers.c",
-              iris / "src/IrisHfi.c", out / "IrisSession.c", out / "IrisMedia.cpp")]
+              hfi_src, out / "IrisSession.c", out / "IrisMedia.cpp")]
     for name, objs in [
         ("roundtrip", [compile_obj(out / "VtHost.cpp"), compile_obj(guest)]),
         ("delivery", [compile_obj(guest, "-Dmain=upstream_host_main"),
                       compile_obj(ROOT / "tests/yudi_video_delivery_host_test.cpp")]),
+        ("encode_dinv", [compile_obj(guest, "-Dmain=upstream_host_main"),
+                         compile_obj(ROOT / "tests/yudi_video_encode_dinv_host_test.cpp")]),
     ]:
         subprocess.run(["clang++", *sanitize, "-pthread", *common, *objs, "-o", out / name], check=True)
         subprocess.run([out / name], check=True, timeout=90)

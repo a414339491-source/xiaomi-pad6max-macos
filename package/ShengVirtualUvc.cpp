@@ -20,6 +20,7 @@
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #include "OriginalUsbUvcABI.h"
 #include "ShengUvcProto.h"
@@ -127,8 +128,15 @@ class ShengVirtualUvcPort : public AppleUSBHostPort {
     OSDeclareDefaultStructors(ShengVirtualUvcPort)
 public:
     uint32_t   camIdx = 0;
+    bool       builtIn = false;
     bool       powered = true;
     IOService *createdDev = nullptr;
+
+    bool start(IOService *provider) override {
+        if (!AppleUSBHostPort::start(provider)) return false;
+        this->setProperty("UsbConnector", sheng_uvc::uvcPortConnector(camIdx, builtIn), 32);
+        return true;
+    }
 
     IOReturn PORT_POWER_OFF() override {
         powered = false;
@@ -185,6 +193,8 @@ public:
     uint32_t             portCamMap[kCamCount + 1]{}; // portNum (1..2) -> camIdx
     uint32_t             numPorts = 0;
     uint16_t             nextUsbAddr = 0;
+    bool                 frontBuiltIn = true;
+    bool                 builtInByCam[kCamCount]{};
     bool                 portsCreatedFlag = false;
     bool                 streamerRunning = false;
     bool                 streamerStop = false;
@@ -202,6 +212,9 @@ public:
 
     bool start(IOService *provider) override {
         if (!super::start(provider)) return false;
+        int builtinArg = 1;
+        PE_parse_boot_argn("cam-builtin", &builtinArg, sizeof(builtinArg));
+        frontBuiltIn = (builtinArg != 0);
         if (!ctrlThreadRunning) {
             ctrlThreadRunning = true;
             ctrlThreadStop = false;
@@ -326,13 +339,16 @@ public:
         for (uint32_t i = 0; i < nCams; ++i) {
             const uint32_t portNum = i + 1u;
             const uint32_t camIdx = camsToExpose[i];
+            const bool isBuiltIn = (camIdx == kCamFront) && frontBuiltIn;
             portCamMap[portNum] = camIdx;
+            builtInByCam[camIdx] = isBuiltIn;
 
             OSDictionary *pdict = OSDictionary::withCapacity(6);
             if (!pdict) continue;
             OSData *pnData = OSData::withBytes(&portNum, sizeof(portNum));
             OSData *pData  = OSData::withBytes(&portNum, sizeof(portNum));
-            OSNumber *conn = OSNumber::withNumber(255ULL, 32); // Internal built-in connector
+            OSNumber *conn = OSNumber::withNumber(
+                static_cast<unsigned long long>(sheng_uvc::uvcPortConnector(camIdx, frontBuiltIn)), 32);
             const uint32_t locId = 0x05100000u + (portNum << 16);
             OSNumber *loc  = OSNumber::withNumber(locId, 32);
             if (pnData) { pdict->setObject("usb-port-number", pnData); pnData->release(); }
@@ -343,6 +359,7 @@ public:
             auto *port = new ShengVirtualUvcPort;
             if (port && port->init(pdict)) {
                 port->camIdx = camIdx;
+                port->builtIn = isBuiltIn;
                 port->powered = true;
                 if (port->attach(this)) {
                     if (port->start(this)) {
@@ -372,7 +389,10 @@ public:
             uint32_t portNum = routeOrPort;
             if (portNum > kCamCount) portNum = (routeOrPort >> 20) & 0xfu;
             const uint32_t camIdx = (portNum >= 1u && portNum <= kCamCount) ? portCamMap[portNum] : portCamMap[1];
-            if (camIdx < kCamCount) devByCam[camIdx] = dev;
+            if (camIdx < kCamCount) {
+                devByCam[camIdx] = dev;
+                dev->setProperty("Built-In", builtInByCam[camIdx]);
+            }
             gUvcStats.devicesCreated++;
         }
         return dev;
@@ -440,7 +460,8 @@ public:
                     memcpy(resp, sheng_uvc::kDeviceQualDesc, sizeof(sheng_uvc::kDeviceQualDesc));
                     respLen = sizeof(sheng_uvc::kDeviceQualDesc);
                 } else if (dType == 0x03) {
-                    respLen = sheng_uvc::buildStringDesc(dIdx, camIdx, resp, sizeof(resp));
+                    respLen = sheng_uvc::buildStringDesc(dIdx, camIdx, resp, sizeof(resp),
+                                                         camIdx < kCamCount ? builtInByCam[camIdx] : false);
                     if (!respLen) status = kIOReturnNotResponding;
                 } else {
                     status = kIOReturnUnsupported;
@@ -969,6 +990,7 @@ extern "C" void sheng_uvc_start(void)
         IOService *dev = p->createdDev ? p->createdDev : hc->devByCam[p->camIdx];
         if (!dev) continue;
         hc->devByCam[p->camIdx] = dev;
+        dev->setProperty("Built-In", p->builtIn);
         IOReturn drc = kIOReturnSuccess;
         if (dev->getPowerState() < 2) {
             (void)dev->powerStateDidChangeTo(kIOPMPowerOn, 3, p);

@@ -132,7 +132,8 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      'static volatile uint32_t gBtSleepRequested = 0;\n'
      'static volatile uint32_t gBtSleepSeq = 0;\n'
      'static volatile uint32_t gBtSleepAcked = 0;\n'
-     'static bool gBtSleepQuiesced = false;'),
+     'static bool gBtSleepQuiesced = false;\n'
+     'static struct yudi_bt_wbs_shim gBtWbsShim;'),
     ('0x52010', '0x62010'),
     ('0x52018', '0x62018'),
     ('0x1e754', '0x2e610'),
@@ -250,6 +251,10 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
     ('    bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);',
      '    if(n)gBtLastActivityNs=nowNs(nullptr);\n'
      '    bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);'),
+    ('size_t nativeRx(void *,const uint8_t *bytes,size_t n){return qbt_transport_receive(bytes,(uint32_t)n);}',
+     'static void yudiBtWbsEmitCtrl(void *ctx,const uint8_t *p,size_t n){if(n && qbt_transmit(bt.core,p,n)){if(ctx)*static_cast<int *>(ctx)=-EIO;}}\n'
+     'static size_t yudiBtWbsEmitHost(void *,const uint8_t *p,size_t n){return n?qbt_transport_receive(p,(uint32_t)n):0u;}\n'
+     'size_t nativeRx(void *,const uint8_t *bytes,size_t n){return yudi_bt_wbs_rx_feed(&gBtWbsShim,bytes,n,yudiBtWbsEmitHost,nullptr);}'),
     ('size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}',
      'size_t writeUart(void *,const uint8_t *p,size_t n){size_t w=qbt_geni_write(&bt.geni,p,n);if(w)gBtLastActivityNs=nowNs(nullptr);return w;}'),
     ('int clockVote(void *,bool enabled) {\n'
@@ -411,7 +416,27 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '    }\n'
      '}\n'
      'void worker(void *,wait_result_t) {\n'
-     '    thread_set_thread_name(current_thread(),"bluetooth");'),
+     '    thread_set_thread_name(current_thread(),"bluetooth");\n'
+     '    yudi_bt_wbs_reset(&gBtWbsShim);'),
+    ('        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}',
+     '        if(command){yudi_bt_wbs_reset(&gBtWbsShim);e=command==1?powerOn():powerOff();if(e && command==1){(void)powerOff();yudi_bt_wbs_reset(&gBtWbsShim);}powerResult(command==1,e);}'),
+    ('            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}',
+     '            if(active!=bt.service){if(active)yudi_bt_wbs_reset_tx_session(&gBtWbsShim);qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}'),
+    ('            uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);\n'
+     '            if(room>sizeof(tx))room=sizeof(tx);\n'
+     '            if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}',
+     '            const bool hostReady=yudi_bt_wbs_flush_pending(&gBtWbsShim,yudiBtWbsEmitHost,nullptr);\n'
+     '            uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);\n'
+     '            const size_t min_headroom=(gBtWbsShim.tx_type==YUDI_BT_H4_CMD)?259u:67u;\n'
+     '            if(hostReady && !yudi_bt_wbs_has_pending_host(&gBtWbsShim) && room>=min_headroom){\n'
+     '                size_t take_room=(room-min_headroom)/3u;\n'
+     '                if(take_room==0u)take_room=1u;\n'
+     '                if(take_room>sizeof(tx))take_room=sizeof(tx);\n'
+     '                uint32_t n=qbt_transport_tx_take(tx,(uint32_t)take_room);\n'
+     '                if(n){int tx_err=0;yudi_bt_wbs_tx_feed(&gBtWbsShim,tx,n,yudiBtWbsEmitCtrl,yudiBtWbsEmitHost,&tx_err);if(tx_err)e=tx_err;}\n'
+     '            }'),
+    ('                (void)powerOff();powerResult(false,error);closeAt=0;',
+     '                (void)powerOff();yudi_bt_wbs_reset(&gBtWbsShim);powerResult(false,error);closeAt=0;'),
     ('    for(;;) {\n'
      '        uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);',
      '    for(;;) {\n'

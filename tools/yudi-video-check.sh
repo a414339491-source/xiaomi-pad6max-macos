@@ -56,6 +56,9 @@ if [ "$#" -eq 2 ] && [ "$1" = --prepare ]; then
     mkdir -m 700 "$out"
     need_ffmpeg
     compile "$src/yudi-vt-decode.m" "$out/decode"
+    if [ -f "$src/yudi-vt-encode.m" ]; then
+        compile "$src/yudi-vt-encode.m" "$out/encode"
+    fi
 
     make_clip "$out/avc-1080p30.mp4" -f lavfi -i "testsrc=size=1920x1080:rate=30" -frames:v 1800 \
         -c:v libx264 -pix_fmt yuv420p -bf 0 -g 30
@@ -135,6 +138,20 @@ while read -r file frames fps width height; do
         fail=1
     fi
 done < manifest.txt
+
+if [ -x ./encode ]; then
+    for enc_codec in h264 hevc; do
+        echo "=== encode-$enc_codec-720p60 ==="
+        enc_out=$(./encode --codec "$enc_codec" --width 1280 --height 720 --fps 60 --frames 60) || {
+            printf '%s\n' "$enc_out" >&2
+            sysctl kern.yudi_video >&2 || :
+            fail=1
+            continue
+        }
+        printf '%s\n' "$enc_out"
+        case "$enc_out" in *"iris_result=OK"*) ;; *) echo "Iris encode confirmation missing for $enc_codec" >&2; fail=1 ;; esac
+    done
+fi
 
 sysctl kern.yudi_video
 if [ "$fail" -ne 0 ]; then

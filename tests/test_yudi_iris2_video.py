@@ -53,6 +53,27 @@ class TestYudiIris2Video(unittest.TestCase):
         self.assertIn("kCMVideoCodecType_HEVC", decode)
         self.assertNotIn("kCMVideoCodecType_AV1", decode)
 
+    def test_low_latency_encode_dinv_and_telemetry(self) -> None:
+        venus = (REPO / "scripts/yudi_patches/video_venus.py").read_text(encoding="utf-8")
+        stage = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        enc_tool = (REPO / "tools/yudi-vt-encode.m").read_text(encoding="utf-8")
+        for sym in (
+            "VTHOST_YUDI_REPLS",
+            "RealTime",
+            "ConstantBitRate",
+            "MaxKeyFrameIntervalDuration",
+            "PrioritizeEncodingSpeedOverQuality",
+            "retireHeldForInvalidate",
+            "claimInvalidateReply",
+            "yudi_h264_enc_ok",
+            "yudi_hevc_enc_ok",
+        ):
+            self.assertIn(sym, venus)
+        self.assertIn("h264_enc=%u/%u/%u/%u hevc_enc=%u/%u/%u/%u", stage)
+        self.assertIn("kVTCompressionPropertyKey_RealTime", enc_tool)
+        self.assertIn("kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder", enc_tool)
+        self.assertIn("VTCompressionSessionInvalidate", enc_tool)
+
 
 if __name__ == "__main__":
     unittest.main()

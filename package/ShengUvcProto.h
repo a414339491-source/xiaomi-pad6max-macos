@@ -191,11 +191,11 @@ inline constexpr uint8_t kConfigDesc[182] = {
     1,                      // bFrameIntervalType = 1 discrete interval
     0x15, 0x16, 0x05, 0x00, // dwFrameInterval(1) = 333,333
 
-    // CS_INTERFACE: VS_COLORFORMAT (6) - matches BT.601 coefficients in QcomCamIsp
+    // CS_INTERFACE: VS_COLORFORMAT (6) - matches ITU-R BT.709 coefficients in YudiCamIsp
     6, 0x24, 0x0D,
     1,          // bColorPrimaries = BT.709 / sRGB
     1,          // bTransferCharacteristics = BT.709
-    4,          // bMatrixCoefficients = SMPTE 170M / BT.601
+    1,          // bMatrixCoefficients = ITU-R BT.709
 
     // Standard Bulk-IN Endpoint Descriptor EP 0x81 (7)
     7, 0x05, 0x81, 0x02, 0x00, 0x02, 0x00, // wMaxPacketSize = 512, Bulk
@@ -210,7 +210,18 @@ inline uint32_t buildDeviceDesc(uint32_t camIdx, uint8_t out[18])
     return sizeof(kDeviceDescTemplate);
 }
 
-inline uint32_t buildStringDesc(uint8_t idx, uint32_t camIdx, uint8_t *out, uint32_t cap)
+inline const char *uvcVendorName(uint32_t camIdx, bool frontBuiltIn = true)
+{
+    return (camIdx == kCamFront && frontBuiltIn) ? "Apple Inc." : "Xiaomi";
+}
+
+inline uint32_t uvcPortConnector(uint32_t camIdx, bool frontBuiltIn = true)
+{
+    return (camIdx == kCamFront && frontBuiltIn) ? 0xffu : 0x03u;
+}
+
+inline uint32_t buildStringDesc(uint8_t idx, uint32_t camIdx, uint8_t *out, uint32_t cap,
+                                bool frontBuiltIn = true)
 {
     if (idx == 0) {
         if (cap < 4) return 0;
@@ -218,7 +229,7 @@ inline uint32_t buildStringDesc(uint8_t idx, uint32_t camIdx, uint8_t *out, uint
         return 4;
     }
     const char *s = nullptr;
-    if (idx == 1)      s = "Xiaomi";
+    if (idx == 1)      s = uvcVendorName(camIdx, frontBuiltIn);
     else if (idx == 2) s = (camIdx == kCamRear) ? "Xiaomi Pad 6S Pro Rear Camera"
                                                 : "Xiaomi Pad 6S Pro Front Camera";
     else if (idx == 3) s = (camIdx == kCamRear) ? "SHENG-S5KJN1-REAR"
