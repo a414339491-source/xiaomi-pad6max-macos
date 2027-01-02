@@ -70,9 +70,11 @@ typedef struct {
     int32_t last_auth_ta_res;
     uint8_t last_auth_stitch;
     uint8_t auth_needs_rearm;
+    uint8_t auth_rearm_cancel;
     uint8_t finger_down;
     uint64_t finger_down_ms;
     uint32_t last_seen_edges;
+    uint32_t boot_reset_count;
     uint32_t token_seq;
     uint8_t *irq_buf;
 } yudi_gf_ctx;
@@ -156,6 +158,8 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
     meta.target_id = target_id;
     meta.token = ++g_gf.token_seq;
     if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_SET_CMD, &meta, sizeof(meta)) != 0) {
+        g_gf.initialized = 0;
+        c->ready = 0;
         pthread_mutex_unlock(&g_gf_cmd_mu);
         free(frame);
         return -1;
@@ -163,6 +167,8 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
 
     const ssize_t sent = GF_SEND(c->fd, frame, req_len, 0);
     if (sent != (ssize_t)req_len) {
+        g_gf.initialized = 0;
+        c->ready = 0;
         pthread_mutex_unlock(&g_gf_cmd_mu);
         free(frame);
         return -1;
@@ -170,6 +176,8 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
     const ssize_t got = GF_RECV(c->fd, frame, rsp_len, 0);
     if (got < (ssize_t)YUDI_FP_CTL_RSP_HDR_BYTES ||
         (size_t)got != rsp_len) {
+        g_gf.initialized = 0;
+        c->ready = 0;
         pthread_mutex_unlock(&g_gf_cmd_mu);
         free(frame);
         return -1;
@@ -177,6 +185,8 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
     const int32_t ta_status = (int32_t)yudi_fp_get_le32(frame + 0);
     const uint32_t out_len = yudi_fp_get_le32(frame + 4);
     if (out_len != payload_len) {
+        g_gf.initialized = 0;
+        c->ready = 0;
         pthread_mutex_unlock(&g_gf_cmd_mu);
         free(frame);
         return -1;
@@ -201,9 +211,11 @@ static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cm
         if (g_gf.active_op == 2u) {
             /* Keep active_op == 2u so ongoing match re-bootstraps & re-arms 1010. */
             g_gf.auth_needs_rearm = 1u;
+            g_gf.auth_rearm_cancel = 0u;
         } else {
             g_gf.active_op = 0u;
             g_gf.auth_needs_rearm = 0u;
+            g_gf.auth_rearm_cancel = 0u;
             g_gf.op_gen++;
         }
         c->ready = 0;
@@ -402,8 +414,9 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     if (st.stage < YudiFpStageReady || !st.powered || st.reserved == 0u) return -1;
     pthread_mutex_lock(&g_gf_cmd_mu);
     const int already_init = g_gf.initialized;
+    const uint32_t boot_rc = g_gf.boot_reset_count;
     pthread_mutex_unlock(&g_gf_cmd_mu);
-    if (already_init && c->ready) return 0;
+    if (already_init && c->ready && st.reset_count == boot_rc) return 0;
 
     uint8_t *buf = (uint8_t *)calloc(1u, YUDI_GF_LEN_INIT);
     if (!buf) return -1;
@@ -469,7 +482,11 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     free(buf);
     YudiFpCtlStatus st_post;
     uint32_t init_edges = 0u;
-    if (yudi_fp_get_status(c->fd, &st_post) == 0) init_edges = st_post.irq_edges;
+    uint32_t post_reset_count = st.reset_count;
+    if (yudi_fp_get_status(c->fd, &st_post) == 0) {
+        init_edges = st_post.irq_edges;
+        post_reset_count = st_post.reset_count;
+    }
     pthread_mutex_lock(&g_gf_cmd_mu);
     g_gf.enroll_min_templates = min_tmpl;
     g_gf.auth_token_verify_flag = hat_flag;
@@ -478,6 +495,7 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     g_gf.finger_down = 0u;
     g_gf.finger_down_ms = 0u;
     g_gf.last_seen_edges = init_edges;
+    g_gf.boot_reset_count = post_reset_count;
     g_gf.has_enroll_irq = 0;
     g_gf.has_auth_irq = 0;
     g_gf.last_enroll_ta_res = 0;
@@ -486,6 +504,7 @@ static int yudi_gf_bootstrap(sheng_fpc_client *c)
     if (!(g_gf.active_op == 2u && g_gf.auth_needs_rearm)) {
         g_gf.active_op = 0u;
         g_gf.auth_needs_rearm = 0u;
+        g_gf.auth_rearm_cancel = 0u;
         g_gf.op_gen++;
     }
     pthread_mutex_unlock(&g_gf_cmd_mu);
@@ -545,6 +564,7 @@ static int yudi_gf_rearm_auth(sheng_fpc_client *c)
     }
     const uint32_t gen = g_gf.op_gen;
     const int need_boot = !g_gf.initialized;
+    const uint8_t need_cancel = g_gf.auth_rearm_cancel;
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
     if (need_boot) {
@@ -555,11 +575,46 @@ static int yudi_gf_rearm_auth(sheng_fpc_client *c)
         if (cancelled_during_boot) return 0;
     }
 
+    if (need_cancel && !need_boot) {
+        uint8_t cancel_buf[YUDI_GF_LEN_CANCEL];
+        memset(cancel_buf, 0, sizeof(cancel_buf));
+        int32_t cancel_res = 0;
+        (void)yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_CANCEL,
+                               cancel_buf, YUDI_GF_LEN_CANCEL, &cancel_res);
+        pthread_mutex_lock(&g_gf_cmd_mu);
+        const int still_active = (g_gf.op_gen == gen && g_gf.active_op == 2u && g_gf.initialized);
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        if (!still_active) return 0;
+    }
+
     uint8_t auth_buf[YUDI_GF_LEN_AUTHENTICATE];
     yudi_gf_pack_authenticate(auth_buf, sizeof(auth_buf), YUDI_GF_GROUP_ID, 1u, -1);
     int32_t ta_res = -1;
-    const int rc = yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_AUTHENTICATE,
-                                    auth_buf, YUDI_GF_LEN_AUTHENTICATE, &ta_res);
+    int rc = yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_AUTHENTICATE,
+                              auth_buf, YUDI_GF_LEN_AUTHENTICATE, &ta_res);
+
+    if (rc == 0 && ta_res != 0 && !need_cancel) {
+        pthread_mutex_lock(&g_gf_cmd_mu);
+        const int still_active = (g_gf.op_gen == gen && g_gf.active_op == 2u && g_gf.initialized);
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        if (!still_active) return 0;
+
+        uint8_t cancel_buf[YUDI_GF_LEN_CANCEL];
+        memset(cancel_buf, 0, sizeof(cancel_buf));
+        int32_t cancel_res = 0;
+        (void)yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_CANCEL,
+                               cancel_buf, YUDI_GF_LEN_CANCEL, &cancel_res);
+
+        pthread_mutex_lock(&g_gf_cmd_mu);
+        const int still_active2 = (g_gf.op_gen == gen && g_gf.active_op == 2u && g_gf.initialized);
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        if (!still_active2) return 0;
+
+        yudi_gf_pack_authenticate(auth_buf, sizeof(auth_buf), YUDI_GF_GROUP_ID, 1u, -1);
+        ta_res = -1;
+        rc = yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_AUTHENTICATE,
+                              auth_buf, YUDI_GF_LEN_AUTHENTICATE, &ta_res);
+    }
 
     pthread_mutex_lock(&g_gf_cmd_mu);
     if (g_gf.op_gen != gen || g_gf.active_op != 2u) {
@@ -575,6 +630,7 @@ static int yudi_gf_rearm_auth(sheng_fpc_client *c)
     }
     if (rc == 0 && ta_res == 0) {
         g_gf.auth_needs_rearm = 0u;
+        g_gf.auth_rearm_cancel = 0u;
         g_gf.has_auth_irq = 0;
         g_gf.last_auth_fid = 0u;
         g_gf.last_auth_ta_res = -1;
@@ -599,6 +655,7 @@ static int yudi_gf_recover_and_rearm_auth(sheng_fpc_client *c)
     g_gf.finger_down = 0u;
     g_gf.finger_down_ms = 0u;
     g_gf.auth_needs_rearm = 1u;
+    g_gf.auth_rearm_cancel = 0u;
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
     if (was_init) {
@@ -730,6 +787,7 @@ void sheng_fpc_close(sheng_fpc_client *c)
     g_gf.active_op = 0u;
     g_gf.op_gen++;
     g_gf.auth_needs_rearm = 0u;
+    g_gf.auth_rearm_cancel = 0u;
     g_gf.finger_down = 0u;
     g_gf.finger_down_ms = 0u;
     g_gf.has_enroll_irq = 0;
@@ -744,7 +802,6 @@ int sheng_fpc_lock(sheng_fpc_client *c)
 {
     if (!c || c->lock_fd >= 0) return -1;
     c->lock_fd = fp_operation_lock();
-    c->ready = 0;
     return c->lock_fd >= 0 ? 0 : -1;
 }
 
@@ -753,7 +810,6 @@ void sheng_fpc_unlock(sheng_fpc_client *c)
     if (!c) return;
     if (c->lock_fd >= 0) close(c->lock_fd);
     c->lock_fd = -1;
-    c->ready = 0;
 }
 
 int sheng_fpc_cancel(sheng_fpc_client *c)
@@ -764,6 +820,7 @@ int sheng_fpc_cancel(sheng_fpc_client *c)
     g_gf.active_op = 0u;
     g_gf.op_gen++;
     g_gf.auth_needs_rearm = 0u;
+    g_gf.auth_rearm_cancel = 0u;
     g_gf.has_enroll_irq = 0;
     g_gf.has_auth_irq = 0;
     g_gf.finger_down = 0u;
@@ -830,6 +887,19 @@ int sheng_fpc_wait_finger_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned 
     }
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
     return 1;
+}
+
+static void yudi_gf_mark_auth_rearm_cancel(sheng_fpc_client *c, uint32_t start_gen)
+{
+    pthread_mutex_lock(&g_gf_cmd_mu);
+    int do_rearm = 0;
+    if (g_gf.op_gen == start_gen && g_gf.active_op == 2u) {
+        g_gf.auth_needs_rearm = 1u;
+        g_gf.auth_rearm_cancel = 1u;
+        do_rearm = !g_gf.finger_down;
+    }
+    pthread_mutex_unlock(&g_gf_cmd_mu);
+    if (do_rearm) (void)yudi_gf_rearm_auth(c);
 }
 
 static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
@@ -931,11 +1001,13 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
                         break;
                     }
                     if ((view.irq_type & YUDI_GF_IRQ_UP) != 0u) {
+                        if (start_op == 2u) yudi_gf_mark_auth_rearm_cancel(c, start_gen);
                         if (ta_status) *ta_status = YUDI_GF_ERR_TOO_FAST;
                         return 2;
                     }
                 }
                 if (!got_image) {
+                    if (start_op == 2u) (void)yudi_gf_recover_and_rearm_auth(c);
                     if (ta_status) *ta_status = YUDI_GF_ERR_TOO_FAST;
                     return 2;
                 }
@@ -1004,6 +1076,7 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
         }
 
         if ((view.irq_type & YUDI_GF_IRQ_IMAGE) == 0u) {
+            if (start_op == 2u) yudi_gf_mark_auth_rearm_cancel(c, start_gen);
             if (ta_status) *ta_status = ta_res;
             return 2;
         }
@@ -1030,6 +1103,7 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
         }
         if (start_op == 2u) {
             if (yudi_gf_err_is_auth_capture_noise(ta_res, view.too_fast, view.mistake_touch)) {
+                yudi_gf_mark_auth_rearm_cancel(c, start_gen);
                 return 2;
             }
             if (ta_res == 0 && view.finger_id != 0u) {
@@ -1059,6 +1133,7 @@ static int yudi_gf_acquire_image_ex(sheng_fpc_client *c, int wait_first_irq,
                 if (ta_status) *ta_status = 0;
                 return 0;
             }
+            yudi_gf_mark_auth_rearm_cancel(c, start_gen);
             return 2;
         }
         return (view.too_fast || view.mistake_touch) ? 2 : 0;
@@ -1100,14 +1175,17 @@ int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status)
         (void)yudi_fp_get_status(c->fd, &st);
     }
 
-    /* Anti-stuck missed-IRQ_UP watchdog (2500 ms when GPIO IRQ line is idle low).
-     * Whenever active_op == 2u, unconditionally recover via 1009 CANCEL + 1010 AUTHENTICATE
-     * (even if auth_needs_rearm == 0) so Milan never stays stranded in MODE_IMAGE. */
+    /* Anti-stuck missed-IRQ_UP watchdog (650 ms when auth_needs_rearm is pending,
+     * 2500 ms otherwise when GPIO IRQ line is idle low). Whenever active_op == 2u,
+     * unconditionally recover via 1009 CANCEL + 1010 AUTHENTICATE so Milan never stays
+     * stranded in MODE_IMAGE. */
     const uint64_t now = yudi_fp_monotonic_ms();
     int should_recover = 0;
     pthread_mutex_lock(&g_gf_cmd_mu);
+    const uint64_t lost_timeout_ms =
+        (g_gf.active_op == 2u && g_gf.auth_needs_rearm != 0u) ? 650u : 2500u;
     if (g_gf.finger_down && st.irq_level == 0u && g_gf.finger_down_ms != 0u &&
-        (now - g_gf.finger_down_ms) >= 2500u) {
+        (now - g_gf.finger_down_ms) >= lost_timeout_ms) {
         g_gf.finger_down = 0u;
         g_gf.finger_down_ms = 0u;
         should_recover = (g_gf.active_op == 2u);
@@ -1116,7 +1194,8 @@ int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status)
     pthread_mutex_unlock(&g_gf_cmd_mu);
 
     if (should_recover) {
-        BLOG("goodix 2500ms missed-IRQ_UP watchdog -> recover 1009+1010");
+        BLOG("goodix %llums missed-IRQ_UP watchdog -> recover 1009+1010",
+             (unsigned long long)lost_timeout_ms);
         (void)yudi_gf_recover_and_rearm_auth(c);
     }
     if (lost) *lost = is_lost;
@@ -1180,6 +1259,7 @@ int sheng_fpc_prepare_enroll(sheng_fpc_client *c, int32_t *ta_status)
     g_gf.active_op = 1u;
     g_gf.op_gen++;
     g_gf.auth_needs_rearm = 0u;
+    g_gf.auth_rearm_cancel = 0u;
     g_gf.finger_down = 0u;
     g_gf.finger_down_ms = 0u;
     g_gf.has_enroll_irq = 0;
@@ -1323,6 +1403,7 @@ int sheng_fpc_begin_identify(sheng_fpc_client *c, uint32_t *enrolled_count, int3
     g_gf.active_op = 2u;
     g_gf.op_gen++;
     g_gf.auth_needs_rearm = 0u;
+    g_gf.auth_rearm_cancel = 0u;
     g_gf.finger_down = 0u;
     g_gf.finger_down_ms = 0u;
     g_gf.has_auth_irq = 0;
@@ -1393,7 +1474,19 @@ int sheng_fpc_identify(sheng_fpc_client *c, uint32_t *matched_fid, uint32_t *mat
             }
         }
         pthread_mutex_lock(&g_gf_cmd_mu);
-        if (g_gf.op_gen == gen && g_gf.active_op == 2u) g_gf.auth_needs_rearm = 1u;
+        if (g_gf.op_gen == gen && g_gf.active_op == 2u) {
+            g_gf.auth_needs_rearm = 1u;
+            g_gf.auth_rearm_cancel = 0u;
+        }
+        const int down = g_gf.finger_down;
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        if (!down) (void)yudi_gf_rearm_auth(c);
+    } else {
+        pthread_mutex_lock(&g_gf_cmd_mu);
+        if (g_gf.op_gen == gen && g_gf.active_op == 2u) {
+            g_gf.auth_needs_rearm = 1u;
+            g_gf.auth_rearm_cancel = 1u;
+        }
         const int down = g_gf.finger_down;
         pthread_mutex_unlock(&g_gf_cmd_mu);
         if (!down) (void)yudi_gf_rearm_auth(c);

@@ -330,6 +330,42 @@ def _harvest_from_root(
     return all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values())
 
 
+def harvest_sensors_from_root(root: Path, sensors_dst: Path) -> int:
+    """Harvest SLPI sensor registry configs from a mounted vendor root.
+
+    Copies:
+      - root/etc/sensors/sns_reg_config -> sensors_dst/sns_reg_config (regular non-symlink)
+      - regular non-symlink, non-dotfile files in root/etc/sensors/config -> sensors_dst/config/<name>
+      - sorted LF-terminated sensors_dst/config.list (ONLY when >=1 config file was copied,
+        matching YudiSlpiFastrpc.h NUL-splitting requirements).
+    """
+    copied = 0
+    reg_src = root / "etc/sensors/sns_reg_config"
+    if not reg_src.is_symlink() and reg_src.is_file():
+        sensors_dst.mkdir(parents=True, exist_ok=True)
+        (sensors_dst / "sns_reg_config").write_bytes(reg_src.read_bytes())
+        copied += 1
+
+    cfg_src_dir = root / "etc/sensors/config"
+    if cfg_src_dir.is_dir() and not cfg_src_dir.is_symlink():
+        names: list[str] = []
+        cfg_dst_dir = sensors_dst / "config"
+        for entry in sorted(cfg_src_dir.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if not name or name.startswith(".") or "/" in name or "\\" in name or ".." in name:
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            cfg_dst_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dst_dir / name).write_bytes(entry.read_bytes())
+            names.append(name)
+            copied += 1
+        if names:
+            sensors_dst.mkdir(parents=True, exist_ok=True)
+            (sensors_dst / "config.list").write_text("\n".join(names) + "\n", encoding="utf-8")
+    return copied
+
+
 def harvest_firmware_from_super(
     super_path: str | os.PathLike[str],
     slots: list[str],
@@ -345,7 +381,11 @@ def harvest_firmware_from_super(
     optional = {
         "vpu20_4v.mbn": fw_dir / "vpu20_4v.mbn",
     }
-    if all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())):
+    sensors_dst = fw_dir / "sensors"
+    if (
+        all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values()))
+        and (sensors_dst / "sns_reg_config").is_file()
+    ):
         return True
 
     lp_map = parse_super_partitions(super_path)
@@ -379,8 +419,15 @@ def harvest_firmware_from_super(
 
             if dev_to_mount and _mount_ro(dev_to_mount, mount_point):
                 _harvest_from_root(mp, wanted, optional)
+                if pname == "vendor" or pname.startswith("vendor_"):
+                    n_sns = harvest_sensors_from_root(mp, sensors_dst)
+                    if n_sns:
+                        print(f"[super_lp] Harvested {n_sns} SLPI sensor config file(s) from {pname}", flush=True)
                 subprocess.run(["umount", "-l", mount_point], stderr=subprocess.DEVNULL)
-                if all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())):
+                if (
+                    all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values()))
+                    and (sensors_dst / "sns_reg_config").is_file()
+                ):
                     return True
         except Exception as err:
             print(f"[super_lp] skip {pname}: {err}", flush=True)

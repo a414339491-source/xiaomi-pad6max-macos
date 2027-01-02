@@ -1537,7 +1537,7 @@ final class SystemStatsModel: ObservableObject {
         }
         otaManifestStatus = "正在准备无损 OTA 更新并重启…"
         notifyUI()
-        runPrivilegedShell("/usr/bin/python3 /private/var/ngpu/sbin/yudi-ota start-ota --yes")
+        runPrivilegedShell("/private/var/ngpu/sbin/yudi-ota start-ota --yes")
     }
 
     func selectStartupTarget(_ target: String) {
@@ -1548,7 +1548,7 @@ final class SystemStatsModel: ObservableObject {
     func rebootToTarget(_ target: String) {
         let allowed = ["macos", "android", "setup", "menu", "fastboot"]
         guard allowed.contains(target) else { return }
-        runPrivilegedShell("/usr/bin/python3 /private/var/ngpu/sbin/yudi-ota set-next \(target) --reboot")
+        runPrivilegedShell("/private/var/ngpu/sbin/yudi-ota set-next \(target) --reboot")
     }
 
     private func notifyUI() {

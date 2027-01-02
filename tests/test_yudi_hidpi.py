@@ -179,6 +179,44 @@ class TestYudiHiDPI(unittest.TestCase):
         boot_stride = hidpi.PANEL_WIDTH * 4
         self.assertEqual(boot_stride, 0x2D00)
 
+    def test_rgb_scale_default_is_1_for_zero_copy_dpu_fast_flip(self) -> None:
+        src = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertIn("unsigned rgbScale=1u;", src)
+        self.assertIn("if(rgbScale<1u || rgbScale>4u)rgbScale=1u;", src)
+
+    def test_stale_display_product_id_cleanup_zero_match_and_string_ban(self) -> None:
+        import subprocess
+        prewarm = (REPO / "tools/tuning/yudi-prewarm.sh").read_text(encoding="utf-8")
+        install_sh = (REPO / "tools/tuning/install_yudi_hidpi.sh").read_text(encoding="utf-8")
+        self.assertNotIn("DisplayProductID-756e6b6e", prewarm)
+        self.assertNotIn("DisplayProductID-756e6b6e", install_sh)
+        self.assertIn('[ -e "$f" ] || [ -L "$f" ] || continue', prewarm)
+        self.assertIn('[ -e "$f" ] || [ -L "$f" ] || continue', install_sh)
+        self.assertIn("DisplayProductID-a00e", prewarm)
+        self.assertIn(".yudi-sensors", prewarm)
+
+        # Exercise the exact cleanup loop under `sh -eu` with zero-match, stale sibling, and broken symlink
+        loop_snippet = """set -eu
+HIDPI_DIR="$1"
+for f in "${HIDPI_DIR}"/DisplayProductID-*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  [ "${f##*/}" = "DisplayProductID-a00e" ] && continue
+  rm -f "$f"
+done
+"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Zero-match glob must succeed with exit 0 under set -eu
+            subprocess.run(["/bin/sh", "-c", loop_snippet, "--", str(d)], check=True)
+            # Stale sibling + broken symlink removed, a00e preserved
+            (d / "DisplayProductID-a00e").write_text("keep")
+            (d / "DisplayProductID-deadbeef").write_text("stale")
+            (d / "DisplayProductID-broken").symlink_to(d / "nonexistent")
+            subprocess.run(["/bin/sh", "-c", loop_snippet, "--", str(d)], check=True)
+            self.assertTrue((d / "DisplayProductID-a00e").is_file())
+            self.assertFalse((d / "DisplayProductID-deadbeef").exists())
+            self.assertFalse((d / "DisplayProductID-broken").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

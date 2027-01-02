@@ -552,6 +552,241 @@ class TestYudiSystemOta(unittest.TestCase):
         self.assertIn("发现新版本 %s", ui_txt)
         swift_txt = (ROOT / "tools" / "YudiStatsV3.swift").read_text(encoding="utf-8")
         self.assertIn("/private/var/ngpu/etc/yudi-release.json", swift_txt)
+        self.assertNotIn("/usr/bin/python3", swift_txt)
+
+    def test_zero_python_yudi_ota_sh_contract_and_hostile_path(self) -> None:
+        ota_sh = ROOT / "tools" / "yudi-ota.sh"
+        self.assertTrue(ota_sh.is_file())
+        self.assertTrue(os.access(ota_sh, os.X_OK))
+        ota_txt = ota_sh.read_text(encoding="utf-8")
+        self.assertTrue(ota_txt.startswith("#!/bin/sh\n"))
+        self.assertNotIn("python3", ota_txt)
+        self.assertNotIn("python ", ota_txt)
+
+        with tempfile.TemporaryDirectory(prefix="yudi-ota-sh-") as td:
+            td_p = Path(td)
+            # Hostile fake python3 CLT-stub prepended to PATH: if yudi-ota.sh ever invokes python3, it fails!
+            fake_bin = td_p / "fake_bin"
+            fake_bin.mkdir()
+            for pname in ("python", "python3"):
+                p = fake_bin / pname
+                p.write_text("#!/bin/sh\necho CLT_STUB_TRIGGERED >&2\nexit 99\n", encoding="utf-8")
+                os.chmod(p, 0o755)
+            hostile_env = dict(os.environ)
+            hostile_env["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin')}"
+            hostile_env["YUDI_OTA_DRY_RUN"] = "1"
+
+            rel_file = td_p / "yudi-release.json"
+            rel_file.write_text(
+                json.dumps({"version": "1.2.0", "device": "yudi", "channel": "stable", "commit": "abc1234"}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. status --json
+            env_st = dict(hostile_env, YUDI_OTA_PMSET_OUT="Now drawing from 'AC Power'\n -InternalBattery-0\t88%; charging; 0:30 remaining\n")
+            r_st = subprocess.run(
+                [str(ota_sh), "--release-file", str(rel_file), "status", "--json"],
+                env=env_st, capture_output=True, text=True, check=True,
+            )
+            st_obj = json.loads(r_st.stdout)
+            self.assertEqual(st_obj["version"], "1.2.0")
+            self.assertEqual(st_obj["battery"], 88)
+            self.assertTrue(st_obj["charging"])
+            self.assertIsInstance(st_obj["dualboot"], bool)
+
+            # 2. check --json with dead HTML mirror failover + CJK/quote/backslash/newline escaping + 1.10.0 > 1.2.0
+            class OtaHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path == "/dead":
+                        body = b"<html><body>502 Bad Gateway</body></html>"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/badschema":
+                        body = json.dumps({"schema": "wrong/0", "version": "9.9.9"}).encode("utf-8")
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/truncated":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"schema":"yudi-ota-manifest/1","version":"1.10.0"')
+                    elif self.path == "/trailing_comma":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"schema":"yudi-ota-manifest/1","version":"1.10.0",}')
+                    elif self.path == "/bad_nest":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"schema":"yudi-ota-manifest/1","version":"1.10.0","x":[{]}')
+                    elif self.path == "/trailing_bareword":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"schema":"yudi-ota-manifest/1","version":"1.10.0"} BOGUS')
+                    elif self.path == "/good_u_escape":
+                        body = json.dumps(
+                            {
+                                "schema": "yudi-ota-manifest/1",
+                                "version": "1.10.0",
+                                "changelog": '修复 "触控" \\ 路径\n支持中文 OTA',
+                            },
+                            ensure_ascii=True,
+                        ).encode("ascii")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path == "/good":
+                        body = json.dumps(
+                            {
+                                "schema": "yudi-ota-manifest/1",
+                                "version": "1.10.0",
+                                "changelog": '修复 "触控" \\ 路径\n支持中文 OTA',
+                                "min_version": "1.0.0",
+                                "release_url": "https://example.com/v1.10.0",
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            with socketserver.TCPServer(("127.0.0.1", 0), OtaHandler) as httpd:
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                try:
+                    before_tmp = set(Path("/tmp").glob("yudi-ota.*"))
+                    env_ck = dict(
+                        hostile_env,
+                        YUDI_OTA_MIRRORS=f"http://127.0.0.1:{port}/dead http://127.0.0.1:{port}/good",
+                    )
+                    r_ck = subprocess.run(
+                        [str(ota_sh), "--release-file", str(rel_file), "check", "--json"],
+                        env=env_ck, capture_output=True, text=True, check=True,
+                    )
+                    ck_obj = json.loads(r_ck.stdout)
+                    self.assertEqual(ck_obj["current_version"], "1.2.0")
+                    self.assertEqual(ck_obj["remote_version"], "1.10.0")
+                    self.assertTrue(ck_obj["update_available"])
+                    self.assertEqual(ck_obj["changelog"], '修复 "触控" \\ 路径\n支持中文 OTA')
+                    self.assertTrue(ck_obj["mirror"].endswith("/good"))
+                    self.assertEqual(set(Path("/tmp").glob("yudi-ota.*")) - before_tmp, set())
+
+                    # P2-1: RFC 8259 \uXXXX BMP CJK escape decoding round-trip (ensure_ascii=True)
+                    r_uesc = subprocess.run(
+                        [str(ota_sh), "--release-file", str(rel_file), "check", "--json",
+                         "--manifest-url", f"http://127.0.0.1:{port}/good_u_escape"],
+                        env=hostile_env, capture_output=True, text=True, check=True,
+                    )
+                    uesc_obj = json.loads(r_uesc.stdout)
+                    self.assertEqual(uesc_obj["changelog"], '修复 "触控" \\ 路径\n支持中文 OTA')
+
+                    # Malformed schema, truncated JSON, trailing comma, mismatched brackets, trailing bareword must fail
+                    for bad_ep in ("/badschema", "/truncated", "/dead", "/trailing_comma", "/bad_nest", "/trailing_bareword"):
+                        r_bad = subprocess.run(
+                            [str(ota_sh), "--release-file", str(rel_file), "check", "--json",
+                             "--manifest-url", f"http://127.0.0.1:{port}{bad_ep}"],
+                            env=hostile_env, capture_output=True, text=True,
+                        )
+                        self.assertNotEqual(r_bad.returncode, 0, f"{bad_ep} should fail")
+                    # P1-1: Zero /tmp/yudi-ota.* leaks after both success and failure runs
+                    self.assertEqual(set(Path("/tmp").glob("yudi-ota.*")) - before_tmp, set())
+                finally:
+                    httpd.shutdown()
+
+            # 3. start-ota battery gate & --yes enforcement
+            env_low_batt = dict(hostile_env, YUDI_OTA_PMSET_OUT="Now drawing from 'Battery Power'\n -InternalBattery-0\t18%; discharging;\n")
+            r_low = subprocess.run([str(ota_sh), "start-ota", "--yes"], env=env_low_batt, capture_output=True, text=True)
+            self.assertEqual(r_low.returncode, 2)
+
+            env_low_chg = dict(hostile_env, YUDI_OTA_PMSET_OUT="Now drawing from 'AC Power'\n -InternalBattery-0\t18%; charging;\n")
+            r_chg = subprocess.run([str(ota_sh), "start-ota", "--yes"], env=env_low_chg, capture_output=True, text=True)
+            self.assertEqual(r_chg.returncode, 0)
+
+            r_noyes = subprocess.run([str(ota_sh), "start-ota"], env=env_low_chg, capture_output=True, text=True)
+            self.assertEqual(r_noyes.returncode, 1)
+
+            # 4. set-next injection rejection + valid target
+            r_inj = subprocess.run([str(ota_sh), "set-next", "macos;reboot"], env=hostile_env, capture_output=True, text=True)
+            self.assertNotEqual(r_inj.returncode, 0)
+            r_ok = subprocess.run([str(ota_sh), "set-next", "macos"], env=hostile_env, capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0)
+
+            # 5. Packaging check (P1-2): collect_userland_addon_entries replaces stale Python sbin/yudi-ota
+            #    and stale bin/yudi-init from older prebuilt tarballs without leaving duplicate entries.
+            u_dir = td_p / "u"
+            (u_dir / "sbin").mkdir(parents=True)
+            (u_dir / "bin").mkdir(parents=True)
+            (u_dir / "sbin" / "yudi-ota").write_text("#!/usr/bin/env python3\n# STALE\n", encoding="utf-8")
+            (u_dir / "bin" / "yudi-init").write_text("#!/bin/sh\n# STALE PREWARM\n", encoding="utf-8")
+            entries, _ = yudi_assemble.collect_userland_addon_entries(u_dir, include_modem_bt=False)
+            names = [e[0] for e in entries]
+            self.assertEqual(len(names), len(set(names)), "collect_userland_addon_entries produced duplicate entries")
+            by_name = {e[0]: e[2] for e in entries}
+            self.assertTrue(by_name["sbin/yudi-ota"].startswith(b"#!/bin/sh\n"))
+            self.assertNotIn(b"# STALE", by_name["sbin/yudi-ota"])
+            self.assertNotIn(b"# STALE PREWARM", by_name["bin/yudi-init"])
+            self.assertIn(b".yudi-sensors", by_name["bin/yudi-init"])
+            self.assertIn("bin/yudi-prewarm.sh", by_name)
+            self.assertIn("Library/LaunchDaemons/com.yudi.prewarm.plist", by_name)
+
+    def test_slpi_sensor_harvest_and_seed_config_list_and_filtering(self) -> None:
+        import yudi_super_lp  # noqa: E402
+        with tempfile.TemporaryDirectory(prefix="yudi-slpi-sns-") as td:
+            td_p = Path(td)
+            vendor_root = td_p / "vendor"
+            (vendor_root / "etc/sensors/config").mkdir(parents=True)
+            (vendor_root / "etc/sensors/sns_reg_config").write_text("reg=1\n", encoding="utf-8")
+            (vendor_root / "etc/sensors/config/b_gyro.json").write_text('{"b":2}\n', encoding="utf-8")
+            (vendor_root / "etc/sensors/config/a_accel.json").write_text('{"a":1}\n', encoding="utf-8")
+            (vendor_root / "etc/sensors/config/.hidden.json").write_text("skip", encoding="utf-8")
+            (vendor_root / "etc/sensors/config/nested_dir").mkdir()
+            (vendor_root / "etc/sensors/config/nested_dir/c.json").write_text("skip", encoding="utf-8")
+            os.symlink("/etc/passwd", vendor_root / "etc/sensors/config/evil_link.json")
+
+            fw_dir = td_p / "fw"
+            sensors_dst = fw_dir / "sensors"
+            n = yudi_super_lp.harvest_sensors_from_root(vendor_root, sensors_dst)
+            self.assertEqual(n, 3)  # sns_reg_config + a_accel.json + b_gyro.json
+            cfg_list_raw = (sensors_dst / "config.list").read_bytes()
+            self.assertEqual(cfg_list_raw, b"a_accel.json\nb_gyro.json\n")
+            self.assertFalse((sensors_dst / "config/.hidden.json").exists())
+            self.assertFalse((sensors_dst / "config/evil_link.json").exists())
+            self.assertFalse((sensors_dst / "config/nested_dir").exists())
+
+            # Empty config dir must NOT emit config.list
+            empty_vendor = td_p / "empty_vendor"
+            (empty_vendor / "etc/sensors/config").mkdir(parents=True)
+            (empty_vendor / "etc/sensors/sns_reg_config").write_text("reg=1\n", encoding="utf-8")
+            empty_dst = td_p / "empty_sensors"
+            self.assertEqual(yudi_super_lp.harvest_sensors_from_root(empty_vendor, empty_dst), 1)
+            self.assertFalse((empty_dst / "config.list").exists())
+
+            # Seed into Data volume /Users/yudi/.yudi-sensors/
+            data_root = td_p / "data_root"
+            seeded = yudi_data_seed.install_slpi_sensor_configs(data_root, sensors_dir=sensors_dst)
+            self.assertEqual(seeded, 4)  # sns_reg_config + config.list + a_accel.json + b_gyro.json
+            self.assertEqual((data_root / "Users/yudi/.yudi-sensors/config.list").read_bytes(), b"a_accel.json\nb_gyro.json\n")
+            self.assertTrue((data_root / "Users/yudi/.yudi-sensors/sns_reg_config").is_file())
+
+            # Addon packing includes firmware/sensors/*
+            u_dir = td_p / "u"
+            u_dir.mkdir()
+            entries, _ = yudi_assemble.collect_userland_addon_entries(u_dir, include_modem_bt=False, fw_dir=fw_dir)
+            by_name = {e[0]: e[2] for e in entries}
+            self.assertEqual(by_name["firmware/sensors/config.list"], b"a_accel.json\nb_gyro.json\n")
+            self.assertIn("firmware/sensors/sns_reg_config", by_name)
+            self.assertIn("firmware/sensors/config/a_accel.json", by_name)
+            self.assertIn("firmware/sensors/config/b_gyro.json", by_name)
 
 
 if __name__ == "__main__":

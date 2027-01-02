@@ -1270,10 +1270,12 @@ int main(void) {
         harness_c = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include "sheng_fpc_bridge.h"
 #include "YudiFingerprint.h"
 
@@ -2134,10 +2136,12 @@ int main() {
         harness_c = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include "sheng_fpc_bridge.h"
 #include "YudiFingerprint.h"
 
@@ -2292,10 +2296,12 @@ int main(void) {
         harness_c = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include "sheng_fpc_bridge.h"
 #include "YudiFingerprint.h"
 
@@ -2491,6 +2497,287 @@ int main(void) {
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
+
+    def test_t16_phase2_edge_rearm_cancel_race_clock_and_lock_hygiene(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS kern_control headers required for yudi_goodix_bridge.c")
+        bridge = REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c"
+        harness_c = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "sheng_fpc_bridge.h"
+#include "YudiFingerprint.h"
+
+typedef struct {
+    uint32_t irq_type;
+    int32_t ta_rc;
+    uint32_t fid;
+    uint16_t rem;
+    uint8_t too_fast;
+    uint8_t mistake;
+} Ev;
+
+static struct {
+    YudiFpCtlCmdMeta meta;
+    uint8_t *rsp;
+    size_t rsp_len;
+    uint64_t now_ms;
+    uint32_t irq_edges;
+    uint32_t irq_level;
+    uint32_t reset_count;
+    int init_calls;
+    int auth_calls;
+    int cancel_calls;
+    int fail_next_send;
+    int race_cancel_once;
+    sheng_fpc_client *race_client;
+    pthread_t race_tid;
+    int race_spawned;
+    Ev q[32];
+    int qh, qt;
+} gT;
+
+static void *race_cancel_thread(void *arg) {
+    sheng_fpc_client *c = (sheng_fpc_client *)arg;
+    (void)sheng_fpc_cancel(c);
+    return NULL;
+}
+
+uint64_t yudi_gf_mock_now_ms(void) { return gT.now_ms; }
+
+static void push(uint32_t t, int32_t rc, uint32_t fid, uint16_t rem, uint8_t tf, uint8_t mk) {
+    assert(gT.qt < 32);
+    gT.q[gT.qt++] = (Ev){t, rc, fid, rem, tf, mk};
+    gT.irq_edges++;
+}
+
+int yudi_gf_mock_getsockopt(int fd, int level, int opt, void *val, socklen_t *len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_GET_STATUS && val && len && *len >= sizeof(YudiFpCtlStatus)) {
+        YudiFpCtlStatus st;
+        memset(&st, 0, sizeof(st));
+        st.version = YUDI_FP_CTL_VERSION;
+        st.stage = YudiFpStageReady;
+        st.qsee_stage = YudiFpQseeSensorInit;
+        st.powered = 1u;
+        st.irq_level = (gT.qh < gT.qt) ? 1u : gT.irq_level;
+        st.irq_edges = gT.irq_edges;
+        st.reset_count = gT.reset_count;
+        st.reserved = 1u;
+        memcpy(val, &st, sizeof(st));
+        *len = sizeof(st);
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_FTS_LIST && val && len && *len >= sizeof(YudiFpFtsListRsp)) {
+        memset(val, 0, sizeof(YudiFpFtsListRsp));
+        *len = sizeof(YudiFpFtsListRsp);
+        return 0;
+    }
+    return -1;
+}
+
+int yudi_gf_mock_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_SET_CMD && val && len == sizeof(YudiFpCtlCmdMeta)) {
+        memcpy(&gT.meta, val, sizeof(gT.meta));
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_RESET) {
+        gT.reset_count++;
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_WAIT_IRQ) {
+        if (gT.qh < gT.qt) return 0;
+        gT.now_ms += 100u;
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return 0;
+}
+
+ssize_t yudi_gf_mock_send(int fd, const void *buf, size_t len, int flags) {
+    (void)fd; (void)flags;
+    if (gT.fail_next_send) {
+        gT.fail_next_send = 0;
+        return -1;
+    }
+    const uint8_t *in = (const uint8_t *)buf;
+    uint32_t plen = 0;
+    assert(yudi_fp_ctl_parse_req(in, len, YUDI_FP_CTL_MAX_CMD_BYTES, &plen) == 0);
+    free(gT.rsp);
+    gT.rsp_len = YUDI_FP_CTL_RSP_HDR_BYTES + plen;
+    gT.rsp = (uint8_t *)calloc(1u, gT.rsp_len);
+    assert(gT.rsp != NULL);
+    uint8_t *p = gT.rsp + YUDI_FP_CTL_RSP_HDR_BYTES;
+    memcpy(p, in + YUDI_FP_CTL_REQ_HDR_BYTES, plen);
+    int32_t ta_rc = 0;
+
+    if (gT.meta.cmd_id == YUDI_GF_CMD_DETECT_SENSOR) {
+        yudi_fp_put_le16(p + YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_ENROLL_MIN_TMPL, 26u);
+    } else if (gT.meta.cmd_id == YUDI_GF_CMD_INIT) {
+        gT.init_calls++;
+    } else if (gT.meta.cmd_id == YUDI_GF_CMD_ENUMERATE) {
+        yudi_fp_put_le32(p + 96, 1u);
+        yudi_fp_put_le32(p + 100, 1u);
+        yudi_fp_put_le32(p + 140, 42u);
+    } else if (gT.meta.cmd_id == YUDI_GF_CMD_AUTHENTICATE) {
+        gT.auth_calls++;
+        if (gT.race_cancel_once && gT.race_client) {
+            gT.race_cancel_once = 0;
+            gT.race_spawned = 1;
+            assert(pthread_create(&gT.race_tid, NULL, race_cancel_thread, gT.race_client) == 0);
+            usleep(5000); /* Let cancel thread block on g_gf_cmd_mu while 1010 is in flight */
+        }
+    } else if (gT.meta.cmd_id == YUDI_GF_CMD_CANCEL) {
+        gT.cancel_calls++;
+    } else if (gT.meta.cmd_id == YUDI_GF_CMD_IRQ) {
+        assert(gT.qh < gT.qt);
+        Ev ev = gT.q[gT.qh++];
+        ta_rc = ev.ta_rc;
+        yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_PROCESS);
+        yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_TYPE, ev.irq_type);
+        p[YUDI_GF_IRQ_OFF_TOO_FAST] = ev.too_fast;
+        p[YUDI_GF_IRQ_OFF_MISTAKE] = ev.mistake;
+        yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_GROUP_ID, 1u);
+        yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, ev.fid);
+        yudi_fp_put_le16(p + YUDI_GF_IRQ_OFF_SAMPLES_REM, ev.rem);
+    }
+    yudi_fp_ctl_pack_rsp_hdr(gT.rsp, ta_rc, plen);
+    return (ssize_t)len;
+}
+
+ssize_t yudi_gf_mock_recv(int fd, void *buf, size_t len, int flags) {
+    (void)fd; (void)flags;
+    assert(gT.rsp != NULL && len >= gT.rsp_len);
+    memcpy(buf, gT.rsp, gT.rsp_len);
+    return (ssize_t)gT.rsp_len;
+}
+
+int main(void) {
+    memset(&gT, 0, sizeof(gT));
+    gT.now_ms = 1000u;
+    sheng_fpc_client c;
+    memset(&c, 0, sizeof(c));
+    c.fd = 16;
+    c.lock_fd = -1;
+
+    /* 1. Session hygiene: lock/unlock keeps c->ready (init_calls == 1); reset_count bump forces re-init (init_calls == 2) */
+    assert(sheng_fpc_ensure_ready(&c) == 0 && gT.init_calls == 1 && c.ready == 1);
+    c.lock_fd = 99;
+    sheng_fpc_unlock(&c);
+    assert(c.ready == 1);
+    assert(sheng_fpc_ensure_ready(&c) == 0 && gT.init_calls == 1);
+    gT.reset_count++;
+    assert(sheng_fpc_ensure_ready(&c) == 0 && gT.init_calls == 2);
+
+    /* Transport failure in send_cmd invalidates initialized & c->ready -> forces re-init (init_calls == 3) */
+    int32_t ta = 0;
+    uint32_t enrolled = 0;
+    gT.fail_next_send = 1;
+    assert(sheng_fpc_list(&c, NULL, 0, &enrolled, &ta) == -1 && c.ready == 0);
+    assert(sheng_fpc_ensure_ready(&c) == 0 && gT.init_calls == 3 && c.ready == 1);
+
+    /* 2. Non-match (1006 NOT_MATCH) -> identify sets auth_needs_rearm=1, auth_rearm_cancel=1 -> IRQ_UP re-arms 1009+1010 */
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0 && gT.auth_calls == 1);
+    push(YUDI_GF_IRQ_IMAGE, YUDI_GF_ERR_NOT_MATCH, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_wait_touch_ex(&c, 200u, 10u, NULL, NULL, &ta) == 0);
+    uint32_t fid = 0, matched = 0;
+    const int c0 = gT.cancel_calls, a0 = gT.auth_calls;
+    assert(sheng_fpc_identify(&c, &fid, &matched, &ta) == 0 && matched == 0u);
+    push(YUDI_GF_IRQ_UP, 0, 0u, 0u, 0u, 0u);
+    int lost = 0;
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 1);
+    assert(gT.cancel_calls == c0 + 1 && gT.auth_calls == a0 + 1);
+
+    /* 3. Capture noise (1011 ACQUIRED_PARTIAL) -> returns 2 and re-arms 1009+1010 on IRQ_UP */
+    const int c1 = gT.cancel_calls, a1 = gT.auth_calls;
+    push(YUDI_GF_IRQ_IMAGE, YUDI_GF_ERR_ACQUIRED_PARTIAL, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_wait_touch_ex(&c, 200u, 10u, NULL, NULL, &ta) == 2 && ta == YUDI_GF_ERR_ACQUIRED_PARTIAL);
+    push(YUDI_GF_IRQ_UP, 0, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 1);
+    assert(gT.cancel_calls == c1 + 1 && gT.auth_calls == a1 + 1);
+
+    /* 4. Capture noise (1052 INVALID_FINGER_PRESS) -> returns 2 and re-arms 1009+1010 on 650ms missed-IRQ_UP */
+    const int c2 = gT.cancel_calls, a2 = gT.auth_calls;
+    push(YUDI_GF_IRQ_IMAGE, YUDI_GF_ERR_INVALID_FINGER_PRESS, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_wait_touch_ex(&c, 200u, 10u, NULL, NULL, &ta) == 2 && ta == YUDI_GF_ERR_INVALID_FINGER_PRESS);
+    gT.now_ms += 500u;
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 0);
+    gT.now_ms += 200u; /* total 700ms >= 650ms */
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 1);
+    assert(gT.cancel_calls == c2 + 1 && gT.auth_calls == a2 + 1);
+
+    /* 5. IRQ_DOWN with no IMAGE (!got_image 600ms timeout) -> recovers 1009+1010 before returning 2 */
+    const int c3 = gT.cancel_calls, a3 = gT.auth_calls;
+    push(YUDI_GF_IRQ_DOWN, 0, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_wait_touch_ex(&c, 200u, 10u, NULL, NULL, &ta) == 2 && ta == YUDI_GF_ERR_TOO_FAST);
+    assert(gT.cancel_calls == c3 + 1 && gT.auth_calls == a3 + 1);
+
+    /* 5b. Concurrent sheng_fpc_cancel() while yudi_gf_rearm_auth() is sending 1010 -> zero deadlock & cleanup 1009 */
+    gT.race_client = &c;
+    gT.race_cancel_once = 1;
+    gT.race_spawned = 0;
+    const int c_race0 = gT.cancel_calls;
+    push(YUDI_GF_IRQ_IMAGE, YUDI_GF_ERR_NOT_MATCH, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_wait_touch_ex(&c, 200u, 10u, NULL, NULL, &ta) == 0);
+    assert(sheng_fpc_identify(&c, &fid, &matched, &ta) == 0 && matched == 0u);
+    push(YUDI_GF_IRQ_UP, 0, 0u, 0u, 0u, 0u);
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 1);
+    if (gT.race_spawned) {
+        assert(pthread_join(gT.race_tid, NULL) == 0);
+        gT.race_spawned = 0;
+    }
+    /* At least 2 cancels: pre-rearm 1009 + concurrent cancel 1009 (and post-race cleanup 1009 if op_gen bumped) */
+    assert(gT.cancel_calls >= c_race0 + 2);
+
+    /* 6. Phase 1 enroll (active_op == 1u) keeps 2500ms watchdog (not shortened to 650ms!) */
+    assert(sheng_fpc_prepare_enroll(&c, &ta) == 0);
+    push(YUDI_GF_IRQ_IMAGE, 0, 42u, 25u, 0u, 0u);
+    assert(sheng_fpc_wait_touch(&c, 200u, &ta) == 0);
+    gT.now_ms += 800u;
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 0);
+    gT.now_ms += 1800u; /* total 2600ms >= 2500ms */
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == 0 && lost == 1);
+
+    free(gT.rsp);
+    puts("yudi_goodix_t16_phase2_edge_rearm_hygiene: PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "t16_phase2.c"
+            exe = Path(td) / "t16_phase2"
+            src.write_text(harness_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-DYUDI_GF_BRIDGE_MOCK_IO=1",
+                    "-DYUDI_GF_BRIDGE_MOCK_CLOCK=1",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "package"),
+                    "-I", str(REPO / "drivers" / "NativeTouchID"),
+                    str(bridge), str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+        # Verify sheng_biometricd.m Phase 2 noBioLockout + fail-closed !isExtend contract
+        bm = (REPO / "drivers" / "NativeTouchID" / "sheng_biometricd.m").read_text(encoding="utf-8")
+        self.assertIn("BOOL noBioLockout = op.noBioLockout || isExtend;", bm)
+        self.assertIn("if (isExtend && !forUnlock && !forCredentialSet &&", bm)
+        self.assertIn("ta_status == YUDI_GF_ERR_MATCH_FAIL_AND_RETRY", bm)
+        self.assertIn("ta_status == YUDI_GF_ERR_ACQUIRED_PARTIAL", bm)
+        self.assertIn("ta_status == YUDI_GF_ERR_INVALID_FINGER_PRESS", bm)
+        self.assertIn("ta_status == YUDI_GF_ERR_TOO_FAST", bm)
+        self.assertIn("SHENG_BK_STATUS_SCAN_TOO_SHORT", bm)
+        self.assertIn("SHENG_BK_STATUS_CAPTURE_PARTIAL", bm)
 
 
 if __name__ == "__main__":

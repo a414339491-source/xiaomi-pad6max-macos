@@ -461,6 +461,55 @@ def install_hidpi_override(data_root: Path) -> int:
     return 1
 
 
+def install_slpi_sensor_configs(
+    data_root: Path,
+    sensors_dir: Path = Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi/sensors"),
+    username: str = "yudi",
+) -> int:
+    """Seed /Users/<username>/.yudi-sensors/{sns_reg_config,config.list,config/*} for SLPI."""
+    if not sensors_dir.is_dir() or sensors_dir.is_symlink():
+        return 0
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    dst_root = data_root / "Users" / username / ".yudi-sensors"
+    installed = 0
+
+    def _chown_user(p: Path) -> None:
+        if is_root:
+            os.chown(p, 501, 20)
+
+    def _copy_reg_file(src: Path, dst: Path) -> bool:
+        if src.is_symlink() or not src.is_file():
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(dst.parent, 0o755)
+        _chown_user(dst.parent)
+        dst.write_bytes(src.read_bytes())
+        os.chmod(dst, 0o644)
+        _chown_user(dst)
+        return True
+
+    for top_name in ("sns_reg_config", "config.list"):
+        src_p = sensors_dir / top_name
+        if _copy_reg_file(src_p, dst_root / top_name):
+            installed += 1
+
+    for sub_name in ("config", "registry"):
+        sub_src = sensors_dir / sub_name
+        if not sub_src.is_dir() or sub_src.is_symlink():
+            continue
+        for entry in sorted(sub_src.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if not name or name.startswith(".") or ".." in name:
+                continue
+            if _copy_reg_file(entry, dst_root / sub_name / name):
+                installed += 1
+
+    if installed and dst_root.is_dir():
+        os.chmod(dst_root, 0o755)
+        _chown_user(dst_root)
+    return installed
+
+
 def build_data_seed_from_os_window(
     userdata_dev: Path,
     os_win_off: int,
@@ -509,6 +558,7 @@ def build_data_seed_from_os_window(
                 _add_clean_user_and_settings(os_mp, data_mp)
                 extras = _install_open_source_extras(data_mp, userland_dir)
                 extras += install_hidpi_override(data_mp)
+                extras += install_slpi_sensor_configs(data_mp)
                 sharing = data_mp / "Library/Preferences/com.apple.Sharing.plist"
                 prefs = {}
                 if sharing.is_file():
