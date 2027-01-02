@@ -381,6 +381,37 @@ NativeAdrenoRing *NativeAdrenoSubmit::mappedRing(uint32_t fence) const
             path.write_text(text, encoding="utf-8")
 
 
+def patch_waiter_registration(source: Path) -> None:
+    text = source.read_text(encoding="utf-8")
+    old = """        if(wake) {
+            IOLockLock(g.wake_lock);
+            self.next=g.waiters;if(g.waiters)g.waiters->prev=&self;g.waiters=&self;
+            IOLockUnlock(g.wake_lock);
+        }
+        for(;;) {
+            waited=g.clock.now_us(g.clock.cookie)-began;
+            bool polled=false;
+            if(wake) {IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);}"""
+    new = """        if(wake) {
+            IOLockLock(g.wake_lock);
+            self.next=g.waiters;if(g.waiters)g.waiters->prev=&self;g.waiters=&self;
+            self.armed=true;
+            IOLockUnlock(g.wake_lock);
+        }
+        bool first_poll=true;
+        for(;;) {
+            waited=g.clock.now_us(g.clock.cookie)-began;
+            bool polled=false;
+            // Keep any wake delivered since registration visible to the first poll.
+            if(wake && !first_poll) {IOLockLock(g.wake_lock);self.armed=true;IOLockUnlock(g.wake_lock);}
+            first_poll=false;"""
+    if text.count(new) == 1 and old not in text:
+        return
+    if text.count(old) != 1 or new in text:
+        raise RuntimeError(f"Unexpected fence waiter registration in {source}")
+    source.write_text(text.replace(old, new), encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -390,6 +421,9 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
         patch_retire_blocked(submit)
         patch_pending_lookup(submit)
         patch_missing_ring(submit)
+    publish = submit.with_name("NativeAdrenoPublish.cpp")
+    if publish.is_file():
+        patch_waiter_registration(publish)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
