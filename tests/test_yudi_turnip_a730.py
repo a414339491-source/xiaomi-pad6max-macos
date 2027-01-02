@@ -323,7 +323,13 @@ int main() {
             self.assertIn("precise::keptFromZero(b, x)", (dst / "compiler/builtins.cpp").read_text(encoding="utf-8"))
             self.assertIn("t->getScalarSizeInBits() != 16", (dst / "compiler/translator.cpp").read_text(encoding="utf-8"))
             self.assertIn("test_halves_that_the_hardware_takes_for_zero", (dst / "tests/compiler/test_builtins.py").read_text(encoding="utf-8"))
-            self.assertIn('CASE("arithmetic.halves-beside-zero")', (dst / "tests/conformance/cases/Arithmetic.mm").read_text(encoding="utf-8"))
+            arith = (dst / "tests/conformance/cases/Arithmetic.mm").read_text(encoding="utf-8")
+            self.assertEqual(arith.count('CASE("arithmetic.halves-beside-zero")'), 1)
+            self.assertEqual(arith.count('CASE("arithmetic.control-flow")'), 1)
+            self.assertIn("as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f)))", arith)
+            self.assertIn("> 0x1p11h", arith)
+            self.assertIn("< 0x1p15h", arith)
+            self.assertNotIn("0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4", arith)
 
             # Verify userspace A730 registers
             abi = (dst / "shader_abi.h").read_text(encoding="utf-8")
@@ -481,6 +487,68 @@ static void displayLookup()
                     check=True,
                 )
                 subprocess.run([str(gd_bin)], check=True, timeout=60)
+
+    def test_arithmetic_halves_beside_zero_clean_upgrade_and_bad_anchor(self) -> None:
+        table = {"tests/conformance/cases/Arithmetic.mm": tm_patch.USERSPACE_REPLS["tests/conformance/cases/Arithmetic.mm"]}
+        prefix = (
+            'CASE("arithmetic.conversions") {\n'
+            '    run({\n'
+            '        {"pack_float_to_unorm4x8(float4(floor(saturate(y) * 255) / 255, 0, 1, 0.4))",\n'
+            '         WANTED(uint32_t(std::floor(std::clamp(o.y, 0.f, 1.f) * 255)) | 0xff0000 | 102u << 24)},\n'
+            '    });\n'
+            '}\n\n'
+        )
+        suffix = 'CASE("arithmetic.control-flow") {\n}\n'
+        legacy_block = (
+            'CASE("arithmetic.halves-beside-zero") {\n'
+            '    // Shaders keep the alpha they divide by from zero with a half that is no normal number. Taken for zero, it makes the colour of what is\n'
+            '    // transparent infinite, and that times the alpha NaN. min(y, 0.0f) is a zero that the compiler does not know.\n'
+            '    run({\n'
+            '        {"uint(as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f))))", WANTED(0)},\n'
+            '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) > 0x1p11h)", WANTED(1)},\n'
+            '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) < 0x1p15h)", WANTED(1)},\n'
+            '        {"uint(0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4)", WANTED(4)},\n'
+            '    });\n'
+            '}\n\n'
+        )
+
+        # 1. Clean Arithmetic.mm snippet
+        with tempfile.TemporaryDirectory() as td:
+            arith_path = Path(td) / "tests/conformance/cases/Arithmetic.mm"
+            arith_path.parent.mkdir(parents=True)
+            arith_path.write_text(prefix + suffix, encoding="utf-8")
+            self.assertEqual(tm_patch.apply_table(Path(td), table), 1)
+            self.assertEqual(tm_patch.apply_table(Path(td), table), 0)
+            patched = arith_path.read_text(encoding="utf-8")
+            self.assertEqual(patched.count('CASE("arithmetic.halves-beside-zero")'), 1)
+            self.assertEqual(patched.count('CASE("arithmetic.control-flow")'), 1)
+            self.assertIn("as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f)))", patched)
+            self.assertIn("> 0x1p11h", patched)
+            self.assertIn("< 0x1p15h", patched)
+            self.assertNotIn("0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4", patched)
+
+        # 2. Legacy 4-sub-case pre-patched Arithmetic.mm snippet -> in-place upgrade
+        with tempfile.TemporaryDirectory() as td:
+            arith_path = Path(td) / "tests/conformance/cases/Arithmetic.mm"
+            arith_path.parent.mkdir(parents=True)
+            arith_path.write_text(prefix + legacy_block + suffix, encoding="utf-8")
+            self.assertEqual(tm_patch.apply_table(Path(td), table), 1)
+            self.assertEqual(tm_patch.apply_table(Path(td), table), 0)
+            upgraded = arith_path.read_text(encoding="utf-8")
+            self.assertEqual(upgraded.count('CASE("arithmetic.halves-beside-zero")'), 1)
+            self.assertEqual(upgraded.count('CASE("arithmetic.control-flow")'), 1)
+            self.assertIn("as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f)))", upgraded)
+            self.assertIn("> 0x1p11h", upgraded)
+            self.assertIn("< 0x1p15h", upgraded)
+            self.assertNotIn("0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4", upgraded)
+
+        # 3. Missing-anchor Arithmetic.mm snippet -> AssertionError
+        with tempfile.TemporaryDirectory() as td:
+            arith_path = Path(td) / "tests/conformance/cases/Arithmetic.mm"
+            arith_path.parent.mkdir(parents=True)
+            arith_path.write_text('CASE("arithmetic.other") {\n}\n', encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                tm_patch.apply_table(Path(td), table)
 
     def test_bringup_patch_hunk_headers_valid(self):
         sheng_patch = REPO.parent / "upstream/UniXNU-sheng/patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
