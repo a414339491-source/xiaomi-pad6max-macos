@@ -447,6 +447,26 @@ def patch_final_status(source: Path) -> None:
     source.write_text(text[:first] + body.replace(early, publish).replace(tail, final) + text[last:], encoding="utf-8")
 
 
+def patch_wait_budget(source: Path) -> None:
+    text = source.read_text(encoding="utf-8")
+    old = """            if(wake) {
+                const uint64_t left=timeout_us-waited;
+                uint64_t deadline=0;"""
+    new = """            if(wake) {
+                // Re-arming and the pending probe may have consumed the sleep budget.
+                if(!polled) {
+                    waited=g.clock.now_us(g.clock.cookie)-began;
+                    if(waited>=timeout_us)continue;
+                }
+                const uint64_t left=timeout_us-waited;
+                uint64_t deadline=0;"""
+    if text.count(new) == 1 and old not in text:
+        return
+    if text.count(old) != 1 or new in text:
+        raise RuntimeError(f"Unexpected wait budget in {source}")
+    source.write_text(text.replace(old, new), encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -460,6 +480,7 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
     if publish.is_file():
         patch_waiter_registration(publish)
         patch_final_status(publish)
+        patch_wait_budget(publish)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
