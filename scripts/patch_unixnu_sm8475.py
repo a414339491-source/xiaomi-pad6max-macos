@@ -352,6 +352,35 @@ bool NativeAdrenoSubmit::retiringWithTarget(uint32_t fence,const Job *&target) c
             path.write_text(text, encoding="utf-8")
 
 
+def patch_missing_ring(submit: Path) -> None:
+    header = submit.with_suffix(".h")
+    decl = "    NativeAdrenoRing *ringOfFence(uint32_t fence) const;"
+    scan = "    for(const auto &job:jobs_)if(job.active && job.fence==fence)return rings_[job.ring];"
+    lookup = "        if(NativeAdrenoRing *const r=ringOfFence(fence))"
+    edits = (
+        (header, decl, decl + "\n    NativeAdrenoRing *mappedRing(uint32_t fence) const;"),
+        (submit, scan + "\n    if(!fence_tag_)return nullptr;", scan + """
+    return mappedRing(fence);
+}
+NativeAdrenoRing *NativeAdrenoSubmit::mappedRing(uint32_t fence) const
+{
+    if(!fence_tag_)return nullptr;"""),
+        (submit, lookup, """        // The locked search above already excluded every active match.
+        if(NativeAdrenoRing *const r=preemption()?mappedRing(fence):rings_[0])"""),
+    )
+    sources = {p: p.read_text(encoding="utf-8") for p in (header, submit)}
+    for path, old, new in edits:
+        text = sources[path]
+        if text.count(new) == 1 and text.count(old) == new.count(old):
+            continue
+        if text.count(old) != 1 or new in text:
+            raise RuntimeError(f"Unexpected fence map lookup in {path}")
+        sources[path] = text.replace(old, new)
+    for path, text in sources.items():
+        if text != path.read_text(encoding="utf-8"):
+            path.write_text(text, encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
     submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
     if submit.is_file():
@@ -360,6 +389,7 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
         patch_retire_progress(submit)
         patch_retire_blocked(submit)
         patch_pending_lookup(submit)
+        patch_missing_ring(submit)
 
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
