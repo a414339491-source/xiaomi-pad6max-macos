@@ -226,7 +226,13 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         self.assertIn("kMdpIrqIntf0Vsync    = (1u << 25)", vb_cpp)
         self.assertIn("kMdpIrqIntf0Underrun = (1u << 24)", vb_cpp)
         self.assertIn("kExtUnderrunMax      = 64u", vb_cpp)
-        self.assertIn("IOSimpleLockLockDisableInterrupts", vb_cpp)
+        vb_code = "\n".join(line.split("//", 1)[0] for line in vb_cpp.splitlines())
+        self.assertIn("IOSimpleLockLockDisableInterrupt(", vb_code)
+        self.assertIn("IOSimpleLockUnlockEnableInterrupt(", vb_code)
+        self.assertEqual(vb_code.count("IOSimpleLockLockDisableInterrupt(gVb.intrLock)"), 4)
+        self.assertEqual(vb_code.count("IOSimpleLockUnlockEnableInterrupt(gVb.intrLock, ist)"), 4)
+        self.assertNotIn("IOSimpleLockLockDisableInterrupts", vb_cpp)
+        self.assertNotIn("IOSimpleLockUnlockEnableInterrupts", vb_cpp)
         for sym in (
             "sheng_ext_vblank_register",
             "sheng_ext_vblank_enable",
@@ -395,6 +401,60 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, {"UNIXNU_SHENG_DIR": td}):
                 self.assertEqual(_resolve_upstream_sheng(), Path(td))
+
+    def test_yudi_dpu_vblank_kernel_headers_syntax_check(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS Kernel.framework headers only available on darwin")
+        sdk_res = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+        if sdk_res.returncode != 0:
+            self.skipTest(f"xcrun --show-sdk-path unavailable: {sdk_res.stderr.strip()}")
+        kf_headers = Path(sdk_res.stdout.strip()) / "System/Library/Frameworks/Kernel.framework/Headers"
+        if not (kf_headers / "IOKit/IOLocks.h").is_file():
+            self.skipTest(f"Kernel.framework IOLocks.h not found at {kf_headers}")
+        res_dir = subprocess.check_output(["clang++", "-print-resource-dir"], text=True).strip()
+        res_inc = Path(res_dir) / "include"
+        vb_path = ROOT / "package/YudiDpuVblank.cpp"
+        base_cmd = [
+            "clang++",
+            "-fsyntax-only",
+            "-std=gnu++17",
+            "-target",
+            "arm64-apple-macos15.0",
+            "-mkernel",
+            "-nostdinc",
+            "-nostdinc++",
+            f"-I{kf_headers}",
+            f"-I{res_inc}",
+            f"-I{ROOT / 'package'}",
+            "-mgeneral-regs-only",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-parameter",
+            "-Wno-unused-function",
+        ]
+        ok = subprocess.run(base_cmd + [str(vb_path)], capture_output=True, text=True)
+        self.assertEqual(
+            ok.returncode,
+            0,
+            f"YudiDpuVblank.cpp kernel-header syntax check failed:\nSTDOUT:\n{ok.stdout}\nSTDERR:\n{ok.stderr}",
+        )
+        # Negative mutation: plural typo at an executable call site must be rejected by Kernel.framework headers
+        orig_src = vb_path.read_text(encoding="utf-8")
+        mutated = orig_src.replace(
+            "gVb.intrLock ? IOSimpleLockLockDisableInterrupt(",
+            "gVb.intrLock ? IOSimpleLockLockDisableInterrupts(",
+            1,
+        )
+        self.assertNotEqual(mutated, orig_src, "Expected executable lock call site to mutate")
+        bad = subprocess.run(
+            base_cmd + ["-x", "c++", "-"],
+            input=mutated,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0, "Expected plural IOSimpleLockLockDisableInterrupts to fail syntax check")
+        self.assertIn("IOSimpleLockLockDisableInterrupts", bad.stderr)
 
 
 if __name__ == "__main__":
