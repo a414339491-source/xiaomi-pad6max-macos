@@ -23,7 +23,17 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 sudo mkdir -p "$OVERRIDE_DIR"
-sudo python3 - "$ROOT" "$OVERRIDE_FILE" << 'PY'
+for f in "${OVERRIDE_DIR}"/DisplayProductID-*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  [ "$(basename "$f")" = "DisplayProductID-a00e" ] && continue
+  sudo rm -f "$f"
+done
+
+NGPU_OVERRIDE="/private/var/ngpu/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a00e"
+if [ -f "$NGPU_OVERRIDE" ]; then
+  sudo cp -f "$NGPU_OVERRIDE" "$OVERRIDE_FILE"
+else
+  sudo python3 - "$ROOT" "$OVERRIDE_FILE" << 'PY'
 import sys
 from pathlib import Path
 
@@ -36,6 +46,7 @@ tmp = dest.with_name(dest.name + ".tmp")
 tmp.write_bytes(build_hidpi_override_xml())
 tmp.replace(dest)
 PY
+fi
 sudo chown root:wheel "$OVERRIDE_FILE"
 sudo chmod 644 "$OVERRIDE_FILE"
 plutil -lint "$OVERRIDE_FILE"

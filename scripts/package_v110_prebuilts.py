@@ -279,12 +279,23 @@ def main() -> int:
                 dst.write_bytes(body)
                 os.chmod(dst, mode)
         assert (u_stage / "sbin/BlueTool").is_file(), "Missing open-source 16K sbin/BlueTool"
-        # Stage in-macOS OTA CLI & release metadata
-        ota_src = REPO_ROOT / "tools" / "yudi-ota.py"
+        # Stage in-macOS OTA CLI (zero-Python POSIX sh), boot prewarm init, & release metadata
+        ota_src = REPO_ROOT / "tools" / "yudi-ota.sh"
         if ota_src.is_file():
             (u_stage / "sbin").mkdir(exist_ok=True)
             shutil.copy2(ota_src, u_stage / "sbin" / "yudi-ota")
             os.chmod(u_stage / "sbin" / "yudi-ota", 0o755)
+        prewarm_src = REPO_ROOT / "tools" / "tuning" / "yudi-prewarm.sh"
+        if prewarm_src.is_file():
+            (u_stage / "bin").mkdir(exist_ok=True)
+            shutil.copy2(prewarm_src, u_stage / "bin" / "yudi-init")
+            os.chmod(u_stage / "bin" / "yudi-init", 0o755)
+            shutil.copy2(prewarm_src, u_stage / "bin" / "yudi-prewarm.sh")
+            os.chmod(u_stage / "bin" / "yudi-prewarm.sh", 0o755)
+            from build_yudi_v15_addon import build_prewarm_daemon_plist
+            (u_stage / "Library/LaunchDaemons").mkdir(parents=True, exist_ok=True)
+            (u_stage / "Library/LaunchDaemons/com.yudi.prewarm.plist").write_bytes(build_prewarm_daemon_plist())
+            os.chmod(u_stage / "Library/LaunchDaemons/com.yudi.prewarm.plist", 0o644)
         (u_stage / "etc").mkdir(exist_ok=True)
         (u_stage / "etc" / "yudi-release.json").write_text(
             json.dumps({"version": ver.lstrip("v"), "device": "yudi", "channel": "stable"}, indent=2) + "\n",

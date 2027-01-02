@@ -161,7 +161,26 @@ def harvest(root: pathlib.Path) -> bool:
         if found is not None:
             dst.write_bytes(found.read_bytes())
             print(f"Extracted {fname} from {found} ({dst.stat().st_size} B)")
-    return all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values()))
+    # Fallback SLPI sensor config harvest from vendor root
+    sns_dst = fw_dir / "sensors"
+    reg_src = root / "etc/sensors/sns_reg_config"
+    if not reg_src.is_symlink() and reg_src.is_file() and not (sns_dst / "sns_reg_config").is_file():
+        sns_dst.mkdir(parents=True, exist_ok=True)
+        (sns_dst / "sns_reg_config").write_bytes(reg_src.read_bytes())
+    cfg_dir = root / "etc/sensors/config"
+    if cfg_dir.is_dir() and not cfg_dir.is_symlink() and not (sns_dst / "config.list").is_file():
+        names = []
+        for entry in sorted(cfg_dir.iterdir(), key=lambda p: p.name):
+            n = entry.name
+            if not n or n.startswith(".") or "/" in n or "\\" in n or ".." in n or entry.is_symlink() or not entry.is_file():
+                continue
+            (sns_dst / "config").mkdir(parents=True, exist_ok=True)
+            (sns_dst / "config" / n).write_bytes(entry.read_bytes())
+            names.append(n)
+        if names:
+            sns_dst.mkdir(parents=True, exist_ok=True)
+            (sns_dst / "config.list").write_text("\n".join(names) + "\n", encoding="utf-8")
+    return all(dst.is_file() and dst.stat().st_size > 4096 for dst in (*wanted.values(), *optional.values())) and (sns_dst / "sns_reg_config").is_file()
 
 if harvest(pathlib.Path("/mnt/modem")):
     raise SystemExit(0)
@@ -207,6 +226,20 @@ if sup.is_block_device():
                             raise SystemExit(0)
                     subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
 PY
+# 3b. Best-effort read-only persist mount for SLPI sensor factory calibration registry
+if [ -b /dev/disk/by-partlabel/persist ]; then
+    mkdir -p /mnt/persist
+    if mount -t ext4 -o ro /dev/disk/by-partlabel/persist /mnt/persist 2>/dev/null || mount -o ro /dev/disk/by-partlabel/persist /mnt/persist 2>/dev/null; then
+        if [ -d /mnt/persist/sensors/registry/registry ] && [ ! -L /mnt/persist/sensors/registry/registry ]; then
+            mkdir -p /lib/firmware/qcom/sm8475/Xiaomi/yudi/sensors/registry
+            for _rf in /mnt/persist/sensors/registry/registry/*; do
+                [ -f "$_rf" ] && [ ! -L "$_rf" ] || continue
+                cp -f "$_rf" /lib/firmware/qcom/sm8475/Xiaomi/yudi/sensors/registry/ 2>/dev/null || true
+            done
+        fi
+        umount -l /mnt/persist 2>/dev/null || true
+    fi
+fi
 ls -lh /lib/firmware/qcom/sm8475/Xiaomi/yudi/ 2>/dev/null || true
 
 # 4. Load Wi-Fi crypto algorithms, PCIe WCN6855 pwrctrl, QRTR-MHI (QMI transport), Touch (yudi_nt36532), and Wi-Fi (ath11k_pci)

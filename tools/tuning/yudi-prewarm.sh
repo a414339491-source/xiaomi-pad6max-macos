@@ -25,6 +25,34 @@ if [ -f "$P3" ]; then
   done
 fi
 
+# Clean stale non-a00e DisplayProductID-* siblings and sync canonical 5-tier HiDPI override
+HIDPI_DIR="/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
+HIDPI_SRC="/private/var/ngpu/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a00e"
+HIDPI_DST="${HIDPI_DIR}/DisplayProductID-a00e"
+if [ -d "$HIDPI_DIR" ]; then
+  for f in "${HIDPI_DIR}"/DisplayProductID-*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ "${f##*/}" = "DisplayProductID-a00e" ] && continue
+    /bin/rm -f "$f" 2>/dev/null || true
+  done
+fi
+if [ -f "$HIDPI_SRC" ]; then
+  /bin/mkdir -p "$HIDPI_DIR" 2>/dev/null || true
+  if [ ! -f "$HIDPI_DST" ] || ! /usr/bin/cmp -s "$HIDPI_SRC" "$HIDPI_DST"; then
+    /bin/cp -f "$HIDPI_SRC" "$HIDPI_DST" 2>/dev/null || true
+    /bin/chmod 0644 "$HIDPI_DST" 2>/dev/null || true
+  fi
+fi
+
+# Seed SLPI /Users/yudi/.yudi-sensors/ registry configs from addon firmware if missing
+SENSORS_SRC="/private/var/ngpu/firmware/sensors"
+SENSORS_DST="/Users/yudi/.yudi-sensors"
+if [ -f "${SENSORS_SRC}/sns_reg_config" ] && [ ! -f "${SENSORS_DST}/sns_reg_config" ]; then
+  /bin/mkdir -p "$SENSORS_DST" 2>/dev/null || true
+  /bin/cp -R "${SENSORS_SRC}/." "${SENSORS_DST}/" 2>/dev/null || true
+  /usr/sbin/chown -R 501:20 "$SENSORS_DST" 2>/dev/null || true
+fi
+
 /usr/sbin/sysctl -w \
   net.inet.tcp.sendspace=2097152 \
   net.inet.tcp.recvspace=524288 \

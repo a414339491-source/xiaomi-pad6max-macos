@@ -1548,7 +1548,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     BOOL forCredentialSet = op.forCredentialSet;
     BOOL isExtend = (op == _extendEnrollOp) && !forUnlock && !forCredentialSet;
     BOOL stopOnSuccess = isExtend ? NO : (op.stopOnSuccess || forUnlock || forCredentialSet);
-    BOOL noBioLockout = op.noBioLockout;
+    BOOL noBioLockout = op.noBioLockout || isExtend;
     NSData *selectedBlob = [op.selectedIdentitiesBlob copy];
     NSData *acmContext = [op.acmContext copy];
     BiometricKitXPCExportedClientObject *client = op.client;
@@ -1705,32 +1705,57 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:client];
                 });
                 if (touch_rc == 2) {
-                    dispatch_async(cmdQ, ^{
-                        if (atomic_load(&_activeSeq) == seq)
-                            [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:client];
-                    });
-                    if (forUnlock && sheng_display_is_asleep())
-                        [self waitForReleaseLowPowerWithSeq:seq];
-                    else
+                    if (isExtend && !forUnlock && !forCredentialSet &&
+                        (ta_status == YUDI_GF_ERR_MATCH_FAIL_AND_RETRY ||
+                         ta_status == YUDI_GF_ERR_ACQUIRED_PARTIAL ||
+                         ta_status == YUDI_GF_ERR_INVALID_FINGER_PRESS)) {
+                        /* Phase 2 edge capture (BKExtendEnrollTouchIDOperation):
+                         * promote partial/retry-exhausted edge frames into non-lockout
+                         * matchResult:nil (matched=0; never unlocks or adds ACM creds). */
+                        irc = 0;
+                        st = 0;
+                        matched = 0;
+                        matched_fid = 0;
+                    } else if (isExtend && !forUnlock && !forCredentialSet &&
+                               ta_status == YUDI_GF_ERR_TOO_FAST) {
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_SCAN_TOO_SHORT toClient:client];
+                        });
                         [self waitForReleaseWithSeq:seq];
-                    dispatch_async(cmdQ, ^{
-                        if (atomic_load(&_activeSeq) == seq)
-                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
-                    });
-                    continue;
-                }
-
-                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
-                if (atomic_load(&_activeSeq) != seq) break;
-                if (irc == 0 && st == 0) {
-                    (void)sheng_fpc_identify_update(&gFpc, NULL);
-                    if (forUnlock && matched != 0 && sheng_display_is_asleep()) {
-                        TLOG("match preheld uid=%u fid=%u", uid, matched_fid);
-                        if (!sheng_hold_pending_match(&gFpc, seq, &_activeSeq)) {
-                            TLOG("match preheld dropped uid=%u fid=%u", uid, matched_fid);
-                            continue;
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                        });
+                        continue;
+                    } else {
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:client];
+                        });
+                        if (forUnlock && sheng_display_is_asleep())
+                            [self waitForReleaseLowPowerWithSeq:seq];
+                        else
+                            [self waitForReleaseWithSeq:seq];
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                        });
+                        continue;
+                    }
+                } else {
+                    irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
+                    if (atomic_load(&_activeSeq) != seq) break;
+                    if (irc == 0 && st == 0) {
+                        (void)sheng_fpc_identify_update(&gFpc, NULL);
+                        if (forUnlock && matched != 0 && sheng_display_is_asleep()) {
+                            TLOG("match preheld uid=%u fid=%u", uid, matched_fid);
+                            if (!sheng_hold_pending_match(&gFpc, seq, &_activeSeq)) {
+                                TLOG("match preheld dropped uid=%u fid=%u", uid, matched_fid);
+                                continue;
+                            }
+                            TLOG("match preheld released uid=%u fid=%u", uid, matched_fid);
                         }
-                        TLOG("match preheld released uid=%u fid=%u", uid, matched_fid);
                     }
                 }
             }

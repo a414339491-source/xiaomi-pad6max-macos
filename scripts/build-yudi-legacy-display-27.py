@@ -640,7 +640,7 @@ if new_htotal not in nld_txt:
 #   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e. WindowServer then loads the
 #   yudi /Library override DisplayProductID-a00e (16:10-only 5-tier 2.0x HiDPI @ 120Hz:
 #   1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200). Touch ContainerID uses unique-chip-id.
-# - display-rgb-scale (default 4; pass display-rgb-scale=1 to force GPU scaling into 1:1 2880x1800 UBWC)
+# - display-rgb-scale (default 1; pass display-rgb-scale=4 to opt into unscaled IOMFB submission)
 old_p3_attr = (
     '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
     '               !putString(product,"ProductName","UniXNU Display"))break;\n'
@@ -660,8 +660,8 @@ new_p3_attr = (
 )
 old_rgb_scale = '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;'
 new_rgb_scale = (
-    '            unsigned rgbScale=4u;PE_parse_boot_argn("display-rgb-scale",&rgbScale,sizeof(rgbScale));\n'
-    '            if(rgbScale<1u || rgbScale>4u)rgbScale=4u;\n'
+    '            unsigned rgbScale=1u;PE_parse_boot_argn("display-rgb-scale",&rgbScale,sizeof(rgbScale));\n'
+    '            if(rgbScale<1u || rgbScale>4u)rgbScale=1u;\n'
     '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",rgbScale) || !putNumber(scaling,"RGBLayer_MaxScale",rgbScale))break;'
 )
 old_hidpi_edid = (

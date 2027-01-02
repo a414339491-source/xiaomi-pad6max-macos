@@ -92,6 +92,8 @@ constexpr unsigned kPinEsd1      = 116u;
 // so GIC SPI 208 shared with NT36532 touch GPIO 21 is NEVER asserted, while INTR_RAW_STATUS_EN=1
 // latches any sub-50ms rising edge on GPIO 20 / GPIO 116 into GPIO_INTR_STATUS[0]!).
 constexpr uint32_t kGpioCfgOff              = 0x0000u;
+constexpr uint32_t kGpioPullMask            = 0x3u;
+constexpr uint32_t kGpioPullDown            = 0x1u; // SM8475 TLMM MSM_PULL_DOWN
 constexpr uint32_t kGpioIntrCfgOff          = 0x0008u;
 constexpr uint32_t kGpioIntrStatusOff       = 0x000cu;
 constexpr uint32_t kIntrCfgClearMask        = (1u << 8) | (7u << 5) | (1u << 4) | (3u << 2) | (1u << 1) | 1u;
@@ -216,7 +218,7 @@ inline void armEsdRisingLatch(unsigned pin) {
     if (!gPanel.tlmm.va) return;
     const uint32_t base = pin * 0x1000u;
     uint32_t gcfg = rd32(gPanel.tlmm.va, base + kGpioCfgOff);
-    gcfg &= ~((1u << 9) | 0x3cu); // FUNC_SEL=0 (GPIO), OE=0 (input), preserve pull
+    gcfg = (gcfg & ~((1u << 9) | 0x3cu | kGpioPullMask)) | kGpioPullDown; // FUNC_SEL=0 (GPIO), OE=0 (input), MSM_PULL_DOWN
     wr32(gPanel.tlmm.va, base + kGpioCfgOff, gcfg);
     uint32_t icfg = rd32(gPanel.tlmm.va, base + kGpioIntrCfgOff);
     icfg = (icfg & ~kIntrCfgClearMask) | kIntrCfgRisingLatchNoIrq; // 0x00f6: INTR_ENABLE=0!
@@ -1076,12 +1078,18 @@ void panelEsdWorker(void *, wait_result_t) {
             const bool dualChipFault = (liveMask == 3u && highStreak >= 8u);
             const bool singleChipSustained = (liveMask != 0u && highStreak >= 120u);
             if (dualChipFault || singleChipSustained) {
+                const uint32_t preLv0 = lv0;
+                const uint32_t preLv1 = lv1;
+                const uint32_t preD0s = gPanel.dsi0.va ? rd32(gPanel.dsi0.va, kDsiStatus) : 0u;
+                const uint32_t preD1s = gPanel.dsi1.va ? rd32(gPanel.dsi1.va, kDsiStatus) : 0u;
+                const uint32_t preMdp = gPanel.mdp.va ? rd32(gPanel.mdp.va, kMdpIntrStat) : 0u;
                 const int rc = doRecover();
                 clearEsdLatch(kPinEsd0);
                 clearEsdLatch(kPinEsd1);
-                IOLog("YudiPanelEsd: recover #%u rc=%d esd=(%u,%u) edge=%u mask=%u pulses=%u\n",
+                IOLog("YudiPanelEsd: recover #%u rc=%d esd=(%u,%u) edge=%u mask=%u pulses=%u pre=(%u,%u) dsi=(%x,%x) mdp_st=%x\n",
                       gPanel.recoveries, rc, gpioIn(kPinEsd0), gpioIn(kPinEsd1),
-                      edgeMask, gPanel.lastEsdMask, gPanel.esdPulses);
+                      edgeMask, gPanel.lastEsdMask, gPanel.esdPulses,
+                      preLv0, preLv1, preD0s, preD1s, preMdp);
                 IOSleep(800);
                 clearEsdLatch(kPinEsd0);
                 clearEsdLatch(kPinEsd1);

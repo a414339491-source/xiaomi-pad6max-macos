@@ -44,7 +44,13 @@ import boot_slot  # noqa: E402
 import yudi_disk  # noqa: E402
 import yudi_ota_common  # noqa: E402
 import yudi_start_image  # noqa: E402
-from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
+from build_yudi_v15_addon import (  # noqa: E402
+    STRIPPED_LEGACY_PLISTS,
+    build_hidpi_override_xml,
+    build_prewarm_daemon_plist,
+    read_addon,
+    write_addon,
+)
 
 RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0"
 RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
@@ -58,7 +64,8 @@ LOCAL_PREBUILTS = Path("/opt/yudi/prebuilts")
 START_STAGE_BIN = Path("/opt/yudi/start.bin")
 SETUP_PONGFAT_PATH = Path("/opt/yudi/setup.pongfat1")
 BUNDLED_SETUP_IMG = Path("/opt/yudi/yudi-installer.img")
-BUNDLED_OTA_CLI = Path("/opt/yudi/yudi-ota.py")
+BUNDLED_OTA_CLI = Path("/opt/yudi/yudi-ota.sh")
+BUNDLED_PREWARM_SH = Path("/opt/yudi/yudi-prewarm.sh")
 BUNDLED_VERSION = "1.2.0"
 
 # Exact verified 26C5035r IPSW member paths & SHA-256 digests
@@ -1848,6 +1855,8 @@ def collect_userland_addon_entries(
             "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
+            "bin/yudi-init",
+            "bin/yudi-prewarm.sh",
         ):
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
@@ -1868,12 +1877,23 @@ def collect_userland_addon_entries(
         )
         addon_entries.append(("Library/LaunchAgents/com.yudi.stats.plist", 0o644, agent_plist))
         seen_names.add("Library/LaunchAgents/com.yudi.stats.plist")
-    # Ensure in-macOS OTA CLI & release metadata are always present & stamped with target release_version
-    if "sbin/yudi-ota" not in seen_names:
-        ota_src = BUNDLED_OTA_CLI if BUNDLED_OTA_CLI.is_file() else (_REPO_ROOT / "tools" / "yudi-ota.py")
-        if ota_src.is_file():
-            addon_entries.append(("sbin/yudi-ota", 0o755, ota_src.read_bytes()))
-            seen_names.add("sbin/yudi-ota")
+    # Always stage authoritative zero-Python OTA CLI, boot prewarm init, & release metadata
+    # (replaces any stale Python sbin/yudi-ota or older bin/yudi-init from prebuilt userland tarballs).
+    ota_src = BUNDLED_OTA_CLI if BUNDLED_OTA_CLI.is_file() else (_REPO_ROOT / "tools" / "yudi-ota.sh")
+    if ota_src.is_file():
+        addon_entries = [e for e in addon_entries if e[0] != "sbin/yudi-ota"]
+        addon_entries.append(("sbin/yudi-ota", 0o755, ota_src.read_bytes()))
+        seen_names.add("sbin/yudi-ota")
+    prewarm_src = BUNDLED_PREWARM_SH if BUNDLED_PREWARM_SH.is_file() else (_REPO_ROOT / "tools" / "tuning" / "yudi-prewarm.sh")
+    if prewarm_src.is_file():
+        prewarm_bytes = prewarm_src.read_bytes()
+        replace_prewarm = {"bin/yudi-init", "bin/yudi-prewarm.sh", "Library/LaunchDaemons/com.yudi.prewarm.plist"}
+        addon_entries = [e for e in addon_entries if e[0] not in replace_prewarm]
+        for prewarm_rel in ("bin/yudi-init", "bin/yudi-prewarm.sh"):
+            addon_entries.append((prewarm_rel, 0o755, prewarm_bytes))
+            seen_names.add(prewarm_rel)
+        addon_entries.append(("Library/LaunchDaemons/com.yudi.prewarm.plist", 0o644, build_prewarm_daemon_plist()))
+        seen_names.add("Library/LaunchDaemons/com.yudi.prewarm.plist")
     rel_ver_clean = str(release_version or BUNDLED_VERSION).lstrip("v")
     rel_blob = json.dumps(
         {"version": rel_ver_clean, "device": "yudi", "channel": "stable"},
@@ -1923,6 +1943,31 @@ def collect_userland_addon_entries(
                 "VPU 2.0 video acceleration firmware omitted (non-fatal)",
                 flush=True,
             )
+    sensors_dir = fw_dir / "sensors"
+    if sensors_dir.is_dir() and not sensors_dir.is_symlink():
+        sns_packed = 0
+        for top_name in ("sns_reg_config", "config.list"):
+            sp = sensors_dir / top_name
+            rel_s = f"firmware/sensors/{top_name}"
+            if rel_s not in seen_names and not sp.is_symlink() and sp.is_file():
+                addon_entries.append((rel_s, 0o644, sp.read_bytes()))
+                seen_names.add(rel_s)
+                sns_packed += 1
+        for sub_name in ("config", "registry"):
+            sub_dir = sensors_dir / sub_name
+            if not sub_dir.is_dir() or sub_dir.is_symlink():
+                continue
+            for entry in sorted(sub_dir.iterdir(), key=lambda p: p.name):
+                ename = entry.name
+                if not ename or ename.startswith(".") or ".." in ename or entry.is_symlink() or not entry.is_file():
+                    continue
+                rel_s = f"firmware/sensors/{sub_name}/{ename}"
+                if rel_s not in seen_names:
+                    addon_entries.append((rel_s, 0o644, entry.read_bytes()))
+                    seen_names.add(rel_s)
+                    sns_packed += 1
+        if sns_packed:
+            print(f"[slpi] packed {sns_packed} SLPI sensor config file(s) from {sensors_dir}", flush=True)
     return addon_entries, owner_cdhashes
 
 

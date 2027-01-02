@@ -15,14 +15,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import plistlib
 import struct
 import sys
 import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-YUDI_OTA_SRC = REPO_ROOT / "tools" / "yudi-ota.py"
+YUDI_OTA_SRC = REPO_ROOT / "tools" / "yudi-ota.sh"
+YUDI_PREWARM_SRC = REPO_ROOT / "tools" / "tuning" / "yudi-prewarm.sh"
 DEFAULT_RELEASE_VERSION = "1.2.0"
+
+
+def build_prewarm_daemon_plist() -> bytes:
+    return plistlib.dumps(
+        {
+            "Label": "com.yudi.prewarm",
+            "ProgramArguments": ["/var/ngpu/bin/yudi-init"],
+            "RunAtLoad": True,
+        },
+        fmt=plistlib.FMT_XML,
+    )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from yudi_hidpi import (  # noqa: E402
@@ -110,6 +123,11 @@ def assemble(
     ]
     if YUDI_OTA_SRC.is_file():
         new_entries.append(("sbin/yudi-ota", 0o755, YUDI_OTA_SRC.read_bytes()))
+    if YUDI_PREWARM_SRC.is_file():
+        prewarm_bytes = YUDI_PREWARM_SRC.read_bytes()
+        new_entries.append(("bin/yudi-init", 0o755, prewarm_bytes))
+        new_entries.append(("bin/yudi-prewarm.sh", 0o755, prewarm_bytes))
+        new_entries.append(("Library/LaunchDaemons/com.yudi.prewarm.plist", 0o644, build_prewarm_daemon_plist()))
     if biometricd is not None:
         if not biometricd.is_file():
             raise SystemExit(f"Missing yudi-biometricd binary: {biometricd}")
