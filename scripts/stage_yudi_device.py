@@ -1540,7 +1540,9 @@ def main() -> int:
         "__attribute__((weak, visibility(\\"hidden\\"))) uint64_t cs_native4k_digest_bytes[2] = {0, 0};\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) uint64_t cs_native4k_chunk_ticks = 0;\\n"
         "__attribute__((weak, visibility(\\"hidden\\"))) uint64_t cs_native4k_record_ticks = 0;\\n"
-        "__attribute__((weak, visibility(\\"hidden\\"))) unsigned long cs_native4k_chunks_made = 0;\\n",
+        "__attribute__((weak, visibility(\\"hidden\\"))) unsigned long cs_native4k_chunks_made = 0;\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) void boot_log_step(const char *stage) { (void)stage; }\\n"
+        "__attribute__((weak, visibility(\\"hidden\\"))) uint32_t native_dpu_ubwc_hbb(void) { return 16u; }\\n",
         encoding="utf-8",
     )
     rc_path = Path(args.tree).resolve() / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
