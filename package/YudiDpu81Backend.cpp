@@ -1383,6 +1383,11 @@ bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc
     bool found = false;
     const void *cur = nullptr;
     ubwcLock();
+    // The registry and its entry count change under this same lock.
+    if (!gUbwcEntryCount) {
+        ubwcUnlock();
+        return !cur_active;
+    }
     for (const auto &e : gUbwcEntries) {
         if (e.physical == anchor_pa) {
             found = true;
