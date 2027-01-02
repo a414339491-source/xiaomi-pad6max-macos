@@ -979,12 +979,15 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "sheng_dpu9_backend_probe",
             "native_dpu_wake_counters",
             "sheng_dpu9_kick_deferred_stop",
-            "IOMallocZero",
+            "IOMallocData",
+            "IOFreeData",
             "initBackendStateDefaults",
             "yudi_dpu81_pcc_diag",
             "yudi_dpu81_acquire_external_pipes",
         ):
             self.assertIn(sym, dpu)
+        self.assertNotIn("IOMallocZero", dpu)
+        self.assertNotIn("OSSharedPtr", dpu)
 
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
         self.assertIn('txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)', patcher)
@@ -1036,7 +1039,12 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("sheng_display_standby_mmio_enter", vb_cpp)
         self.assertIn("sheng_display_standby_mmio_exit", vb_cpp)
         self.assertIn("if (prev == val) return;", vb_cpp)
-        # R3-01: mmioReady=1 MUST precede yudi_dpu_vblank_suspend(false) in both doRecover() and exitPanelStandby()
+        # R3-01: mmioReady=1 MUST precede yudi_dpu_vblank_suspend(false) in both doRecover() and exitPanelStandby(),
+        # and gMmioGate must be declared before doRecover() so clang++ arm64e compiles cleanly without undeclared identifier.
+        self.assertLess(
+            esd_cpp2.index("static YudiMmioGateState gMmioGate"),
+            esd_cpp2.index("int doRecover()"),
+        )
         rec_start = esd_cpp2.index("int doRecover()")
         rec_end = esd_cpp2.index("enum PanelStandbyState", rec_start)
         rec_fn = esd_cpp2[rec_start:rec_end]
@@ -1051,11 +1059,100 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             exit_fn.index("__atomic_store_n(&gMmioGate.mmioReady, 1u, __ATOMIC_SEQ_CST);"),
             exit_fn.index("if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);"),
         )
+        # Freestanding arm64e-apple-macos15 compile regression guard (no -Wno-unused-function, -Wframe-larger-than=1024 -Werror)
+        with tempfile.TemporaryDirectory(prefix="yudi-esd-arm64e-") as td:
+            inc = Path(td) / "inc"
+            for d in ("IOKit", "kern", "mach", "pexpert"):
+                (inc / d).mkdir(parents=True)
+            (inc / "mach/vm_param.h").write_text("#pragma once\n#include <stdint.h>\n#define PAGE_SIZE 16384u\n", encoding="utf-8")
+            (inc / "mach/mach_time.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef struct { uint32_t numer; uint32_t denom; } mach_timebase_info_data_t;\n"
+                'extern "C" uint64_t mach_absolute_time(void);\n'
+                'extern "C" void clock_timebase_info(mach_timebase_info_data_t *);\n',
+                encoding="utf-8",
+            )
+            (inc / "kern/clock.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                'extern "C" void nanoseconds_to_absolutetime(uint64_t, uint64_t *);\n'
+                'extern "C" void absolutetime_to_nanoseconds(uint64_t, uint64_t *);\n'
+                'extern "C" void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *);\n'
+                "#define NSEC_PER_MSEC 1000000u\n#define NSEC_PER_USEC 1000u\n",
+                encoding="utf-8",
+            )
+            (inc / "kern/sched_prim.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef void *event_t;\ntypedef int wait_result_t;\ntypedef void *thread_t;\n"
+                "enum { THREAD_UNINT = 0, THREAD_ABORTSAFE = 1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2 };\n"
+                'extern "C" wait_result_t assert_wait(event_t, int);\n'
+                'extern "C" wait_result_t assert_wait_deadline(event_t, int, uint64_t);\n'
+                'extern "C" wait_result_t thread_block(void *);\n'
+                'extern "C" void clear_wait(thread_t, wait_result_t);\n'
+                'extern "C" void thread_wakeup(event_t);\n'
+                "#define THREAD_CONTINUE_NULL ((void *)0)\n",
+                encoding="utf-8",
+            )
+            (inc / "kern/thread.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "typedef void *thread_t;\ntypedef void (*thread_continue_t)(void *, int);\ntypedef int kern_return_t;\n"
+                "#define KERN_SUCCESS 0\n"
+                'extern "C" thread_t current_thread(void);\n'
+                'extern "C" void thread_set_thread_name(thread_t, const char *);\n'
+                'extern "C" kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);\n'
+                'extern "C" void thread_deallocate(thread_t);\n',
+                encoding="utf-8",
+            )
+            (inc / "pexpert/pexpert.h").write_text(
+                '#pragma once\nextern "C" int PE_parse_boot_argn(const char *, void *, int);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOLib.h").write_text(
+                "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
+                "typedef int32_t IOReturn;\ntypedef uint32_t IOOptionBits;\n"
+                "typedef uint64_t IOPhysicalAddress;\ntypedef uint64_t IOByteCount;\ntypedef uint64_t IOVirtualAddress;\n"
+                "enum { kIODirectionInOut = 0, kIOMapInhibitCache = 0x400, kIOMapWriteCombineCache = 0x200, kIOMapAnywhere = 1 };\n"
+                'extern "C" void IOLog(const char *, ...);\n'
+                'extern "C" void IOSleep(unsigned);\n'
+                'extern "C" void IODelay(unsigned);\n'
+                'extern "C" int snprintf(char *, size_t, const char *, ...);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOLocks.h").write_text(
+                "#pragma once\nstruct IOLock;\n"
+                'extern "C" IOLock *IOLockAlloc(void);\n'
+                'extern "C" void IOLockLock(IOLock *);\n'
+                'extern "C" void IOLockUnlock(IOLock *);\n',
+                encoding="utf-8",
+            )
+            (inc / "IOKit/IOMemoryDescriptor.h").write_text(
+                "#pragma once\n#include <IOKit/IOLib.h>\n"
+                "class IOMemoryMap { public: IOVirtualAddress getVirtualAddress(); void release(); };\n"
+                "class IOMemoryDescriptor { public:\n"
+                "  static IOMemoryDescriptor *withPhysicalAddress(IOPhysicalAddress, IOByteCount, IOOptionBits);\n"
+                "  IOMemoryMap *map(IOOptionBits = 0);\n"
+                "  IOMemoryMap *createMappingInTask(void *, IOVirtualAddress, IOOptionBits, IOByteCount = 0, IOByteCount = 0);\n"
+                "  void release();\n"
+                "};\nextern void *kernel_task;\n",
+                encoding="utf-8",
+            )
+            esd_obj = Path(td) / "YudiPanelEsd.o"
+            subprocess.run(
+                [
+                    "xcrun", "clang++", "-std=c++17", "-target", "arm64e-apple-macos15",
+                    "-O2", "-fno-exceptions", "-fno-rtti", "-mgeneral-regs-only",
+                    "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024",
+                    "-I", str(inc), "-I", str(REPO / "package"),
+                    "-c", str(REPO / "package/YudiPanelEsd.cpp"), "-o", str(esd_obj),
+                ],
+                check=True,
+            )
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("unixnu_dpu_ubwc_scanout", stg)
         self.assertIn("SYSCTL_DECL(_hw);", stg)
         self.assertIn("gpu_prof ap=", stg)
+        self.assertIn("yudi_dpu81_stats[16]", stg)
+        self.assertIn("dpu81_motion cur=%d shared=%d vid=%d vm=%d wake=%d mmio_drop=%d ul=%d", stg)
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("dpu-ubwc=2", bwp)
@@ -2040,6 +2137,437 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             )
             out2 = subprocess.check_output([str(esd_exe)], text=True)
             self.assertIn("YUDI_PANEL_ESD_MMIO_GUARD_HOST_TEST_PASS", out2)
+
+    @staticmethod
+    def _write_mock_xnu12377_headers(inc_dir: Path) -> None:
+        """Create strict mock XNU 12377 kernel headers (no IOMallocZero/IOFree/OSSharedPtr; separate IOLocks & clock)."""
+        headers = {
+            "IOKit/IOLib.h": r"""
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+typedef int32_t IOReturn;
+typedef uint32_t IOOptionBits;
+typedef uint64_t IOPhysicalAddress;
+typedef uint64_t IOByteCount;
+typedef uintptr_t IOVirtualAddress;
+static constexpr IOReturn kIOReturnSuccess = 0;
+static constexpr IOOptionBits kIOMapAnywhere = 1u;
+static constexpr IOOptionBits kIOMapInhibitCache = 2u;
+extern "C" {
+void *IOMallocData(size_t size);
+void IOFreeData(void *address, size_t size);
+void IOLog(const char *fmt, ...);
+void IOSleep(unsigned ms);
+void IODelay(unsigned us);
+int snprintf(char *buf, size_t cap, const char *fmt, ...);
+}
+""",
+            "IOKit/IOLocks.h": r"""
+#pragma once
+#include <stdint.h>
+struct IOLock;
+struct IOSimpleLock;
+typedef uintptr_t IOInterruptState;
+extern "C" {
+IOLock *IOLockAlloc(void);
+void IOLockLock(IOLock *);
+void IOLockUnlock(IOLock *);
+IOSimpleLock *IOSimpleLockAlloc(void);
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *);
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, IOInterruptState);
+}
+""",
+            "IOKit/IOMemoryDescriptor.h": r"""
+#pragma once
+#include <IOKit/IOLib.h>
+class IOMemoryMap {
+public:
+    virtual IOVirtualAddress getVirtualAddress() { return 0; }
+    virtual void release() {}
+    virtual ~IOMemoryMap() = default;
+};
+class IOMemoryDescriptor {
+public:
+    static IOMemoryDescriptor *withPhysicalAddress(IOPhysicalAddress pa, IOByteCount sz, uint32_t dir);
+    virtual IOMemoryMap *map(IOOptionBits opts = 0) { (void)opts; return nullptr; }
+    virtual IOReturn prepare(uint32_t dir = 0) { (void)dir; return kIOReturnSuccess; }
+    virtual void retain() {}
+    virtual void release() {}
+    virtual ~IOMemoryDescriptor() = default;
+};
+static constexpr uint32_t kIODirectionInOut = 3u;
+""",
+            "IOKit/IODeviceMemory.h": r"""
+#pragma once
+#include <IOKit/IOMemoryDescriptor.h>
+class IODeviceMemory : public IOMemoryDescriptor {
+public:
+    static IODeviceMemory *withRange(IOPhysicalAddress start, IOByteCount length);
+};
+""",
+            "kern/clock.h": r"""
+#pragma once
+#include <stdint.h>
+static constexpr uint32_t NSEC_PER_MSEC = 1000000u;
+extern "C" {
+uint64_t mach_absolute_time(void);
+void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
+void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+}
+""",
+            "kern/thread_call.h": r"""
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+struct thread_call;
+typedef struct thread_call *thread_call_t;
+extern "C" {
+thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t param0);
+bool thread_call_enter(thread_call_t call);
+bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline);
+bool thread_call_cancel(thread_call_t call);
+}
+""",
+            "kern/sched_prim.h": r"""
+#pragma once
+#include <stdint.h>
+typedef void *event_t;
+typedef int wait_result_t;
+typedef int wait_interrupt_t;
+typedef void (*thread_continue_t)(void *, wait_result_t);
+static constexpr wait_interrupt_t THREAD_UNINT = 0;
+static constexpr wait_interrupt_t THREAD_ABORTSAFE = 2;
+static constexpr wait_result_t THREAD_AWAKENED = 0;
+static constexpr wait_result_t THREAD_TIMED_OUT = 1;
+static constexpr wait_result_t THREAD_INTERRUPTED = 2;
+static constexpr thread_continue_t THREAD_CONTINUE_NULL = nullptr;
+extern "C" {
+void assert_wait(event_t ev, wait_interrupt_t interruptible);
+void assert_wait_deadline(event_t ev, wait_interrupt_t interruptible, uint64_t deadline);
+void clear_wait(void *thread, wait_result_t result);
+wait_result_t thread_block(thread_continue_t cont);
+void thread_wakeup(event_t ev);
+void *current_thread(void);
+}
+""",
+            "kern/thread.h": r"""
+#pragma once
+#include <kern/sched_prim.h>
+typedef void *thread_t;
+typedef int kern_return_t;
+static constexpr kern_return_t KERN_SUCCESS = 0;
+extern "C" {
+kern_return_t kernel_thread_start(thread_continue_t cont, void *param, thread_t *new_thread);
+void thread_deallocate(thread_t th);
+void thread_set_thread_name(thread_t th, const char *name);
+}
+""",
+            "mach/mach_time.h": r"""
+#pragma once
+#include <stdint.h>
+extern "C" uint64_t mach_absolute_time(void);
+""",
+            "mach/vm_param.h": r"""
+#pragma once
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 16384u
+#endif
+""",
+            "pexpert/pexpert.h": r"""
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+extern "C" bool PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+""",
+        }
+        for rel, body in headers.items():
+            p = inc_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body.lstrip("\n"), encoding="utf-8")
+
+    def test_dpu81_and_panel_esd_mock_xnu12377_arm64e_gnu2b_compile(self) -> None:
+        import shutil
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        self.assertIsNotNone(cxx, "clang++ required for mock XNU 12377 arm64e gnu++2b compile check")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inc = tdp / "xnu12377_inc"
+            self._write_mock_xnu12377_headers(inc)
+            common = [
+                cxx, "-xc++", "-std=gnu++2b", "--target=arm64e-apple-darwin",
+                "-mgeneral-regs-only", "-Wall", "-Wextra", "-Werror",
+                "-Dvolatile=__volatile", "-fno-builtin", "-fno-common",
+                "-DXNU_TARGET_OS_OSX=1",
+                "-I", str(inc),
+                "-I", str(REPO / "tests/fixtures"),
+                "-I", str(REPO / "package/display"),
+                "-I", str(REPO / "package"),
+                "-c",
+            ]
+            # YudiPanelEsd.cpp: NO -Wno-unused-function (matches build-yudi-legacy-display-27.py)
+            for src_rel, extra in (
+                ("package/YudiPanelEsd.cpp", []),
+                ("package/YudiDpuVblank.cpp", ["-Wno-unused-function"]),
+                ("package/YudiDpu81Backend.cpp", ["-Wno-unused-function"]),
+            ):
+                obj = tdp / (Path(src_rel).stem + ".o")
+                res = subprocess.run(
+                    common + extra + [str(REPO / src_rel), "-o", str(obj)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(
+                    res.returncode, 0,
+                    f"Mock XNU 12377 arm64e gnu++2b compile failed for {src_rel}:\n{res.stderr}",
+                )
+
+    def test_dpu81_kernel_path_deferred_stop_cookie_and_iomallocdata_asan_ubsan(self) -> None:
+        import shutil
+
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        self.assertIsNotNone(cxx, "clang++ required for kernel-path ASan/UBSan test")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inc = tdp / "xnu12377_inc"
+            self._write_mock_xnu12377_headers(inc)
+            harness = tdp / "dpu81_kernel_path_test.cpp"
+            exe = tdp / "dpu81_kernel_path_test"
+            harness.write_text(
+                r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include "NativeDpuBackend.h"
+
+struct IOLock { int dummy; };
+static constexpr uint64_t kMockTcMagic = 0x5443414c4c313233ULL;
+struct thread_call {
+    uint64_t magic;
+    thread_call_func_t fn;
+    thread_call_param_t p0;
+};
+
+static uint8_t gFakeMmio[0x84000u];
+static int gMapAlive = 0;
+static int gMapCreated = 0;
+static int gMapReleased = 0;
+static bool gFailNextMap = false;
+static bool gFailNextMapVa = false;
+static int gTcEnterCount = 0;
+static int gTcEnterDelayedCount = 0;
+static int gTcCancelCount = 0;
+static thread_call_t gLastTc = nullptr;
+static const NativeDpuBackendOps *gRegisteredOps = nullptr;
+static uint64_t gFakeAbsTime = 1000000ull;
+
+struct MockMemMap : public IOMemoryMap {
+    IOVirtualAddress va;
+    explicit MockMemMap(IOVirtualAddress v) : va(v) { ++gMapAlive; ++gMapCreated; }
+    IOVirtualAddress getVirtualAddress() override { return va; }
+    void release() override {
+        assert(gMapAlive > 0);
+        --gMapAlive;
+        ++gMapReleased;
+        delete this;
+    }
+};
+
+struct MockDevMem : public IODeviceMemory {
+    IOMemoryMap *map(IOOptionBits) override {
+        if (gFailNextMap) {
+            gFailNextMap = false;
+            return nullptr;
+        }
+        if (gFailNextMapVa) {
+            gFailNextMapVa = false;
+            return new MockMemMap(0u);
+        }
+        return new MockMemMap(reinterpret_cast<IOVirtualAddress>(gFakeMmio));
+    }
+    void release() override { delete this; }
+};
+
+IODeviceMemory *IODeviceMemory::withRange(IOPhysicalAddress, IOByteCount) {
+    return new MockDevMem();
+}
+
+extern "C" {
+void *IOMallocData(size_t sz) { return malloc(sz); }
+void IOFreeData(void *p, size_t) { free(p); }
+void IOLog(const char *, ...) {}
+void IOSleep(unsigned ms) { gFakeAbsTime += uint64_t(ms) * 1000000ull; }
+void IODelay(unsigned us) { gFakeAbsTime += uint64_t(us) * 1000ull; }
+IOLock *IOLockAlloc(void) { return new IOLock{0}; }
+void IOLockLock(IOLock *) {}
+void IOLockUnlock(IOLock *) {}
+uint64_t mach_absolute_time(void) { return gFakeAbsTime += 1000ull; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *res) { *res = ns; }
+void absolutetime_to_nanoseconds(uint64_t ab, uint64_t *res) { *res = ab; }
+void clock_interval_to_deadline(uint32_t iv, uint32_t sc, uint64_t *res) {
+    *res = gFakeAbsTime + uint64_t(iv) * uint64_t(sc);
+}
+bool PE_parse_boot_argn(const char *arg, void *ptr, int max_arg) {
+    if (strcmp(arg, "dpu-scanout") == 0 && max_arg >= 4) {
+        *static_cast<unsigned *>(ptr) = 2u;
+        return true;
+    }
+    return false;
+}
+thread_call_t thread_call_allocate(thread_call_func_t fn, thread_call_param_t p0) {
+    auto *tc = new thread_call{kMockTcMagic, fn, p0};
+    gLastTc = tc;
+    return tc;
+}
+bool thread_call_enter(thread_call_t call) {
+    assert(call != nullptr && call->magic == kMockTcMagic);
+    ++gTcEnterCount;
+    return false;
+}
+bool thread_call_enter_delayed(thread_call_t call, uint64_t) {
+    assert(call != nullptr && call->magic == kMockTcMagic);
+    ++gTcEnterDelayedCount;
+    return false;
+}
+bool thread_call_cancel(thread_call_t call) {
+    assert(call != nullptr && call->magic == kMockTcMagic);
+    ++gTcCancelCount;
+    return true;
+}
+}
+
+#include "YudiDpu81Backend.cpp"
+
+extern "C" {
+int native_dpu_register_backend(const NativeDpuBackendOps *ops) {
+    gRegisteredOps = ops;
+    return 0;
+}
+void native_dpu_scanout_released(void) {}
+bool sheng_display_standby_mmio_enter(void) { return true; }
+bool sheng_display_standby_clocks_enter(void) { return true; }
+void sheng_display_standby_mmio_exit(void) {}
+bool sheng_display_standby_clocks_gated(void) { return false; }
+bool sheng_display_standby_mmio_ready(void) { return true; }
+volatile uint32_t native_legacy_panel_off = 0u;
+}
+
+static void wrFakeMdp(uint32_t off, uint32_t v) {
+    *reinterpret_cast<uint32_t *>(gFakeMmio + 0x1000u + off) = v;
+}
+
+int main() {
+    memset(gFakeMmio, 0, sizeof(gFakeMmio));
+    *reinterpret_cast<uint32_t *>(gFakeMmio + 0x58u) = 0x40000000u; // UBWC 4.0
+    wrFakeMdp(0x35000u, 1u); // INTF_1 timing on
+    wrFakeMdp(0x36000u, 1u); // INTF_2 timing on
+    wrFakeMdp(0x45000u, 1u << 31); // LM1 srcSplit
+
+    // 1. Probe registers backend via IOMallocData + initBackendStateDefaults
+    sheng_dpu9_backend_probe();
+    assert(gRegisteredOps != nullptr);
+    assert(yudi_dpu81_stats[0] == 1);
+    assert(gRegisteredOps->start(gRegisteredOps->context, 2880u, 1800u, 120u));
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    assert(st != nullptr);
+    assert(st->io.cookie == static_cast<void *>(&st->kmmio));
+    assert(static_cast<void *>(st->io.cookie) != static_cast<void *>(st));
+    assert(st->deferredStopCall != nullptr && st->deferredStopCall == gLastTc);
+    assert(gMapAlive == 1);
+
+    // 2. Unlatched stop() schedules delayed deferred stop via kScheduleDeferredStop(st->io.cookie, ep, 16u)
+    //    (CTL_FLUSH stays non-zero in gFakeMmio so stop() hits 50 ms budget and arms thread_call_enter_delayed)
+    gRegisteredOps->stop(gRegisteredOps->context);
+    assert(gTcEnterDelayedCount == 1);
+    assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) != 0u);
+
+    // 3. sheng_dpu9_kick_deferred_stop() uses delayMs==0u -> thread_call_enter + kDeferredStopEntry executes cleanly
+    const uint64_t activeEp = __atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE);
+    assert(activeEp != 0u);
+    // CI-R1 regression: stale epoch kick must NOT regress a newer epoch or invoke thread_call_enter
+    const uint64_t newerEp = activeEp + 1u;
+    __atomic_store_n(&gDeferredStopEpochAtom, newerEp, __ATOMIC_RELEASE);
+    const int enterBeforeStale = gTcEnterCount;
+    kScheduleDeferredStop(st->io.cookie, activeEp, 0u);
+    assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == newerEp);
+    assert(gTcEnterCount == enterBeforeStale);
+    __atomic_store_n(&gDeferredStopEpochAtom, activeEp, __ATOMIC_RELEASE);
+
+    sheng_dpu9_kick_deferred_stop();
+    assert(gTcEnterCount == enterBeforeStale + 1);
+    wrFakeMdp(0x15018u, 0u); // clear CTL_FLUSH so deferred stop latches
+    kDeferredStopEntry(st, nullptr);
+    assert(!st->stopPendingClear);
+    assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == 0u);
+
+    // CI-R1 regression: stale epoch kick after cancel (gDeferredStopEpochAtom == 0u) must NOT resurrect epoch
+    const int enterAfterCancel = gTcEnterCount;
+    kScheduleDeferredStop(st->io.cookie, activeEp, 0u);
+    assert(__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) == 0u);
+    assert(gTcEnterCount == enterAfterCancel);
+
+    // 4. kCancelDeferredStop(st->io.cookie) calls thread_call_cancel cleanly
+    assert(gRegisteredOps->start(gRegisteredOps->context, 2880u, 1800u, 120u));
+    kCancelDeferredStop(st->io.cookie);
+    assert(gTcCancelCount >= 1);
+
+    // 5. KernelMmio::mapAll() repeated call + failed-map + unmapAll() exact release balance (0 leaks)
+    assert(st->kmmio.mapAll());
+    assert(gMapAlive == 1);
+    gFailNextMap = true;
+    assert(!st->kmmio.mapAll());
+    assert(gMapAlive == 0);
+    gFailNextMapVa = true;
+    assert(!st->kmmio.mapAll());
+    assert(gMapAlive == 0);
+    assert(st->kmmio.mapAll());
+    assert(gMapAlive == 1);
+    st->kmmio.unmapAll();
+    assert(gMapAlive == 0);
+    assert(gMapCreated == gMapReleased);
+
+    delete gLastTc;
+    delete gUbwcLock;
+    delete gHwLock;
+    IOFreeData(st, sizeof(BackendState));
+    gState = nullptr;
+    printf("YUDI_DPU81_KERNEL_PATH_DEFERRED_STOP_PASS\n");
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [
+                    cxx, "-std=gnu++2b", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function", "-Dvolatile=__volatile",
+                    "-fsanitize=address,undefined",
+                    "-I", str(inc),
+                    "-I", str(REPO / "tests/fixtures"),
+                    "-I", str(REPO / "package/display"),
+                    "-I", str(REPO / "package"),
+                    str(harness), "-o", str(exe),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"Kernel-path harness compile failed:\n{res.stderr}")
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("YUDI_DPU81_KERNEL_PATH_DEFERRED_STOP_PASS", out)
 
 
 if __name__ == "__main__":

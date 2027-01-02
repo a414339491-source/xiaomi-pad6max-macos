@@ -992,7 +992,7 @@ extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
-extern volatile int32_t yudi_dpu81_stats[8] __attribute__((weak_import));
+extern volatile int32_t yudi_dpu81_stats[16] __attribute__((weak_import));
 extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
@@ -1506,6 +1506,12 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
                      yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
                      yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],
                      yudi_dpu81_ubwc_diag[8]);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+    n = snprintf(buf + off, cap - off,
+                 "dpu81_motion cur=%d shared=%d vid=%d vm=%d wake=%d mmio_drop=%d ul=%d\\n",
+                 yudi_dpu81_stats[9], yudi_dpu81_stats[10], yudi_dpu81_stats[11],
+                 yudi_dpu81_stats[12], yudi_dpu81_stats[13], yudi_dpu81_stats[14],
+                 yudi_dpu81_stats[15]);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&sheng_cpufreq_snapshot_text) {
