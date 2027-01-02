@@ -20,6 +20,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include "YudiPanelRefresh.h"
 
 extern "C" {
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx,
@@ -31,6 +32,7 @@ int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 // [6]=lastHwIntrStatus, [7]=lastMdpIntrEn, [8]=lastMdpIntrStatus
 volatile uint64_t yudi_dpu_vblank_irqs = 0;
 volatile uint32_t yudi_dpu_vblank_stats[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+volatile uint32_t yudi_dpu_vblank_refresh_mhz = 0;
 }
 
 namespace {
@@ -58,6 +60,8 @@ struct VblankState {
     void (*volatile cb)(void *);
     void *volatile cbCtx;
     volatile uint64_t lastAbs;
+    YudiVblankSpan span; // IRQ-context only; invalidated across CPUs via atomic spanEpoch
+    volatile uint32_t spanEpoch;
     volatile uint32_t initState; // 0=uninit, 1=initing, 2=ready, 3=disabled/failed
     volatile uint32_t wanted;
     volatile uint32_t suspended;
@@ -93,6 +97,8 @@ static volatile uint32_t *mapPageAligned(uint64_t pa, uint64_t bytes, IOMemoryMa
 
 static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
     __atomic_store_n(&gVb.faulted, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&yudi_dpu_vblank_refresh_mhz, 0u, __ATOMIC_RELEASE);
     yudi_dpu_vblank_stats[2] = 1u;
     yudi_dpu_vblank_stats[6] = hwSt;
     yudi_dpu_vblank_stats[8] = mdpSt;
@@ -115,6 +121,7 @@ static void vblankApplyHw(bool enable) {
         wr32(gVb.mdpVa, kMdpIntrEn, cur | kMdpIrqIntf1Vsync);
         yudi_dpu_vblank_stats[1] = 1u;
     } else {
+        __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);
         wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf1Vsync);
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
         yudi_dpu_vblank_stats[1] = 0u;
@@ -144,8 +151,14 @@ static void yudiDpuVblankIrq(void *) {
     if ((mdpSt & kMdpIrqIntf1Vsync) != 0u) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
         if (__atomic_load_n(&gVb.suspended, __ATOMIC_ACQUIRE) == 0u) {
-            __atomic_store_n(&gVb.lastAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+            const uint64_t nowAbs = mach_absolute_time();
+            __atomic_store_n(&gVb.lastAbs, nowAbs, __ATOMIC_RELEASE);
             __atomic_fetch_add(&yudi_dpu_vblank_irqs, 1ull, __ATOMIC_RELAXED);
+            uint64_t nowNs = 0ull;
+            absolutetime_to_nanoseconds(nowAbs, &nowNs);
+            const uint32_t ep = __atomic_load_n(&gVb.spanEpoch, __ATOMIC_ACQUIRE);
+            const uint32_t mhz = yudi_vblank_span_sample(&gVb.span, nowNs, ep);
+            if (mhz) __atomic_store_n(&yudi_dpu_vblank_refresh_mhz, mhz, __ATOMIC_RELEASE);
             void (*cb)(void *) = __atomic_load_n(&gVb.cb, __ATOMIC_ACQUIRE);
             void *ctx = __atomic_load_n(&gVb.cbCtx, __ATOMIC_ACQUIRE);
             if (cb) cb(ctx);
@@ -255,6 +268,8 @@ extern "C" void yudi_dpu_vblank_suspend(bool suspend) {
     __atomic_store_n(&gVb.suspended, val, __ATOMIC_RELEASE);
     yudi_dpu_vblank_stats[5] = val;
     if (suspend) {
+        __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&yudi_dpu_vblank_refresh_mhz, 0u, __ATOMIC_RELEASE);
         vblankApplyHw(false);
     } else if (__atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE) != 0u) {
         vblankApplyHw(true);

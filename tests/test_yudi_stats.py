@@ -3,6 +3,7 @@
 """Contract-first tests for YudiStats.app (16K Mach-O, PR #20 layout, charging/thermal/display/VPU, addon staging)."""
 from __future__ import annotations
 
+import platform
 import plistlib
 import subprocess
 import sys
@@ -53,6 +54,16 @@ class TestYudiStats(unittest.TestCase):
             "HiDpiTier(width: 1920, height: 1200",
             # Single unified OTA
             "model.checkOtaManifest()",
+            # Diagnostic Center, Redactor, AppleVendor HID sensors & real panel_mhz
+            "enum YudiDiagRedactor",
+            "enum YudiProblemReport",
+            "enum YudiHidSensorReader",
+            "yudi-dpu-refresh-mhz",
+            'intField("panel_mhz=")',
+            "诊断中心 · 一键问题反馈",
+            "导出问题诊断包",
+            "收集问题诊断包…",
+            "--self-test-diag",
         ):
             self.assertIn(needle, src, f"missing YudiStatsV3.swift invariant: {needle}")
         # Legacy hardcoded v1.1.0 updater and mislabeled TrackpadMomentumScroll must be gone
@@ -96,6 +107,7 @@ class TestYudiStats(unittest.TestCase):
         info = plistlib.loads(build_yudi_stats.build_info_plist())
         self.assertEqual(info["CFBundleIdentifier"], "com.yudi.stats")
         self.assertEqual(info["CFBundleExecutable"], "YudiStats")
+        self.assertEqual(info["CFBundleShortVersionString"], "4.2.0")
         self.assertTrue(info["LSUIElement"])
 
         agent = plistlib.loads(build_yudi_stats.build_launch_agent_plist())
@@ -133,6 +145,40 @@ class TestYudiStats(unittest.TestCase):
             self.assertIn("Applications/YudiStats.app/Contents/Info.plist", names)
             self.assertIn("Library/LaunchAgents/com.yudi.stats.plist", names)
             self.assertIn(cdh, cdhashes)
+
+    def test_host_native_self_test_diag(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("xcrun swiftc requires macOS")
+        arch = platform.machine()
+        target = f"{arch}-apple-macos13.0"
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "YudiStats-host-selftest"
+            subprocess.run(
+                [
+                    "xcrun", "swiftc", "-O",
+                    "-target", target,
+                    "-framework", "SwiftUI",
+                    "-framework", "AppKit",
+                    "-framework", "CoreWLAN",
+                    "-framework", "IOKit",
+                    "-framework", "CoreGraphics",
+                    "-framework", "SystemConfiguration",
+                    str(REPO / "tools" / "YudiStatsV3.swift"),
+                    "-o", str(exe),
+                ],
+                check=True,
+            )
+            out = subprocess.check_output([str(exe), "--self-test-diag"], text=True, timeout=60)
+            self.assertIn("YudiStats --self-test-diag: PASS", out)
+
+    def test_issue_template_bug_report_yml(self) -> None:
+        tpl = REPO / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
+        self.assertTrue(tpl.is_file(), "missing .github/ISSUE_TEMPLATE/bug_report.yml")
+        txt = tpl.read_text(encoding="utf-8")
+        self.assertIn("id: diag_report", txt)
+        self.assertIn("YudiDiag", txt)
+        # Never set `render: text` on the diagnostic attachment textarea or GitHub blocks .txt drag-and-drop
+        self.assertNotIn("render: text", txt)
 
 
 if __name__ == "__main__":
