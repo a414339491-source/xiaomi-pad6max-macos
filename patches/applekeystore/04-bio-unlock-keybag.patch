@@ -1,0 +1,280 @@
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index 471e00d..2cbfdd7 100644
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -78,6 +78,7 @@ extern "C" void native_aks_call(uint32_t selector, int32_t result);
+ extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
+ extern "C" void native_aks_opened(void);
+ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
++extern "C" __attribute__((weak)) int native_aks_caller_is_lastatus(void) { return 0; }
+ 
+ namespace {
+ constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
+@@ -102,9 +103,33 @@ constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
+ constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
+ constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;
+ volatile uint32_t gSoftDeviceLocked = 0;
++volatile uint32_t gBioUnlockValid = 0;
++volatile uint64_t gBioUnlockDeadlineSec = 0;
++enum { kBioUnlockSlState = 7u, kBioUnlockLifetimeSec = 30u, kBioUnlockTokenFlag = 0x10u };
+ unixnu::aks_keybag::KeybagEngine gKeybag;
+ using unixnu::aks_crypto::Sha256;
+ 
++static bool bio_unlock_active(void) {
++    if (__atomic_load_n(&gBioUnlockValid, __ATOMIC_ACQUIRE) == 0u) return false;
++    const uint64_t deadline = __atomic_load_n(&gBioUnlockDeadlineSec, __ATOMIC_ACQUIRE);
++    const uint64_t now = native_aks_keybag_now_seconds();
++    if (deadline && now && now > deadline) {
++        __atomic_store_n(&gBioUnlockValid, 0u, __ATOMIC_RELEASE);
++        return false;
++    }
++    return true;
++}
++
++static void bio_unlock_clear(void) {
++    __atomic_store_n(&gBioUnlockValid, 0u, __ATOMIC_RELEASE);
++}
++
++static bool bio_unlock_visible_to_caller(bool userScoped) {
++    const bool active = bio_unlock_active();
++    if (!active || !userScoped) return active;
++    return native_aks_caller_is_lastatus() != 0;
++}
++
+ struct KeybagLockGuard {
+     KeybagLockGuard() { native_aks_keybag_lock(); }
+     ~KeybagLockGuard() { native_aks_keybag_unlock(); }
+@@ -556,7 +581,25 @@ extern "C" void native_aks_query_keybag_state(bool *hasPasscodeOut, bool *locked
+     if (blockedSecOut) *blockedSecOut = gKeybag.isInitialized() ? gKeybag.blockedRemainingSec(cb) : 0u;
+ }
+ 
+-extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
++extern "C" int native_aks_bio_unlocked(void) {
++    if (keybagModeEnabled()) {
++        KeybagLockGuard guard;
++        if (!gKeybag.isInitialized() || gKeybag.isCorrupted()) return (int)kAksNotPermitted;
++        if (gKeybag.hasPasscode()) {
++            if (!gKeybag.canBioUnlock()) return (int)kAksNotPermitted;
++            if (gKeybag.unlockWithBioMaster() != unixnu::aks_keybag::kStatusSuccess) {
++                return (int)kAksNotPermitted;
++            }
++        }
++    }
++    const uint64_t now = native_aks_keybag_now_seconds();
++    __atomic_store_n(&gBioUnlockDeadlineSec, now ? now + kBioUnlockLifetimeSec : 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gBioUnlockValid, 1u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++    return (int)kIOReturnSuccess;
++}
++
++static size_t encodeStateScoped(uint8_t *out, size_t capacity, uint32_t lockState, bool bioVisible) {
+     uint32_t flags = kStateFlags;
+     uint32_t sls = lockState;
+     if (keybagModeEnabled()) {
+@@ -566,6 +609,10 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
+             sls = gKeybag.lockState();
+         }
+     }
++    if (bioVisible) {
++        sls = kBioUnlockSlState;
++        flags |= kBioUnlockTokenFlag;
++    }
+     struct Entry { const char *key; uint64_t value; };
+     const Entry entries[] = {{"ss", flags}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+                              {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
+@@ -577,9 +624,13 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
+     return w.ok ? w.n : 0;
+ }
+ 
++extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
++    return encodeStateScoped(out, capacity, lockState, bio_unlock_active());
++}
++
+ // DER SET matching macOS 27.3 _aks_get_internal_state (selector 142) schema.
+-extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity, uint32_t lockState,
+-                                                   const uint8_t *userUuid16) {
++static size_t encodeInternalStateScoped(uint8_t *out, size_t capacity, uint32_t lockState,
++                                        const uint8_t *userUuid16, bool bioVisible) {
+     uint32_t flags = kStateFlags;
+     uint32_t sls = lockState;
+     uint32_t sfa = 0, sb = 0;
+@@ -593,6 +644,10 @@ extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity
+             sb = gKeybag.blockedRemainingSec(cb);
+         }
+     }
++    if (bioVisible) {
++        sls = kBioUnlockSlState;
++        flags |= kBioUnlockTokenFlag;
++    }
+     struct Entry { const char *key; uint64_t value; };
+     const Entry entries[] = {
+         {"ss", flags}, {"sls", sls}, {"sb", sb}, {"sfa", sfa}, {"sgs", 0},
+@@ -610,6 +665,11 @@ extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity
+     return w.ok ? w.n : 0;
+ }
+ 
++extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity, uint32_t lockState,
++                                                   const uint8_t *userUuid16) {
++    return encodeInternalStateScoped(out, capacity, lockState, userUuid16, bio_unlock_active());
++}
++
+ // DER SET matching macOS 27.3 _aks_fv_get_blob_state (selector 85) schema (13 keys).
+ extern "C" size_t native_aks_encode_fv_blob_state(uint8_t *out, size_t capacity,
+                                                   const uint8_t kid16[16], const uint8_t id16[16]) {
+@@ -695,9 +755,13 @@ public:
+             if (useKb) {
+                 KeybagLockGuard guard;
+                 rc = static_cast<IOReturn>(gKeybag.lock());
+-                if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
++                if (rc == kIOReturnSuccess) {
++                    bio_unlock_clear();
++                    __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
++                }
+                 break;
+             }
++            bio_unlock_clear();
+             __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
+             rc = kIOReturnSuccess;
+             break;
+@@ -763,7 +827,10 @@ public:
+                     }
+                     KeybagLockGuard guard;
+                     rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));
+-                    if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++                    if (rc == kIOReturnSuccess) {
++                        bio_unlock_clear();
++                        __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++                    }
+                     break;
+                 }
+             }
+@@ -778,7 +845,10 @@ public:
+                 rc = kAksNotPermitted;
+                 break;
+             }
+-            if (hasPasscode) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++            if (hasPasscode) {
++                bio_unlock_clear();
++                __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
++            }
+             rc = kIOReturnSuccess;
+             break;
+         }
+@@ -797,6 +867,9 @@ public:
+                     KeybagLockGuard guard;
+                     if (gKeybag.isInitialized()) outFlags = static_cast<uint64_t>(gKeybag.stateFlags());
+                 }
++                if (bio_unlock_visible_to_caller(isPerUserBag(args->scalarInput[0]))) {
++                    outFlags |= kBioUnlockTokenFlag;
++                }
+                 args->scalarOutput[0] = outFlags;
+             }
+             break;
+@@ -807,12 +880,15 @@ public:
+                 rc = kIOReturnBadArgument;
+                 break;
+             }
+-            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
++            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) &&
++                perUserNotFoundEnabled() && !bio_unlock_visible_to_caller(true)) {
+                 rc = kAksNotFound;
+                 break;
+             }
++            const bool userScoped = (args->scalarInputCount >= 1 && isPerUserBag(args->scalarInput[0]));
+             uint8_t der[160];
+-            size_t n = native_aks_encode_state(der, sizeof der, native_aks_lock_state());
++            size_t n = encodeStateScoped(der, sizeof der, native_aks_lock_state(),
++                                         bio_unlock_visible_to_caller(userScoped));
+             if (!n) { rc = kIOReturnNoSpace; break; }
+             rc = writeOutput(args, der, n);
+             break;
+@@ -1282,7 +1358,8 @@ public:
+                 rc = kIOReturnBadArgument;
+                 break;
+             }
+-            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
++            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) &&
++                perUserNotFoundEnabled() && !bio_unlock_visible_to_caller(true)) {
+                 rc = kAksNotFound;
+                 break;
+             }
+@@ -1295,8 +1372,10 @@ public:
+                 up = uuuid;
+                 unixnu::aks_crypto::wipeMemory(key, sizeof key);
+             }
++            const bool userScoped = (args->scalarInputCount >= 1 && isPerUserBag(args->scalarInput[0]));
+             uint8_t der[384];
+-            size_t n = native_aks_encode_internal_state(der, sizeof der, native_aks_lock_state(), up);
++            size_t n = encodeInternalStateScoped(der, sizeof der, native_aks_lock_state(), up,
++                                                 bio_unlock_visible_to_caller(userScoped));
+             if (!n) { rc = kIOReturnNoSpace; break; }
+             rc = writeOutput(args, der, n);
+             break;
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index 6015b07..135287d 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -268,6 +268,8 @@ class KeybagEngine {
+     uint64_t blockedUntilSec_ = 0;
+     SlotImage slot_ = {};
+     uint8_t masterKey_[kKeyBytes] = {};
++    uint8_t bioMasterKey_[kKeyBytes] = {};
++    bool bioMasterValid_ = false;
+     uint8_t classKey_[kNumClasses][kKeyBytes] = {};
+ 
+     static bool isAllZero(const uint8_t *p, size_t n) {
+@@ -317,6 +319,8 @@ class KeybagEngine {
+ 
+     void clearSecretsLocked() {
+         aks_crypto::wipeMemory(masterKey_, sizeof masterKey_);
++        aks_crypto::wipeMemory(bioMasterKey_, sizeof bioMasterKey_);
++        bioMasterValid_ = false;
+         aks_crypto::wipeMemory(classKey_, sizeof classKey_);
+         for (uint32_t i = 0; i < kNumClasses; ++i) classLoaded_[i] = false;
+     }
+@@ -558,6 +562,18 @@ public:
+     bool hasPasscode() const { return hasPasscode_; }
+     bool hasOwnership() const { return hasOwnership_; }
+     bool isLocked() const { return locked_; }
++    bool canBioUnlock() const {
++        return initialized_ && !corrupted_ && hasPasscode_ && bioMasterValid_ &&
++               !isAllZero(bioMasterKey_, kKeyBytes);
++    }
++    int32_t unlockWithBioMaster() {
++        if (!canBioUnlock()) return kStatusNotPermitted;
++        memcpy(masterKey_, bioMasterKey_, kKeyBytes);
++        if (!unwrapAllClassesLocked()) return kStatusError;
++        locked_ = false;
++        unlockedSinceBoot_ = true;
++        return kStatusSuccess;
++    }
+     bool unlockedSinceBoot() const { return unlockedSinceBoot_; }
+     uint32_t failedAttempts() const { return failedAttempts_; }
+     uint64_t generation() const { return generation_; }
+@@ -643,6 +659,8 @@ public:
+             }
+         }
+         memcpy(masterKey_, candidateMaster, kKeyBytes);
++        memcpy(bioMasterKey_, masterKey_, kKeyBytes);
++        bioMasterValid_ = true;
+         memcpy(classKey_, candidateClass, sizeof candidateClass);
+         for (uint32_t i = 0; i < kNumClasses; ++i) classLoaded_[i] = true;
+         aks_crypto::wipeMemory(candidateMaster, sizeof candidateMaster);
+@@ -769,6 +787,8 @@ public:
+         locked_ = false;
+         unlockedSinceBoot_ = true;
+         unwrapAllClassesLocked();
++        memcpy(bioMasterKey_, masterKey_, kKeyBytes);
++        bioMasterValid_ = true;
+         next.clear();
+         return kStatusSuccess;
+     }
+@@ -818,6 +838,8 @@ public:
+         generation_ = next.generation;
+         memcpy(masterKey_, verifiedMaster, kKeyBytes);
+         aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
++        aks_crypto::wipeMemory(bioMasterKey_, sizeof bioMasterKey_);
++        bioMasterValid_ = false;
+         hasPasscode_ = false;
+         failedAttempts_ = 0u;
+         blockedUntilSec_ = 0u;

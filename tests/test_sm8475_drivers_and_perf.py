@@ -288,10 +288,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 name += 4;
                 size_t nlen = strlen(name);
                 if (nlen == 12 && !strncmp(name, "hpbtfw", 6) && hex_digit(name[6]) && hex_digit(name[7]) && !strcmp(name + 8, ".tlv")) return true;
-                if (nlen == 13 && !strncmp(name, "hmtbtfw", 7) && hex_digit(name[7]) && hex_digit(name[8]) && !strcmp(name + 9, ".tlv")) return true;
+                if (nlen == 15 && !strncmp(name, "wcnhpbtfw", 9) && hex_digit(name[9]) && hex_digit(name[10]) && !strcmp(name + 11, ".tlv")) return true;
                 const char *nv = NULL;
-                if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
-                else if (!strncmp(name, "hmtnv", 5) && nlen >= 11 && hex_digit(name[5]) && hex_digit(name[6])) nv = name + 7;
+                if (!strncmp(name, "wcnhpnv", 7) && nlen >= 13 && hex_digit(name[7]) && hex_digit(name[8])) nv = name + 9;
+                else if (!strncmp(name, "hpnv", 4) && nlen >= 10 && hex_digit(name[4]) && hex_digit(name[5])) nv = name + 6;
                 if (!nv) return false;
                 if (nv[0] == 'g') nv++;
                 if (!strcmp(nv, ".bin")) return true;
@@ -315,8 +315,10 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
                 assert(firmware_name("qca/hpnv21g.301"));
                 assert(firmware_name("qca/hpnv21.b111"));
                 assert(firmware_name("qca/hpnv21.ba0"));
-                assert(firmware_name("qca/hmtbtfw20.tlv"));
-                assert(firmware_name("qca/hmtnv20.bin"));
+                assert(firmware_name("qca/wcnhpbtfw21.tlv"));
+                assert(firmware_name("qca/wcnhpnv21g.bin"));
+                assert(!firmware_name("qca/hmtbtfw20.tlv"));
+                assert(!firmware_name("qca/hmtnv20.bin"));
                 assert(!firmware_name("qca/../etc/passwd"));
                 assert(!firmware_name("hpbtfw21.tlv"));
                 assert(!firmware_name("qca/hpbtfw21.bin"));
@@ -934,7 +936,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         batt_py = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
         self.assertNotIn("sheng_battmgr_set_thermal_ua", batt_py)
         self.assertIn("sheng_battmgr_set_thermal_level(&bm, ctOut.thermal_level);", batt_py)
-        self.assertIn("sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);", batt_py)
+        self.assertIn("sheng_battmgr_set_fcc_ua(&bm, fccUa);", batt_py)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)
@@ -1017,16 +1019,13 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("qcom_camera_prepare_smmu_only", cam_py)
         self.assertTrue((REPO / "tools/tuning/install_yudi_hidpi.sh").is_file())
         v15_py = (REPO / "scripts/build_yudi_v15_addon.py").read_text(encoding="utf-8")
-        self.assertIn("DisplayProductID-756e6b6e", v15_py)
+        self.assertIn("DisplayProductID-a00e", v15_py)
+        self.assertNotIn("DisplayProductID-756e6b6e", v15_py.split("def assemble(", 1)[1])
         self.assertIn("STRIPPED_LEGACY_PLISTS", v15_py)
         self.assertIn("org.unixnu.yudi-display-p3.plist", v15_py)
         self.assertIn("org.unixnu.ShaderCache.register.plist", v15_py)
         self.assertIn("org.unixnu.spotlight-off.plist", v15_py)
-        self.assertIn("00000f00000009600000000900a00000", v15_py)
-        self.assertIn("00000d20000008340000000900a00000", v15_py)
-        self.assertIn("00000b40000007080000000900a00000", v15_py)
-        self.assertIn("00000a00000006400000000900a00000", v15_py)
-        self.assertIn("00000800000005000000000900a00000", v15_py)
+        self.assertIn("yudi_hidpi", v15_py)
         pbtn = (REPO / "tools/yudi-powerbtn.c").read_text(encoding="utf-8")
         self.assertIn("maybe_start_virtual_keyboard", pbtn)
         prewarm = (REPO / "tools/tuning/yudi-prewarm.sh").read_text(encoding="utf-8")

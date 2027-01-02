@@ -87,6 +87,10 @@ enum {
     YArBad = -1
 };
 
+#define YAR_PCM_CHANNEL_L           1u
+#define YAR_PCM_CHANNEL_R           2u
+
+int yar_playback_format_ok(const YArFormat *f);
 uint32_t yar_open_speaker_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token);
 uint32_t yar_config_speaker_device(uint8_t *out, uint32_t cap, uint32_t port, uint32_t token,
                                    const YArFormat *f, uint32_t sd_line);

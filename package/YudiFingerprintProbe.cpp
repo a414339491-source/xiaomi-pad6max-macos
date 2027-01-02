@@ -9,7 +9,7 @@
 //     stock signed modem:gfyudi (5,799,544 B) from UFS modem_a FAT with a
 //     transient 6.25 MiB LOAD_BUF DMA buffer (immediately SHM_DELETE'd + freed)
 //     and a permanent strict-<4 GiB 384 KiB qseeCmd DMA buffer,
-//   - UFS RPMB (0x2000) & GPFS/FTS (0x5000) CBO listeners,
+//   - UFS RPMB (0x2000), GPFILE (0x7000) & FILE_SERVICE (0x000A) CBO listeners,
 //   - /arm-io/mesa publication (opt-out via fingerprint-mesa=0),
 //   - privileged org.unixnu.fingerprint kern_ctl and one-shot ACM_MATCH / BIO_UNLOCKED.
 //
@@ -31,6 +31,10 @@
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/errno.h>
+#include <libkern/OSKextLibPrivate.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <string.h>
 #include "AppsSmmuLock.h"
 #define YUDI_STANDBY_WITH_BOOTARG 1
@@ -50,6 +54,8 @@ int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, vo
 extern "C" {
 volatile int32_t native_fp_stats[8];
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t yudi_aks_screen_locked __attribute__((weak_import));
+int native_aks_bio_unlocked(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -63,10 +69,15 @@ constexpr uint32_t kFpFtsBufAlloc = 64u * 1024u;
 constexpr uint32_t kFpRpmbMemId = QTEE_OBJ_NS_BIT | 0x201u;
 constexpr uint32_t kFpRpmbCboId = QTEE_OBJ_NS_BIT | 0x202u;
 constexpr uint32_t kFpRpmbMapId = QTEE_OBJ_NS_BIT | 0x203u;
-constexpr uint32_t kFpFtsMemId  = QTEE_OBJ_NS_BIT | 0x204u;
-constexpr uint32_t kFpFtsCboId  = QTEE_OBJ_NS_BIT | 0x205u;
-constexpr uint32_t kFpFtsMapId  = QTEE_OBJ_NS_BIT | 0x206u;
+constexpr uint32_t kFpGpfsMemId = QTEE_OBJ_NS_BIT | 0x204u;
+constexpr uint32_t kFpGpfsCboId = QTEE_OBJ_NS_BIT | 0x205u;
+constexpr uint32_t kFpGpfsMapId = QTEE_OBJ_NS_BIT | 0x206u;
 constexpr uint32_t kFpCredCboId = QTEE_OBJ_NS_BIT | 0x207u;
+constexpr uint32_t kFpCmdMemId  = QTEE_OBJ_NS_BIT | 0x208u;
+constexpr uint32_t kFpCmdMapId  = QTEE_OBJ_NS_BIT | 0x209u;
+constexpr uint32_t kFpFsMemId   = QTEE_OBJ_NS_BIT | 0x20au;
+constexpr uint32_t kFpFsCboId   = QTEE_OBJ_NS_BIT | 0x20bu;
+constexpr uint32_t kFpFsMapId   = QTEE_OBJ_NS_BIT | 0x20cu;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
@@ -236,13 +247,22 @@ struct ScopedDma {
     ScopedDma &operator=(const ScopedDma &) = delete;
 };
 
-struct FtsSlot {
-    char name[YUDI_FP_FTS_NAME_MAX];
-    uint8_t *data;
-    uint32_t size;
-    uint8_t used;
-    uint8_t dirty;
+struct ScopedIoData {
+    uint8_t *ptr = nullptr;
+    size_t size = 0;
+    void reset() {
+        if (ptr && size) IOFreeData(ptr, size);
+        ptr = nullptr;
+        size = 0;
+    }
+    ~ScopedIoData() { reset(); }
+    ScopedIoData() = default;
+    ScopedIoData(const ScopedIoData &) = delete;
+    ScopedIoData &operator=(const ScopedIoData &) = delete;
 };
+
+void *fpFtsAlloc(size_t sz) { return IOMallocData(sz); }
+void fpFtsFree(void *ptr, size_t sz) { if (ptr && sz) IOFreeData(ptr, sz); }
 
 struct AcmMatchSlot {
     uint32_t valid;
@@ -262,18 +282,31 @@ struct FpAcmWireReq {
     uint8_t acm_context[SHENG_FP_ACM_MAX_CTX];
 };
 
+struct FpAcmApi {
+    uintptr_t contextCreateWithExternalForm;
+    uintptr_t contextDelete;
+    uintptr_t contextAddCredentialWithScope;
+    uintptr_t credentialCreate;
+    uintptr_t credentialDelete;
+    uintptr_t credentialSetProperty;
+    uintptr_t processRawCommand;
+    uintptr_t envSetVariable;
+};
+
 /* Heap-allocated runtime state (keeps static .data + .bss < 512 B). */
 struct FpRuntime {
     DmaBuf qseeIn;
     DmaBuf qseeOut;
     DmaBuf qseeCmd;
     DmaBuf rpmbBuf;
-    DmaBuf ftsBuf;
+    DmaBuf gpfsBuf;
+    DmaBuf fsBuf;
     uint8_t *rpmbScratch;
     bool shmEnabled;
     bool rpmbRegistered;
     bool rpmbInited;
-    bool ftsRegistered;
+    bool gpfsRegistered;
+    bool fsRegistered;
     uint32_t rpmbSectors;
     uint32_t rpmbRelWr;
     uint32_t clientEnv;
@@ -281,14 +314,15 @@ struct FpRuntime {
     uint32_t appLoader;
     uint32_t appController;
     uint32_t cmdToken;
-    uint32_t ftsTotalBytes;
-    uint32_t ftsSelectedIdx;
-    FtsSlot ftsFiles[YUDI_FP_FTS_MAX_FILES];
+    YudiFpFtsStore fts;
     AcmMatchSlot acm;
+    FpAcmApi acmApi;
+    uint32_t acmApiReady;
     uint32_t bioUnlocked;
     uint64_t bioUnlockedMs;
     uint8_t credCbor[YUDI_FP_CRED_CBOR_BYTES];
     uint8_t credMode;
+    uint32_t cmdMapCalls;
 };
 
 struct FpCtlClient {
@@ -587,74 +621,21 @@ int fpHandleRpmbDispatch(FpRuntime *rt) {
     return 0;
 }
 
-/* ---- Bounded heap FTS/GPFS object store (service 0x5000) ---- */
-int ftsFindSlot(FpRuntime *rt, const char *name) {
-    for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-        if (rt->ftsFiles[i].used && strncmp(rt->ftsFiles[i].name, name, YUDI_FP_FTS_NAME_MAX) == 0)
-            return static_cast<int>(i);
-    }
-    return -1;
+/* ---- QTEE storage listeners: GPFILE (0x7000) & FILE_SERVICE (0x000A) ---- */
+int fpHandleGpfileDispatch(FpRuntime *rt) {
+    if (!rt->gpfsBuf.va) return -1;
+    flushRange(rt->gpfsBuf.va, kFpFtsBufAlloc);
+    const int rc = yudi_fp_gpfile_dispatch(&rt->fts, static_cast<uint8_t *>(rt->gpfsBuf.va), kFpFtsBufAlloc);
+    flushRange(rt->gpfsBuf.va, kFpFtsBufAlloc);
+    return rc;
 }
 
-int ftsPutLocked(FpRuntime *rt, const char *name, const uint8_t *data, uint32_t size, uint8_t dirty) {
-    if (!yudi_fp_fts_valid_name(name) || size > YUDI_FP_FTS_MAX_FILE_BYTES) return EINVAL;
-    if (size && !data) return EINVAL;
-    int idx = ftsFindSlot(rt, name);
-    uint32_t oldSize = 0;
-    if (idx >= 0) {
-        oldSize = rt->ftsFiles[idx].size;
-    } else {
-        for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-            if (!rt->ftsFiles[i].used) { idx = static_cast<int>(i); break; }
-        }
-        if (idx < 0) return ENOSPC;
-    }
-    const uint32_t nextTotal = rt->ftsTotalBytes - oldSize + size;
-    if (nextTotal > YUDI_FP_FTS_MAX_TOTAL_BYTES) return ENOSPC;
-    uint8_t *copy = nullptr;
-    if (size > 0) {
-        copy = static_cast<uint8_t *>(IOMallocData(size));
-        if (!copy) return ENOMEM;
-        memcpy(copy, data, size);
-    }
-    if (rt->ftsFiles[idx].data && rt->ftsFiles[idx].size) {
-        IOFreeData(rt->ftsFiles[idx].data, rt->ftsFiles[idx].size);
-    }
-    memset(rt->ftsFiles[idx].name, 0, sizeof(rt->ftsFiles[idx].name));
-    strlcpy(rt->ftsFiles[idx].name, name, sizeof(rt->ftsFiles[idx].name));
-    rt->ftsFiles[idx].data = copy;
-    rt->ftsFiles[idx].size = size;
-    rt->ftsFiles[idx].used = 1u;
-    rt->ftsFiles[idx].dirty = dirty;
-    rt->ftsTotalBytes = nextTotal;
-    return 0;
-}
-
-int ftsRemoveLocked(FpRuntime *rt, const char *name) {
-    int idx = ftsFindSlot(rt, name);
-    if (idx < 0) return ENOENT;
-    if (rt->ftsFiles[idx].data && rt->ftsFiles[idx].size) {
-        IOFreeData(rt->ftsFiles[idx].data, rt->ftsFiles[idx].size);
-    }
-    rt->ftsTotalBytes -= rt->ftsFiles[idx].size;
-    memset(&rt->ftsFiles[idx], 0, sizeof(rt->ftsFiles[idx]));
-    return 0;
-}
-
-int fpHandleFtsDispatch(FpRuntime *rt) {
-    if (!rt->ftsBuf.va) return -1;
-    flushRange(rt->ftsBuf.va, kFpFtsBufAlloc);
-    const uint8_t *raw = static_cast<const uint8_t *>(rt->ftsBuf.va);
-    const uint32_t w0 = yudi_fp_get_le32(raw + 0);
-    const uint32_t w1 = yudi_fp_get_le32(raw + 4);
-    const uint32_t w2 = yudi_fp_get_le32(raw + 8);
-    const uint32_t w3 = yudi_fp_get_le32(raw + 12);
-    IOLog("[yudi-fp] GPFS/FTS 0x5000 request w0=0x%x w1=0x%x w2=0x%x w3=0x%x\n", w0, w1, w2, w3);
-    /* Diagnostic fail-closed until live SM8475 GPFS wire opcodes are confirmed on 400eef14. */
-    uint8_t *out = static_cast<uint8_t *>(rt->ftsBuf.va);
-    yudi_fp_put_le32(out + 4, static_cast<uint32_t>(-1));
-    flushRange(rt->ftsBuf.va, kFpFtsBufAlloc);
-    return -1;
+int fpHandleFsDispatch(FpRuntime *rt) {
+    if (!rt->fsBuf.va) return -1;
+    flushRange(rt->fsBuf.va, kFpFtsBufAlloc);
+    const int rc = yudi_fp_fs_dispatch(&rt->fts, static_cast<uint8_t *>(rt->fsBuf.va), kFpFtsBufAlloc);
+    flushRange(rt->fsBuf.va, kFpFtsBufAlloc);
+    return rc;
 }
 
 /* ---- QTEE SMCInvoke transport ---- */
@@ -710,12 +691,28 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
                     cb->args[cNib].b.size = sizeof(info);
                     cb->args[cNib + cNob + cNio].o = kFpRpmbMapId;
                     res = QTEE_MSG_OK;
-                } else if (memObj == kFpFtsMemId && rt->ftsBuf.pa && off <= rt->qseeOut.size &&
+                } else if (memObj == kFpGpfsMemId && rt->gpfsBuf.pa && off <= rt->qseeOut.size &&
                            sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
-                    qtee_mapping_info info{rt->ftsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
+                    qtee_mapping_info info{rt->gpfsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
                     memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
                     cb->args[cNib].b.size = sizeof(info);
-                    cb->args[cNib + cNob + cNio].o = kFpFtsMapId;
+                    cb->args[cNib + cNob + cNio].o = kFpGpfsMapId;
+                    res = QTEE_MSG_OK;
+                } else if (memObj == kFpFsMemId && rt->fsBuf.pa && off <= rt->qseeOut.size &&
+                           sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
+                    qtee_mapping_info info{rt->fsBuf.pa, kFpFtsBufAlloc, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpFsMapId;
+                    res = QTEE_MSG_OK;
+                } else if (memObj == kFpCmdMemId && rt->qseeCmd.pa && rt->qseeCmd.size &&
+                           off <= rt->qseeOut.size &&
+                           sizeof(qtee_mapping_info) <= sz && sz <= rt->qseeOut.size - off) {
+                    qtee_mapping_info info{rt->qseeCmd.pa, rt->qseeCmd.size, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(rt->qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpCmdMapId;
+                    rt->cmdMapCalls++;
                     res = QTEE_MSG_OK;
                 }
             }
@@ -728,9 +725,11 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
                 memcpy(&ms, static_cast<const uint8_t *>(rt->qseeOut.va) + off, 4);
             if (ms > 1000u) ms = 1000u;
             IOSleep(ms); res = QTEE_MSG_OK;
-        } else if (cb->cxt == kFpRpmbCboId || cb->cxt == kFpFtsCboId) {
+        } else if (cb->cxt == kFpRpmbCboId || cb->cxt == kFpGpfsCboId || cb->cxt == kFpFsCboId) {
             if (cbOp == QTEE_CBO_OP_REQUEST) {
-                const int drc = (cb->cxt == kFpRpmbCboId) ? fpHandleRpmbDispatch(rt) : fpHandleFtsDispatch(rt);
+                const int drc = (cb->cxt == kFpRpmbCboId) ? fpHandleRpmbDispatch(rt)
+                              : (cb->cxt == kFpGpfsCboId) ? fpHandleGpfileDispatch(rt)
+                                                          : fpHandleFsDispatch(rt);
                 for (unsigned i = 0; i < cNob; ++i) {
                     const uint32_t off = cb->args[cNib + i].b.offset, sz = cb->args[cNib + i].b.size;
                     if (off <= rt->qseeOut.size && sz <= rt->qseeOut.size - off && sz)
@@ -843,23 +842,40 @@ void fpRegisterListeners(FpRuntime *rt) {
         }
     }
 
-    /* GPFS/FTS listener (0x5000) */
-    if (!rt->ftsRegistered) {
-        if (rt->ftsBuf.va || allocDma(rt->ftsBuf, kFpFtsBufAlloc)) {
+    /* GPFILE listener (0x7000) */
+    if (!rt->gpfsRegistered) {
+        if (rt->gpfsBuf.va || allocDma(rt->gpfsBuf, kFpFtsBufAlloc)) {
             int32_t shmErr = 0;
-            if (!rt->shmEnabled || rt->ftsBuf.hasShm || registerShm(rt->ftsBuf, shmErr)) {
-                const uint32_t svc = YUDI_FP_FTS_SERVICE_ID;
+            if (!rt->shmEnabled || rt->gpfsBuf.hasShm || registerShm(rt->gpfsBuf, shmErr)) {
+                const uint32_t svc = YUDI_FP_GPFILE_SERVICE_ID;
                 const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
-                const uint32_t io[2] = {kFpFtsCboId, kFpFtsMemId};
+                const uint32_t io[2] = {kFpGpfsCboId, kFpGpfsMemId};
                 if (qseeInvoke(rt, rt->regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
                                io, 2, nullptr, 0) == 0) {
-                    rt->ftsRegistered = true;
-                    IOLog("[yudi-fp] GPFS/FTS listener (0x5000) registered\n");
+                    rt->gpfsRegistered = true;
+                    IOLog("[yudi-fp] GPFILE listener (0x7000) registered\n");
                 }
             }
         }
     }
-    if (rt->rpmbRegistered || rt->ftsRegistered) {
+
+    /* FILE_SERVICE listener (0x000A) */
+    if (!rt->fsRegistered) {
+        if (rt->fsBuf.va || allocDma(rt->fsBuf, kFpFtsBufAlloc)) {
+            int32_t shmErr = 0;
+            if (!rt->shmEnabled || rt->fsBuf.hasShm || registerShm(rt->fsBuf, shmErr)) {
+                const uint32_t svc = YUDI_FP_FILE_SERVICE_ID;
+                const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
+                const uint32_t io[2] = {kFpFsCboId, kFpFsMemId};
+                if (qseeInvoke(rt, rt->regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
+                               io, 2, nullptr, 0) == 0) {
+                    rt->fsRegistered = true;
+                    IOLog("[yudi-fp] FILE_SERVICE listener (0x000A) registered\n");
+                }
+            }
+        }
+    }
+    if (rt->rpmbRegistered || rt->gpfsRegistered || rt->fsRegistered) {
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (lock) IOLockLock(lock);
         gFp.state.qsee_stage = YudiFpQseeListeners;
@@ -886,18 +902,18 @@ int sendTaCmdLocked(FpRuntime *rt, uint32_t targetId, uint32_t cmdId, uint32_t t
     flushRange(rt->qseeCmd.va, regLen);
 
     const uint32_t is64 = 1u;
-    const uint8_t empty = 0;
+    const uint32_t embOff = 0u;
     const qtee_buf_desc cib[4] = {
         {req, nullptr, sizeof req},
         {rspIn, nullptr, sizeof rspIn},
-        {&empty, nullptr, 0},
+        {&embOff, nullptr, sizeof embOff},
         {&is64, nullptr, sizeof is64},
     };
     const qtee_buf_desc cob[2] = {
         {nullptr, reqOut, sizeof reqOut},
         {nullptr, rspOut, sizeof rspOut},
     };
-    const uint32_t cio[4] = {QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
+    const uint32_t cio[4] = {kFpCmdMemId, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
     uint32_t cobSizes[2] = {0, 0};
     const int rc = qseeInvoke(rt, rt->appController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
                               cio, 4, nullptr, 0);
@@ -974,6 +990,139 @@ bool fpObtainClientEnv(FpRuntime *rt) {
     return false;
 }
 
+int fpLoadGfyudiFromBuf(FpRuntime *rt, const uint8_t *fwBuf, uint64_t fwSize, uint32_t &taObjOut) {
+    taObjOut = 0u;
+    if (!rt || !rt->appLoader || !fwBuf || !fwSize || fwSize > YUDI_GF_TA_MAX_FW_BYTES) return -22;
+    /* Transient 6.25 MiB LOAD_BUF DMA: RAII ScopedDma guarantees immediate SHM_DELETE + free
+     * on BOTH success and every error path! */
+    ScopedDma loadIn;
+    loadIn.shmFlag = &rt->shmEnabled;
+    if (!allocDma(loadIn.buf, YUDI_GF_QSEE_LOAD_DMA_BYTES)) {
+        setQseeStageLocked(-5, -12, true);
+        return -12;
+    }
+    if (rt->shmEnabled) {
+        int32_t shmErr = 0;
+        if (!registerShm(loadIn.buf, shmErr)) {
+            setQseeStageLocked(-5, shmErr, true);
+            return -12;
+        }
+    }
+    static const char kAppName[7] = "gfyudi";
+    uint8_t distName[256];
+    memset(distName, 0, sizeof distName);
+    const qtee_buf_desc ib6[2] = {
+        {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+        {kAppName, nullptr, sizeof(kAppName) - 1u},
+    };
+    const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
+    uint32_t obLen = 0u;
+    uint32_t taObj = 0u;
+    int loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
+                                  ib6, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
+    if (loadRc == -3 && gFp.state.qsee_res == YUDI_FP_LOADER_ERR_ALREADY_LOADED) {
+        const qtee_buf_desc nameIb6 = {kAppName, nullptr, sizeof(kAppName) - 1u};
+        loadRc = qseeInvoke(rt, rt->appLoader, YUDI_FP_LOADER_OP_LOOKUP_TA,
+                            &nameIb6, 1, nullptr, 0, nullptr, nullptr, 0, &taObj, 1);
+    } else if (loadRc == -3) {
+        memset(distName, 0, sizeof distName);
+        const qtee_buf_desc ib7[2] = {
+            {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+            {kAppName, nullptr, sizeof(kAppName)},
+        };
+        obLen = 0u;
+        taObj = 0u;
+        loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
+                                  ib7, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
+    }
+    taObjOut = taObj;
+    return loadRc;
+}
+
+void fpReleaseTaObj(FpRuntime *rt, uint32_t &taObj) {
+    if (rt && taObj != 0u) {
+        (void)qseeInvoke(rt, taObj, QTEE_OP_RELEASE, nullptr, 0, nullptr, 0, nullptr,
+                         nullptr, 0, nullptr, 0);
+        taObj = 0u;
+    }
+}
+
+/* Failure-only read-only dumper for SM8475 TZ diagnostic log ring (tz-log@146AA720).
+ * Must be called with gFp.cmdLock UNLOCKED. Zero static globals. */
+void fpDumpTzLogOnFailure() {
+    if (!yudi_fp_tz_log_span_valid(YUDI_FP_TZ_LOG_MAP_BASE_16K, YUDI_FP_TZ_LOG_MAP_BYTES_16K,
+                                   YUDI_FP_TZ_LOG_PA, YUDI_FP_TZ_LOG_BYTES)) {
+        return;
+    }
+    constexpr size_t kScratchBytes = static_cast<size_t>(YUDI_FP_TZ_LOG_BYTES) + YUDI_FP_TZ_LOG_TAIL_MAX;
+    uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kScratchBytes));
+    if (!scratch) return;
+    memset(scratch, 0, kScratchBytes);
+    uint8_t *raw = scratch;
+    char *tailBuf = reinterpret_cast<char *>(scratch + YUDI_FP_TZ_LOG_BYTES);
+
+    IODeviceMemory *mem = IODeviceMemory::withRange(YUDI_FP_TZ_LOG_MAP_BASE_16K, YUDI_FP_TZ_LOG_MAP_BYTES_16K);
+    if (!mem) {
+        IOFreeData(scratch, kScratchBytes);
+        return;
+    }
+    IOMemoryMap *map = mem->map(static_cast<IOOptionBits>(kIOMapAnywhere) |
+                                static_cast<IOOptionBits>(kIOMapInhibitCache) |
+                                static_cast<IOOptionBits>(kIOMapReadOnly));
+    mem->release();
+    if (!map) {
+        IOFreeData(scratch, kScratchBytes);
+        return;
+    }
+    const uintptr_t va = static_cast<uintptr_t>(map->getVirtualAddress());
+    const IOByteCount mapLen = map->getLength();
+    if (!va || mapLen < static_cast<IOByteCount>(YUDI_FP_TZ_LOG_MAP_OFF) + YUDI_FP_TZ_LOG_BYTES) {
+        map->release();
+        IOFreeData(scratch, kScratchBytes);
+        return;
+    }
+    /* Byte-wise volatile copy is safe on Device-nGnRnE MMIO (no unaligned vector loads). */
+    volatile const uint8_t *src = reinterpret_cast<volatile const uint8_t *>(va + YUDI_FP_TZ_LOG_MAP_OFF);
+    for (uint32_t i = 0u; i < YUDI_FP_TZ_LOG_BYTES; ++i) {
+        raw[i] = src[i];
+    }
+    map->release();
+
+    const uint32_t magic = yudi_fp_get_le32(raw + 0x00u);
+    const uint32_t ver = yudi_fp_get_le32(raw + 0x04u);
+    const uint32_t ringOff = yudi_fp_get_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_OFF);
+    const uint32_t ringLen = yudi_fp_get_le32(raw + YUDI_FP_TZ_DIAG_OFF_RING_LEN);
+    uint32_t wrap = 0u, off = 0u;
+    if (ver >= YUDI_FP_TZ_DIAG_VER_V9_2 && ringOff >= 0x30u && ringOff <= YUDI_FP_TZ_LOG_BYTES) {
+        wrap = yudi_fp_get_le32(raw + ringOff - 8u);
+        off = yudi_fp_get_le32(raw + ringOff - 4u);
+    } else if (ver < YUDI_FP_TZ_DIAG_VER_V9_2 && ringOff >= 0x2cu && ringOff <= YUDI_FP_TZ_LOG_BYTES) {
+        off = yudi_fp_get_le16(raw + ringOff - 4u);
+        wrap = yudi_fp_get_le16(raw + ringOff - 2u);
+    }
+    IOLog("[yudi-fp] tz-log hdr magic=0x%x ver=0x%x ring_off=0x%x ring_len=0x%x wrap=%u off=%u\n",
+          magic, ver, ringOff, ringLen, wrap, off);
+
+    const size_t tailLen = yudi_fp_extract_tz_log_tail(raw, YUDI_FP_TZ_LOG_BYTES, tailBuf, YUDI_FP_TZ_LOG_TAIL_MAX);
+    if (tailLen > 0u) {
+        unsigned lines = 0u;
+        char *p = tailBuf + yudi_fp_tz_log_tail_last_lines(tailBuf, tailLen, 12u);
+        while (*p && lines < 12u) {
+            char *nl = p;
+            while (*nl && *nl != '\n') ++nl;
+            const char saved = *nl;
+            *nl = '\0';
+            if (*p) {
+                IOLog("[yudi-fp] tz-log: %s\n", p);
+                lines++;
+            }
+            if (!saved) break;
+            p = nl + 1;
+        }
+    }
+    IOFreeData(scratch, kScratchBytes);
+}
+
 void probeQseeChannel(FpRuntime *rt) {
     if (!allocDma(rt->qseeIn, kFpQseeInBytes) || !allocDma(rt->qseeOut, kFpQseeOutBytes)) {
         setQseeStageLocked(-1, -12, true); return;
@@ -1027,12 +1176,13 @@ void probeQseeChannel(FpRuntime *rt) {
         setQseeStageLocked(YudiFpQseeFwMissing, openRc ? -openRc : -22, true);
         return;
     }
-    uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
-    if (!fwBuf) { sheng_fw_close(file); setQseeStageLocked(-4, -12, true); return; }
-    const int readRc = sheng_fw_read(file, 0, fwBuf, static_cast<size_t>(fwSize));
+    ScopedIoData fwBuf;
+    fwBuf.ptr = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
+    if (!fwBuf.ptr) { sheng_fw_close(file); setQseeStageLocked(-4, -12, true); return; }
+    fwBuf.size = static_cast<size_t>(fwSize);
+    const int readRc = sheng_fw_read(file, 0, fwBuf.ptr, fwBuf.size);
     sheng_fw_close(file);
     if (readRc != 0) {
-        IOFreeData(fwBuf, static_cast<size_t>(fwSize));
         setQseeStageLocked(-4, -readRc, true); return;
     }
     IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
@@ -1040,55 +1190,9 @@ void probeQseeChannel(FpRuntime *rt) {
     gFp.state.qsee_fw_bytes = static_cast<uint32_t>(fwSize);
     if (lock) IOLockUnlock(lock);
 
-    /* Transient 6.25 MiB LOAD_BUF DMA: RAII ScopedDma guarantees immediate SHM_DELETE + free
-     * on BOTH success and every error path! */
-    uint32_t taObj = 0;
-    int loadRc = -1;
-    {
-        ScopedDma loadIn;
-        loadIn.shmFlag = &rt->shmEnabled;
-        if (!allocDma(loadIn.buf, YUDI_GF_QSEE_LOAD_DMA_BYTES)) {
-            IOFreeData(fwBuf, static_cast<size_t>(fwSize));
-            setQseeStageLocked(-5, -12, true);
-            return;
-        }
-        if (rt->shmEnabled) {
-            int32_t shmErr = 0;
-            if (!registerShm(loadIn.buf, shmErr)) {
-                IOFreeData(fwBuf, static_cast<size_t>(fwSize));
-                setQseeStageLocked(-5, shmErr, true);
-                return;
-            }
-        }
-        static const char kAppName[7] = "gfyudi";
-        uint8_t distName[256];
-        memset(distName, 0, sizeof distName);
-        const qtee_buf_desc ib6[2] = {
-            {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
-            {kAppName, nullptr, sizeof(kAppName) - 1u},
-        };
-        const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
-        uint32_t obLen = 0;
-        loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
-                                  ib6, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
-        if (loadRc == -3 && gFp.state.qsee_res == YUDI_FP_LOADER_ERR_ALREADY_LOADED) {
-            const qtee_buf_desc nameIb6 = {kAppName, nullptr, sizeof(kAppName) - 1u};
-            loadRc = qseeInvoke(rt, rt->appLoader, YUDI_FP_LOADER_OP_LOOKUP_TA,
-                                &nameIb6, 1, nullptr, 0, nullptr, nullptr, 0, &taObj, 1);
-        } else if (loadRc == -3) {
-            memset(distName, 0, sizeof distName);
-            const qtee_buf_desc ib7[2] = {
-                {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
-                {kAppName, nullptr, sizeof(kAppName)},
-            };
-            obLen = 0;
-            taObj = 0;
-            loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
-                                      ib7, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
-        }
-    } /* loadIn SHM_DELETE + release happens unconditionally right here */
-    IOFreeData(fwBuf, static_cast<size_t>(fwSize));
-    if (loadRc == 0 && taObj != 0) {
+    uint32_t taObj = 0u;
+    const int loadRc = fpLoadGfyudiFromBuf(rt, fwBuf.ptr, fwSize, taObj);
+    if (loadRc == 0 && taObj != 0u) {
         if (lock) IOLockLock(lock);
         rt->appController = taObj;
         gFp.state.qsee_ta_obj = taObj;
@@ -1133,21 +1237,8 @@ void probeQseeChannel(FpRuntime *rt) {
 
     if (lock) IOLockLock(lock);
     gFp.state.cmd_buf_bytes = rt->qseeCmd.size;
-    /* 1. GF_CMD_GET_DEV_INFO (1089, 5504 B) */
-    memset(rt->qseeCmd.va, 0, YUDI_GF_LEN_GET_DEV_INFO);
-    int32_t verStatus = -1;
-    const int verInvokeRc = sendTaCmdLocked(rt, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_GET_DEV_INFO, 0,
-                                            YUDI_GF_LEN_GET_DEV_INFO, verStatus);
-    if (verInvokeRc == 0) {
-        gFp.state.ta_ver_rc = verStatus;
-        if (verStatus == 0) {
-            yudi_gf_extract_dev_info_ver(static_cast<const uint8_t *>(rt->qseeCmd.va),
-                                         YUDI_GF_LEN_GET_DEV_INFO,
-                                         gFp.state.ta_ver, sizeof(gFp.state.ta_ver));
-            gFp.state.qsee_stage = YudiFpQseeCmdReady;
-        }
-    }
-    /* 2. GF_CMD_DETECT_SENSOR (1000, 544 B) with one GPIO 41 reset retry on non-zero or reset_flag */
+
+    /* 1. GF_CMD_DETECT_SENSOR (1000, 544 B) FIRST (with one GPIO 41 reset retry on non-zero/reset_flag). */
     uint32_t detLen = yudi_gf_pack_detect_sensor(static_cast<uint8_t *>(rt->qseeCmd.va),
                                                  rt->qseeCmd.size, 0u);
     int32_t detStatus = -1;
@@ -1169,6 +1260,13 @@ void probeQseeChannel(FpRuntime *rt) {
         detInvokeRc = detLen ? sendTaCmdLocked(rt, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_DETECT_SENSOR, 0,
                                                detLen, detStatus) : -22;
     }
+    uint32_t cmdNz = 0u;
+    if (detLen) {
+        const auto *cmdBytes = static_cast<const uint8_t *>(rt->qseeCmd.va);
+        for (uint32_t i = 0u; i < detLen; ++i) {
+            if (cmdBytes[i] != 0u) cmdNz++;
+        }
+    }
     int32_t detHdrRc = -1;
     uint32_t detRstFlag = 0u, detChip = 0u, detMaxF = 0u, detHat = 0u, detSp = 0u;
     if (detInvokeRc == 0) {
@@ -1185,15 +1283,276 @@ void probeQseeChannel(FpRuntime *rt) {
             gFp.state.ta_ready = 1u;
         }
     }
+
+    /* 2. Optional GF_CMD_GET_DEV_INFO (1089, 5504 B) SECOND, only if DETECT_SENSOR succeeded.
+     * On QTEE_ERR_DEFUNCT (-90), release dead TA, reload from fwBuf, and re-verify DETECT_SENSOR. */
+    int verInvokeRc = -1;
+    int32_t verStatus = -1;
+    uint32_t reloads = 0u;
+    if (gFp.state.ta_ready == 1u) {
+        memset(rt->qseeCmd.va, 0, YUDI_GF_LEN_GET_DEV_INFO);
+        verInvokeRc = sendTaCmdLocked(rt, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_GET_DEV_INFO, 0,
+                                      YUDI_GF_LEN_GET_DEV_INFO, verStatus);
+        if (verInvokeRc == 0) {
+            gFp.state.ta_ver_rc = verStatus;
+            if (verStatus == 0) {
+                yudi_gf_extract_dev_info_ver(static_cast<const uint8_t *>(rt->qseeCmd.va),
+                                             YUDI_GF_LEN_GET_DEV_INFO,
+                                             gFp.state.ta_ver, sizeof(gFp.state.ta_ver));
+            }
+        } else if (verInvokeRc == -3 && gFp.state.qsee_res == YUDI_FP_QTEE_ERR_DEFUNCT) {
+            uint32_t deadTa = rt->appController;
+            rt->appController = 0u;
+            gFp.state.qsee_ta_obj = 0u;
+            gFp.state.ta_ready = 0u;
+            gFp.state.ta_sensor_rc = -1;
+            gFp.state.qsee_stage = YudiFpQseeTaLoaded;
+            if (lock) IOLockUnlock(lock);
+
+            fpReleaseTaObj(rt, deadTa);
+            uint32_t newTa = 0u;
+            const int reloadRc = fpLoadGfyudiFromBuf(rt, fwBuf.ptr, fwSize, newTa);
+            reloads++;
+
+            if (lock) IOLockLock(lock);
+            if (reloadRc == 0 && newTa != 0u) {
+                rt->appController = newTa;
+                gFp.state.qsee_ta_obj = newTa;
+                gFp.state.qsee_err = 0;
+                gFp.state.qsee_res = 0;
+                detLen = yudi_gf_pack_detect_sensor(static_cast<uint8_t *>(rt->qseeCmd.va),
+                                                    rt->qseeCmd.size, 0u);
+                int32_t reDetStatus = -1;
+                const int reDetRc = detLen ? sendTaCmdLocked(rt, YUDI_GF_TARGET_MAIN,
+                                                             YUDI_GF_CMD_DETECT_SENSOR, 0,
+                                                             detLen, reDetStatus) : -22;
+                detInvokeRc = reDetRc;
+                gFp.state.ta_sensor_rc = (reDetRc == 0) ? reDetStatus : -1;
+                if (reDetRc == 0 && reDetStatus == 0) {
+                    gFp.state.qsee_stage = YudiFpQseeSensorInit;
+                    gFp.state.ta_ready = 1u;
+                }
+            } else {
+                gFp.state.qsee_stage = -5;
+                gFp.state.ta_sensor_rc = -1;
+                detInvokeRc = reloadRc ? reloadRc : -5;
+            }
+        }
+    }
+
     const int32_t logVerRc = gFp.state.ta_ver_rc;
     const int32_t logDetRc = gFp.state.ta_sensor_rc;
     const uint32_t logReady = gFp.state.ta_ready;
+    const uint32_t logMaps = rt->cmdMapCalls;
     char logVer[48];
     strlcpy(logVer, gFp.state.ta_ver[0] ? gFp.state.ta_ver : "none", sizeof logVer);
     if (lock) IOLockUnlock(lock);
-    IOLog("[yudi-fp] QTEE gfyudi init ver_irc=%d ver_rc=%d ver=%s det_irc=%d det_rc=%d hdr=%d rst=%u chip=%u maxf=%u hat=%u sp=%u ta_ready=%u\n",
-          verInvokeRc, logVerRc, logVer, detInvokeRc, logDetRc, detHdrRc,
-          detRstFlag, detChip, detMaxF, detHat, detSp, logReady);
+    fwBuf.reset();
+
+    IOLog("[yudi-fp] QTEE gfyudi init det_irc=%d det_rc=%d hdr=%d rst=%u chip=%u maxf=%u hat=%u sp=%u cmd_nz=%u ver_irc=%d ver_rc=%d ver=%s reloads=%u ta_ready=%u maps=%u\n",
+          detInvokeRc, logDetRc, detHdrRc, detRstFlag, detChip, detMaxF, detHat, detSp,
+          cmdNz, verInvokeRc, logVerRc, logVer, reloads, logReady, logMaps);
+    if (!logReady) fpDumpTzLogOnFailure();
+}
+
+/* ---- 26C5035r com.apple.driver.AppleCredentialManager BIOMETRY_MATCHED injection ---- */
+constexpr uint64_t kAcmContextCreateWithExternalFormOff = 0x7b340;
+constexpr uint64_t kAcmContextDeleteOff = 0x7b420;
+constexpr uint64_t kAcmCredentialCreateOff = 0x7bc68;
+constexpr uint64_t kAcmCredentialDeleteOff = 0x7bd20;
+constexpr uint64_t kAcmCredentialSetPropertyOff = 0x74680;
+constexpr uint64_t kAcmLibCallAddCredentialWithScopeOff = 0x73110;
+constexpr uint64_t kAcmProcessRawCommandOff = 0xd280;
+constexpr uint64_t kAcmEnvSetVariableOff = 0x374f0;
+
+uint64_t yudi_fp_call4(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     : "r"(x16)
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+uint64_t yudi_fp_call5(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
+                     : "r"(x16)
+                     : "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+typedef int (*YudiFpAcmTransport)(void *transportCtx, uint8_t opcode, void *reserved,
+                                  const void *inData, size_t inLen, void *outData, size_t *ioOutLen);
+
+int yudi_fp_acm_transport(void *transportCtx, uint8_t opcode, void *reserved,
+                          const void *inData, size_t inLen, void *outData, size_t *ioOutLen) {
+    (void)reserved;
+    auto *api = static_cast<const FpAcmApi *>(transportCtx);
+    if (!api || !api->processRawCommand) return -1;
+    if (inLen > 4096u) return -3;
+    const size_t total = 8u + inLen;
+    uint8_t *cmd = static_cast<uint8_t *>(IOMallocData(total));
+    if (!cmd) return -5;
+    const uint32_t magic = 0x53435244u;
+    memcpy(cmd, &magic, 4u);
+    cmd[4] = opcode;
+    cmd[5] = 0u;
+    cmd[6] = 0u;
+    cmd[7] = 0x02u;
+    if (inData && inLen > 0u) memcpy(cmd + 8u, inData, inLen);
+    uint32_t outLen32 = ioOutLen ? static_cast<uint32_t>(*ioOutLen) : 0u;
+    const int rc = static_cast<int>(yudi_fp_call5(api->processRawCommand,
+                                                  reinterpret_cast<uintptr_t>(cmd), total,
+                                                  reinterpret_cast<uintptr_t>(outData),
+                                                  reinterpret_cast<uintptr_t>(&outLen32),
+                                                  0xFFFFFFFFFFFFFFFFull));
+    if (ioOutLen) *ioOutLen = outLen32;
+    IOFreeData(cmd, total);
+    return rc;
+}
+
+uint64_t yudi_fp_acm_transport_bits(void) {
+#if __has_feature(ptrauth_calls)
+    void *transport = ptrauth_strip(reinterpret_cast<void *>(&yudi_fp_acm_transport),
+                                    ptrauth_key_function_pointer);
+    transport = ptrauth_sign_unauthenticated(transport, ptrauth_key_function_pointer, 0xc82);
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#else
+    YudiFpAcmTransport transport = &yudi_fp_acm_transport;
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#endif
+}
+
+bool yudi_fp_resolve_acm_api(FpRuntime *rt) {
+    if (!rt) return false;
+    if (__atomic_load_n(&rt->acmApiReady, __ATOMIC_ACQUIRE) != 0u) return true;
+    OSKextLoadedKextSummaryHeader *summaries = gLoadedKextSummaries;
+    if (!summaries) {
+        IOLog("[yudi-fp] ACM kext summaries unavailable\n");
+        return false;
+    }
+    uintptr_t textExec = 0;
+    size_t textExecSize = 0;
+    for (uint32_t i = 0; i < summaries->numSummaries; ++i) {
+        OSKextLoadedKextSummary *summary = &summaries->summaries[i];
+        if (strncmp(summary->name, "com.apple.driver.AppleCredentialManager", sizeof(summary->name)) == 0) {
+            textExec = static_cast<uintptr_t>(summary->text_exec_address);
+            textExecSize = static_cast<size_t>(summary->text_exec_size);
+            break;
+        }
+    }
+    if (!textExec) {
+        IOLog("[yudi-fp] AppleCredentialManager kext not found\n");
+        return false;
+    }
+    struct Entry { uintptr_t *slot; uint64_t offset; };
+    FpAcmApi api{};
+    const Entry entries[] = {
+        {&api.contextCreateWithExternalForm, kAcmContextCreateWithExternalFormOff},
+        {&api.contextDelete, kAcmContextDeleteOff},
+        {&api.contextAddCredentialWithScope, kAcmLibCallAddCredentialWithScopeOff},
+        {&api.credentialCreate, kAcmCredentialCreateOff},
+        {&api.credentialDelete, kAcmCredentialDeleteOff},
+        {&api.credentialSetProperty, kAcmCredentialSetPropertyOff},
+        {&api.processRawCommand, kAcmProcessRawCommandOff},
+        {&api.envSetVariable, kAcmEnvSetVariableOff},
+    };
+    for (const Entry &entry : entries) {
+        if (entry.offset >= textExecSize) {
+            IOLog("[yudi-fp] ACM symbol offset 0x%llx outside kext\n", entry.offset);
+            return false;
+        }
+        const uintptr_t addr = textExec + static_cast<uintptr_t>(entry.offset);
+        if (*reinterpret_cast<volatile uint32_t *>(addr) != 0xd503245fu) {
+            IOLog("[yudi-fp] ACM symbol offset 0x%llx failed bti c check at %p\n",
+                  entry.offset, reinterpret_cast<void *>(addr));
+            return false;
+        }
+        *entry.slot = addr;
+    }
+    IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockLock(lock);
+    if (__atomic_load_n(&rt->acmApiReady, __ATOMIC_RELAXED) == 0u) {
+        rt->acmApi = api;
+        __atomic_store_n(&rt->acmApiReady, 1u, __ATOMIC_RELEASE);
+    }
+    if (lock) IOLockUnlock(lock);
+    return true;
+}
+
+int yudi_fp_acm_add_match(FpRuntime *rt, const FpAcmWireReq *in) {
+    if (!rt || !in || in->acm_context_len == 0u || in->acm_context_len > sizeof(in->acm_context))
+        return EINVAL;
+    if (!yudi_fp_resolve_acm_api(rt)) return ENOTSUP;
+    const FpAcmApi &api = rt->acmApi;
+    void *ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(
+        yudi_fp_call4(api.contextCreateWithExternalForm,
+                      reinterpret_cast<uintptr_t>(in->acm_context), in->acm_context_len, 0, 0)));
+    if (!ctx) {
+        IOLog("[yudi-fp] ACM context external form rejected len=%u\n", in->acm_context_len);
+        return EINVAL;
+    }
+    void *cred = nullptr;
+    int rc = static_cast<int>(yudi_fp_call4(api.credentialCreate,
+                                            YUDI_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED,
+                                            reinterpret_cast<uintptr_t>(&cred), 0, 0));
+    if (rc != 0 || !cred) {
+        if (cred) (void)yudi_fp_call4(api.credentialDelete, reinterpret_cast<uintptr_t>(cred), 0, 0, 0);
+        (void)yudi_fp_call4(api.contextDelete, reinterpret_cast<uintptr_t>(ctx), false, 0, 0);
+        return rc ? rc : ENOMEM;
+    }
+    uint32_t bioFlags = YUDI_FP_ACM_BIO_FLAG_TOUCHID;
+    uint32_t uid = in->user_id;
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_FLAGS, reinterpret_cast<uintptr_t>(&bioFlags), sizeof(bioFlags)));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_IDENTITY_UUID, reinterpret_cast<uintptr_t>(in->identity_uuid), 16u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_CATACOMB_UUID, reinterpret_cast<uintptr_t>(in->catacomb_uuid), 16u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_DB_HASH, reinterpret_cast<uintptr_t>(in->db_hash), 32u));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_BIO_USER_ID, reinterpret_cast<uintptr_t>(&uid), sizeof(uid)));
+    if (rc == 0) rc = static_cast<int>(yudi_fp_call4(api.credentialSetProperty, reinterpret_cast<uintptr_t>(cred),
+                                                     YUDI_FP_ACM_PROP_KEYBAG_UUID, reinterpret_cast<uintptr_t>(in->keybag_uuid), 16u));
+    if (rc == 0) {
+        uint8_t biometryMask = 1u;
+        const int envRc = static_cast<int>(yudi_fp_call4(api.envSetVariable, 0x10000000000ull, 6u,
+                                                         reinterpret_cast<uintptr_t>(&biometryMask), sizeof(biometryMask)));
+        if (envRc != 0) IOLog("[yudi-fp] ACM biometry availability set failed rc=%d\n", envRc);
+    }
+    if (rc == 0) {
+        rc = static_cast<int>(yudi_fp_call5(api.contextAddCredentialWithScope,
+                                            yudi_fp_acm_transport_bits(),
+                                            reinterpret_cast<uintptr_t>(&rt->acmApi),
+                                            reinterpret_cast<uintptr_t>(ctx),
+                                            reinterpret_cast<uintptr_t>(cred),
+                                            YUDI_FP_ACM_SCOPE_CONTEXT));
+    }
+    (void)yudi_fp_call4(api.credentialDelete, reinterpret_cast<uintptr_t>(cred), 0, 0, 0);
+    (void)yudi_fp_call4(api.contextDelete, reinterpret_cast<uintptr_t>(ctx), false, 0, 0);
+    if (rc != 0) {
+        IOLog("[yudi-fp] ACM biometry credential add failed rc=%d uid=%u len=%u\n",
+              rc, uid, in->acm_context_len);
+    }
+    return rc;
 }
 
 errno_t fpCtlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {
@@ -1234,10 +1593,10 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
             return ENXIO;
         }
         for (unsigned i = 0; i < YUDI_FP_FTS_MAX_FILES; ++i) {
-            if (rt->ftsFiles[i].used && rsp->count < YUDI_FP_FTS_MAX_FILES) {
-                rsp->entries[rsp->count].size = rt->ftsFiles[i].size;
-                rsp->entries[rsp->count].dirty = rt->ftsFiles[i].dirty;
-                strlcpy(rsp->entries[rsp->count].name, rt->ftsFiles[i].name,
+            if (rt->fts.slots[i].used && rsp->count < YUDI_FP_FTS_MAX_FILES) {
+                rsp->entries[rsp->count].size = rt->fts.slots[i].size;
+                rsp->entries[rsp->count].dirty = rt->fts.slots[i].dirty;
+                strlcpy(rsp->entries[rsp->count].name, rt->fts.slots[i].name,
                         sizeof(rsp->entries[rsp->count].name));
                 rsp->count++;
             }
@@ -1254,25 +1613,33 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
         IOLockLock(lock);
         FpRuntime *rt = gFp.rt;
         if (!rt) { IOLockUnlock(lock); return ENXIO; }
-        const uint32_t idx = rt->ftsSelectedIdx;
-        if (idx >= YUDI_FP_FTS_MAX_FILES || !rt->ftsFiles[idx].used) {
+        const uint32_t idx = rt->fts.selected_idx;
+        if (idx >= YUDI_FP_FTS_MAX_FILES || !rt->fts.slots[idx].used) {
             IOLockUnlock(lock);
             return ENOENT;
         }
-        const uint32_t sz = rt->ftsFiles[idx].size;
+        YudiFpFtsSlot *slot = &rt->fts.slots[idx];
+        const uint32_t off = rt->fts.selected_off;
+        if (off > slot->size) {
+            IOLockUnlock(lock);
+            return EINVAL;
+        }
+        const uint32_t rem = slot->size - off;
+        const uint32_t chunk = (rem > YUDI_FP_FTS_SYNC_CHUNK_BYTES) ? YUDI_FP_FTS_SYNC_CHUNK_BYTES : rem;
         if (!data) {
-            *len = sz;
+            *len = chunk;
             IOLockUnlock(lock);
             return 0;
         }
-        if (*len < sz) {
+        if (*len < chunk) {
             IOLockUnlock(lock);
             return EMSGSIZE;
         }
-        if (sz && rt->ftsFiles[idx].data) memcpy(data, rt->ftsFiles[idx].data, sz);
-        rt->ftsFiles[idx].dirty = 0u;
+        if (chunk > 0u && slot->data) memcpy(data, slot->data + off, chunk);
+        rt->fts.selected_off = off + chunk;
+        if (off + chunk == slot->size) slot->dirty = 0u;
         IOLockUnlock(lock);
-        *len = sz;
+        *len = chunk;
         return 0;
     }
     if (opt != YUDI_FP_CTL_GET_STATUS) return ENOPROTOOPT;
@@ -1369,18 +1736,29 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (!rt) { IOLockUnlock(lock); return ENXIO; }
         errno_t rc = EINVAL;
         if (hdr.op == YUDI_FP_FTS_OP_PUT) {
-            if (hdr.data_len <= YUDI_FP_FTS_MAX_FILE_BYTES &&
+            if (hdr.data_len <= YUDI_FP_FTS_SYNC_CHUNK_BYTES &&
                 len - sizeof(YudiFpFtsSyncHdr) == hdr.data_len) {
-                rc = ftsPutLocked(rt, hdr.name,
-                                  static_cast<const uint8_t *>(data) + sizeof(YudiFpFtsSyncHdr),
-                                  hdr.data_len, 0u);
+                const uint8_t *payload = hdr.data_len
+                    ? (static_cast<const uint8_t *>(data) + sizeof(YudiFpFtsSyncHdr))
+                    : nullptr;
+                rc = yudi_fp_fts_write_at(&rt->fts, hdr.name, hdr.index, payload, hdr.data_len,
+                                          hdr.index == 0u ? 1 : 0, 0u);
             }
         } else if (hdr.op == YUDI_FP_FTS_OP_REMOVE) {
-            rc = ftsRemoveLocked(rt, hdr.name);
+            rc = yudi_fp_fts_remove(&rt->fts, hdr.name);
         } else if (hdr.op == YUDI_FP_FTS_OP_GET) {
-            int idx = ftsFindSlot(rt, hdr.name);
-            if (idx >= 0) { rt->ftsSelectedIdx = static_cast<uint32_t>(idx); rc = 0; }
-            else rc = ENOENT;
+            const int idx = yudi_fp_fts_find(&rt->fts, hdr.name);
+            if (idx >= 0) {
+                if (hdr.index <= rt->fts.slots[idx].size) {
+                    rt->fts.selected_idx = static_cast<uint32_t>(idx);
+                    rt->fts.selected_off = hdr.index;
+                    rc = 0;
+                } else {
+                    rc = EINVAL;
+                }
+            } else {
+                rc = ENOENT;
+            }
         }
         IOLockUnlock(lock);
         return rc;
@@ -1389,13 +1767,21 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (!lock) return ENXIO;
         IOLockLock(lock);
-        if (!gFp.rt || !gFp.state.ta_ready) {
-            IOLockUnlock(lock);
-            return ENODEV;
-        }
-        gFp.rt->bioUnlocked = 1u;
-        gFp.rt->bioUnlockedMs = nowMs();
+        const bool ready = (gFp.rt != nullptr && gFp.state.ta_ready != 0u);
         IOLockUnlock(lock);
+        if (!ready) return ENODEV;
+        /* Call AKS BioUnlock outside gFp.cmdLock (prevents lock inversion). */
+        if (!&native_aks_bio_unlocked) return ENOTSUP;
+        if (native_aks_bio_unlocked() != 0) return EPERM;
+        IOLockLock(lock);
+        if (gFp.rt) {
+            gFp.rt->bioUnlocked = 1u;
+            gFp.rt->bioUnlockedMs = nowMs();
+        }
+        IOLockUnlock(lock);
+        if (&yudi_aks_screen_locked) {
+            __atomic_store_n(&yudi_aks_screen_locked, 0u, __ATOMIC_RELEASE);
+        }
         return 0;
     }
     if (opt == YUDI_FP_CTL_ACM_MATCH) {
@@ -1406,16 +1792,26 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
         if (!lock) return ENXIO;
         IOLockLock(lock);
-        if (!gFp.rt || !gFp.state.ta_ready) {
+        FpRuntime *rt = gFp.rt;
+        if (!rt || !gFp.state.ta_ready) {
             IOLockUnlock(lock);
             return ENODEV;
         }
-        gFp.rt->acm.valid = 1u;
-        gFp.rt->acm.user_id = req.user_id;
-        gFp.rt->acm.timestamp_ms = nowMs();
-        gFp.rt->acm.acm_context_len = req.acm_context_len;
-        memcpy(gFp.rt->acm.acm_context, req.acm_context, req.acm_context_len);
+        rt->acm.valid = 1u;
+        rt->acm.user_id = req.user_id;
+        rt->acm.timestamp_ms = nowMs();
+        rt->acm.acm_context_len = req.acm_context_len;
+        memcpy(rt->acm.acm_context, req.acm_context, req.acm_context_len);
         IOLockUnlock(lock);
+        /* Inject BIOMETRY_MATCHED credential into AppleCredentialManager outside gFp.cmdLock. */
+        if (yudi_fp_acm_add_match(rt, &req) != 0) {
+            IOLockLock(lock);
+            rt->acm.valid = 0u;
+            rt->acm.acm_context_len = 0u;
+            memset(rt->acm.acm_context, 0, sizeof(rt->acm.acm_context));
+            IOLockUnlock(lock);
+            return EIO;
+        }
         return 0;
     }
     if (opt == YUDI_FP_CTL_SELECT_TA) {
@@ -1481,6 +1877,11 @@ errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, 
                 memset(static_cast<uint8_t *>(rt->qseeCmd.va) + payloadLen, 0, regLen - payloadLen);
             }
             const int rc = sendTaCmdLocked(rt, targetId, cmdId, token, payloadLen, taStatus);
+            uint32_t postLvl = 0;
+            if (gFp.state.stage == YudiFpStageReady && hwIrqRead(&gFp, &postLvl) == 0) {
+                (void)yudi_fp_observe_irq(&gFp.state, postLvl, nowMs());
+                syncStats();
+            }
             if (rc == 0) {
                 memcpy(rspBuf + YUDI_FP_CTL_RSP_HDR_BYTES, rt->qseeCmd.va, payloadLen);
             } else {
@@ -1549,7 +1950,11 @@ void fpThread(void *, wait_result_t) {
     const uint64_t t0 = nowMs();
 
     auto *rt = static_cast<FpRuntime *>(IOMallocData(sizeof(FpRuntime)));
-    if (rt) memset(rt, 0, sizeof(FpRuntime));
+    if (rt) {
+        memset(rt, 0, sizeof(FpRuntime));
+        rt->fts.alloc_fn = fpFtsAlloc;
+        rt->fts.free_fn = fpFtsFree;
+    }
     if (lock) IOLockLock(lock);
     gFp.rt = rt;
     gFp.state.qsee_stage = YUDI_FP_QSEE_IDLE;

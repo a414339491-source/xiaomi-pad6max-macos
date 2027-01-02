@@ -198,7 +198,234 @@ def patch_native_ufs_and_smmu(unixnu: Path) -> None:
             print(f"Patched {smmu_h}")
 
 
+def patch_sheng_ufs_dualboot_root_layout(unixnu: Path) -> bool:
+    """Idempotently patch ShengUfs/NativeUfs RootLayout.h for dual-boot 'macos' partition discovery.
+
+    When LUN 0 GPT contains a partition named 'macos', selects 'macos' and leaves 'userdata'
+    untouched for Android. When 'macos' is absent, falls back to 'userdata' (single-OS compat).
+    Rejects duplicate 'macos', duplicate 'userdata', out-of-bounds, or overlapping ranges fail-closed.
+    """
+    changed = False
+    for rl_path in sorted(unixnu.rglob("RootLayout.h")):
+        raw = rl_path.read_text(encoding="utf-8")
+        crlf = "\r\n" in raw
+        txt = raw.replace("\r\n", "\n")
+        if 'rootEntryNamed (entry, "macos")' in txt:
+            continue
+        helper_anchor = (
+            "static bool rootEntryUsed (const uint8_t *entry)\n"
+            "{\n"
+            "  uint8_t used = 0;\n"
+            "  for (unsigned i = 0; i < 16; ++i) used |= entry[i];\n"
+            "  return used != 0;\n"
+            "}\n"
+        )
+        helper_new = (
+            helper_anchor
+            + "\n"
+            + 'extern "C" volatile uint32_t yudi_ufs_boot_layout __attribute__((weak)) = 0;\n\n'
+            + "static bool rootEntryNamed (const uint8_t *entry, const char *wanted)\n"
+            + "{\n"
+            + "  for (unsigned c = 0; c < 36; ++c) {\n"
+            + "    if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) return false;\n"
+            + "    if (!wanted[c]) return true;\n"
+            + "  }\n"
+            + "  return false;\n"
+            + "}\n"
+        )
+        old_scan = (
+            '  static const char wanted[] = "userdata";\n'
+            "  bool found = false;\n"
+            "  for (uint32_t index = 0; index < count; index++) {\n"
+            "    const uint8_t *entry = gScratch + index * 128;\n"
+            "    if (!rootEntryUsed (entry)) continue;\n"
+            "    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);\n"
+            "    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {\n"
+            '      *why = "GPT partition bounds";\n'
+            "      return false;\n"
+            "    }\n"
+            "    for (uint32_t prior = 0; prior < index; ++prior) {\n"
+            "      const uint8_t *other = gScratch + prior * 128;\n"
+            "      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {\n"
+            '        *why = "GPT partition overlap";\n'
+            "        return false;\n"
+            "      }\n"
+            "    }\n"
+            "    bool match = true;\n"
+            "    for (unsigned c = 0; c < sizeof (wanted); c++) {\n"
+            "      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {\n"
+            "        match = false;\n"
+            "        break;\n"
+            "      }\n"
+            "    }\n"
+            "    if (match) {\n"
+            "      if (found) {\n"
+            '        *why = "duplicate userdata partition";\n'
+            "        return false;\n"
+            "      }\n"
+            "      layout->userdataFirst = le64 (entry + 32);\n"
+            "      layout->userdataLast = le64 (entry + 40);\n"
+            "      found = true;\n"
+            "    }\n"
+            "  }\n"
+            "  if (!found || layout->userdataLast < layout->userdataFirst) {\n"
+            '    *why = "no userdata partition";\n'
+            "    return false;\n"
+            "  }\n"
+        )
+        new_scan = (
+            '  bool own = false, shared = false;       // "macos", "userdata"\n'
+            "  for (uint32_t index = 0; index < count; index++) {\n"
+            "    const uint8_t *entry = gScratch + index * 128;\n"
+            "    if (!rootEntryUsed (entry)) continue;\n"
+            "    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);\n"
+            "    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {\n"
+            '      *why = "GPT partition bounds";\n'
+            "      return false;\n"
+            "    }\n"
+            "    for (uint32_t prior = 0; prior < index; ++prior) {\n"
+            "      const uint8_t *other = gScratch + prior * 128;\n"
+            "      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {\n"
+            '        *why = "GPT partition overlap";\n'
+            "        return false;\n"
+            "      }\n"
+            "    }\n"
+            '    const bool isOwn = rootEntryNamed (entry, "macos"), isShared = rootEntryNamed (entry, "userdata");\n'
+            "    if (isOwn ? own : isShared && shared) {\n"
+            '      *why = isOwn ? "duplicate macos partition" : "duplicate userdata partition";\n'
+            "      return false;\n"
+            "    }\n"
+            "    if (isOwn || (isShared && !own)) {\n"
+            "      layout->userdataFirst = entryFirst;\n"
+            "      layout->userdataLast = entryLast;\n"
+            "    }\n"
+            "    own |= isOwn;\n"
+            "    shared |= isShared;\n"
+            "  }\n"
+            "  if ((!own && !shared) || layout->userdataLast < layout->userdataFirst) {\n"
+            '    *why = "no userdata partition";\n'
+            "    return false;\n"
+            "  }\n"
+            "  yudi_ufs_boot_layout = own ? 2u : 1u;\n"
+        )
+        if helper_anchor not in txt or old_scan not in txt:
+            continue
+        if "static bool rootEntryNamed (" not in txt:
+            txt = txt.replace(helper_anchor, helper_new, 1)
+        txt = txt.replace(old_scan, new_scan, 1)
+        rl_path.write_text(txt.replace("\n", "\r\n") if crlf else txt, encoding="utf-8")
+        print(f"Patched {rl_path} (dual-boot 'macos' partition preferred over 'userdata')")
+        changed = True
+    if changed:
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for pat in ("libNativeUfs*.a", "libShengUfs*.a"):
+                for arc in list(out_dir.rglob(pat)):
+                    if arc.parent.exists():
+                        shutil.rmtree(arc.parent, ignore_errors=True)
+                        print(f"Cleared cached UFS archive dir {arc.parent}")
+    return changed
+
+
+def patch_display_watch(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    end = "\n}\nvoid NativeAdrenoSubmit::checkDisplayWatch(bool forceWake)"
+    publish = "    __atomic_fetch_add(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);"
+    tagged = ("#ifdef KERNEL\n"
+              "    const uint32_t watchSeq=__atomic_add_fetch(&gDisplayWatch.seq,1u,__ATOMIC_RELEASE);\n"
+              "#else\n" + publish + "\n#endif")
+    probe = """
+#ifdef KERNEL
+    // An IRQ before arming can miss the watch while retirement waits for the driver lock.
+    // Only request a wake. The display still validates the fence and recovery epoch.
+    if(useSurface && __atomic_load_n(&gDisplayWatch.armed,__ATOMIC_ACQUIRE)) {
+        uint32_t done[2]={};
+        if(!(watchSeq&1u) && native_adreno_ring_done_lockfree(done,nullptr) &&
+           displayWatchReached(r0Target,r1Target,globalTarget,true,done,0) &&
+           __atomic_load_n(&gDisplayWatch.seq,__ATOMIC_ACQUIRE)==watchSeq)
+            fireDisplayWatchIfClaimed();
+    }
+#endif"""
+    if probe + end in text and tagged in text:
+        return
+    if text.count(end) != 1 or probe in text:
+        raise RuntimeError(f"Unexpected display watch implementation in {submit}")
+    if text.count(publish) != 1 or tagged in text:
+        raise RuntimeError(f"Unexpected display watch sequence in {submit}")
+    text = text.replace(publish, tagged)
+    submit.write_text(text.replace(end, probe + end), encoding="utf-8")
+
+
+def patch_retire_ring(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    old = "            NativeAdrenoRing *const r=ringOfFence(job.fence);"
+    new = """            // This active job owns the fence. Recovery updates its ring on replay.
+            const unsigned index=preemption()?job.ring:0u;
+            if(index>=ring_count_ || index>=2u) {any_poisoned=true;break;}
+            NativeAdrenoRing *const r=rings_[index];"""
+    if body.count(new) == 1 and old not in body:
+        return
+    if body.count(old) != 1 or new in body:
+        raise RuntimeError(f"Unexpected retirement ring lookup in {submit}")
+    submit.write_text(text[:first] + body.replace(old, new) + text[last:], encoding="utf-8")
+
+
+def patch_retire_progress(submit: Path) -> None:
+    text = submit.read_text(encoding="utf-8")
+    start = "IOReturn NativeAdrenoSubmit::beginRetireCompleted("
+    end = "IOReturn NativeAdrenoSubmit::finishRetireCompleted("
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Unexpected retirement boundaries in {submit}")
+    first = text.index(start)
+    last = text.index(end, first)
+    body = text[first:last]
+    changes = (
+        ("        bool any_poisoned=false;", """        bool any_poisoned=false;
+        // Only successful observations in this locked pass can cover older fences.
+        uint32_t complete[2]={},verify[2]={};"""),
+        ("            const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;",
+         """            NativeAdrenoRingFence state=NativeAdrenoRingFenceArgument;
+            if(r && job.fence && job.fence<=complete[index]) {
+                verify[index]=complete[index];
+                state=NativeAdrenoRingFenceComplete;
+            } else if(r) {
+                uint32_t observed=0;
+                state=r->observeFence(job.fence,nullptr,0,&observed);
+                if(state==NativeAdrenoRingFenceComplete) {
+                    complete[index]=observed;
+                    verify[index]=0;
+                }
+            }"""),
+        ("        if(any_poisoned) {", """        // Confirm reused progress before acting on the selection, including blocked rings.
+        for(unsigned i=0;i<2 && !any_poisoned;++i) {
+            if(verify[i] && rings_[i]->observeFence(verify[i],nullptr,0,nullptr)!=NativeAdrenoRingFenceComplete)
+                any_poisoned=true;
+        }
+        if(any_poisoned) {"""),
+    )
+    if all(body.count(new) == 1 for _, new in changes):
+        return
+    for old, new in changes:
+        if body.count(old) != 1 or new in body:
+            raise RuntimeError(f"Unexpected retirement progress anchor in {submit}")
+        body = body.replace(old, new)
+    submit.write_text(text[:first] + body + text[last:], encoding="utf-8")
+
+
 def patch_adreno_and_gmu(unixnu: Path) -> None:
+    submit = unixnu / "drivers/Adreno740/NativeAdrenoSubmit.cpp"
+    if submit.is_file():
+        patch_display_watch(submit)
+        patch_retire_ring(submit)
+        patch_retire_progress(submit)
+
     for hwinit in unixnu.rglob("NativeAdrenoA740HwInit.h"):
         htxt = hwinit.read_text(encoding="utf-8")
         ntxt = htxt
@@ -582,14 +809,26 @@ def patch_apple_keystore_pr10(unixnu: Path) -> None:
         applied_any = True
         print(f"Patched {aks_dir} with Goodix Touch ID ACM match hook (03-biometric-acm-match.patch)")
 
+    kb_txt = kb_h.read_text(encoding="utf-8")
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if (ev_cpp.is_file() and "class KeybagEngine" in kb_txt and
+            "native_aks_encode_state" in ev_txt and
+            ("canBioUnlock" not in kb_txt or "native_aks_bio_unlocked" not in ev_txt)):
+        patch_04 = patch_dir / "04-bio-unlock-keybag.patch"
+        assert patch_04.is_file(), f"Missing AKS bio-unlock patch: {patch_04}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_04)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with Goodix Touch ID BioUnlock keybag hook (04-bio-unlock-keybag.patch)")
+
     if applied_any:
-        # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
+        # Invalidate cached AppleKeyStoreState/NativeLegacyDisplay archives and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
         out_dir = unixnu / "out"
         if out_dir.is_dir():
-            for arc in list(out_dir.rglob("libAppleKeyStoreState.a")):
-                if arc.parent.exists():
-                    shutil.rmtree(arc.parent, ignore_errors=True)
-                    print(f"Cleared cached AKS archive dir {arc.parent}")
+            for arc_pat in ("libAppleKeyStoreState.a", "libNativeLegacyDisplay*.a"):
+                for arc in list(out_dir.rglob(arc_pat)):
+                    if arc.parent.exists():
+                        shutil.rmtree(arc.parent, ignore_errors=True)
+                        print(f"Cleared cached AKS archive dir {arc.parent}")
             for pattern in ("KeyStoreProbe.o", "NativeKeyStoreEvents*.o"):
                 for obj in list(out_dir.rglob(pattern)):
                     if obj.exists() and obj.is_file():
@@ -1014,6 +1253,7 @@ def main() -> int:
         patch_armdt_platform_nvram_options(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
+        patch_sheng_ufs_dualboot_root_layout(unixnu)
         patch_adreno_and_gmu(unixnu)
         patch_bootstrap_and_sectalign(unixnu)
         patch_outside_window_cache_sync(unixnu)

@@ -6,8 +6,8 @@
  * now 9 (uA), thermal level 10, its max 11, charge current 12 (uA), temperature 13 (hundredths of a degree), technology 14, charge
  * counter 15 (uAh), cycle count 16, full design 17 (uAh), full 18 (uAh), model 19 (a string), time to full 20 (s), time to empty 21 (s).
  * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7.
- * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, smart_chg
- * 0x70, the fuel gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
+ * Board (yudi-t-oss): authentic 0x03, real type 0x06, PD verified 0x13, input suspended 0x25,
+ * power max 0x2c, fuel gauges 0x76/0x77 and 0x96/0x97, slave authentic 0x89. SMART_CHG is absent. */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -22,11 +22,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
-    /* SM8475 yudi dual fuel gauges: XM_PROP_FG1_RM/FCC (0x82/0x83), XM_PROP_FG2_RM/FCC (0xa2/0xa3) */
-    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x82, 0},
-    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x83, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa2, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa3, 0},
+    /* Official yudi-t-oss dual fuel gauges: FG1_RM/FCC 0x76/0x77, FG2_RM/FCC 0x96/0x97 */
+    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_FG1_RM, 0},
+    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_FG1_FCC, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_FG2_RM, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_FG2_FCC, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -36,11 +36,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmChargeType] = {SHENG_BATTMGR_OP_BATTERY_GET, 3, 0},
     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
-    [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x30, 0},       /* SM8475 XM_PROP_POWER_MAX */
-    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x15, 0},     /* SM8475 XM_PROP_PD_VERIFED */
-    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},      /* SM8475 XM_PROP_AUTHENTIC */
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x95, 1}, /* SM8475 XM_PROP_SLAVE_AUTHENTIC */
+    [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_REAL_TYPE, 0},
+    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_POWER_MAX, 0},
+    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_PD_VERIFIED, 0},
+    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SLAVE_AUTHENTIC, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_INPUT_SUSPEND, 0},
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
@@ -94,6 +94,13 @@ void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
 
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
 {
+    if (!SHENG_BATTMGR_SMART_CHG) {
+        /* yudi-t-oss has no XM_PROP_SMART_CHG; refuse writes that would hit FAKE_CYCLE. */
+        (void)limit_pct;
+        b->charge_limit_pct = 0;
+        b->suspend_wanted = -1;
+        return;
+    }
     if (limit_pct != 0u && (limit_pct < SHENG_BATTMGR_CHARGE_LIMIT_MIN || limit_pct > SHENG_BATTMGR_CHARGE_LIMIT_MAX))
         limit_pct = 0u;
     if (b->charge_limit_pct == (uint8_t)limit_pct) return;
@@ -190,7 +197,17 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
 
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
+    while (b->cursor < BmFields) {
+        if (b->cursor == BmSmartChg && !SHENG_BATTMGR_SMART_CHG) {
+            b->cursor++;
+            continue;
+        }
+        if (kFields[b->cursor].slow && !b->slow_due) {
+            b->cursor++;
+            continue;
+        }
+        break;
+    }
 }
 
 static void advance(ShengBattmgr *b)
@@ -225,7 +242,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->keyboard_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+    if (SHENG_BATTMGR_SMART_CHG && b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
         if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
         const uint32_t val = smart_chg_payload(b, b->suspend_wanted);
@@ -659,13 +676,12 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     if (s->external) {
         s->adapter_family = family(adapter);
         s->adapter_mv = HAS(BmUsbVoltage) ? V(BmUsbVoltage) / 1000 : 0;
-        s->adapter_ma = HAS(BmUsbMax) && V(BmUsbMax) > 0 ? V(BmUsbMax) / 1000 : HAS(BmUsbCurrent) ? V(BmUsbCurrent) / 1000 : 0;
+        /* Report measured USB current. UsbMax is the port capability, not a live reading. */
+        s->adapter_ma = HAS(BmUsbCurrent) ? V(BmUsbCurrent) / 1000 : 0;
         if (s->adapter_mv < 0) s->adapter_mv = 0;
         if (s->adapter_ma < 0) s->adapter_ma = -s->adapter_ma;
-        const int measured_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
-        const int verified_pd = adapter >= 6 && adapter <= 8 && HAS(BmPdVerified) && V(BmPdVerified) != 0;
-        s->adapter_watts = HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
-            ? V(BmPowerMax) : measured_watts;
+        s->adapter_watts = (s->adapter_mv > 0 && s->adapter_ma > 0)
+            ? (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000) : 0;
     } else {
         s->adapter_family = 0;
         s->adapter_mv = s->adapter_ma = s->adapter_watts = 0;

@@ -28,10 +28,20 @@ extern "C" {
 #define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u
 #define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
-#define SHENG_BATTMGR_FCC_DEFAULT_UA 22000000u
+/* yudi 2S / 67W host ceiling: 10 A. ADSP firmware still owns the charge pump and JEITA loop. */
+#define SHENG_BATTMGR_FCC_DEFAULT_UA 10000000u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
-#define SHENG_BATTMGR_INPUT_SUSPEND 0x27u   /* SM8475 yudi XM_PROP_INPUT_SUSPEND */
-#define SHENG_BATTMGR_SMART_CHG 0x5bu       /* SM8475 yudi XM_PROP_SMART_CHG */
+/* Official Xiaomi Pad 6 Max 14 (yudi-t-oss) XM_PROP ids. */
+#define SHENG_BATTMGR_REAL_TYPE 0x06u
+#define SHENG_BATTMGR_PD_VERIFIED 0x13u
+#define SHENG_BATTMGR_POWER_MAX 0x2cu
+#define SHENG_BATTMGR_INPUT_SUSPEND 0x25u
+#define SHENG_BATTMGR_SLAVE_AUTHENTIC 0x89u
+#define SHENG_BATTMGR_FG1_RM 0x76u
+#define SHENG_BATTMGR_FG1_FCC 0x77u
+#define SHENG_BATTMGR_FG2_RM 0x96u
+#define SHENG_BATTMGR_FG2_FCC 0x97u
+#define SHENG_BATTMGR_SMART_CHG 0u         /* absent on yudi-t-oss; never write FAKE_CYCLE */
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
@@ -78,7 +88,7 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
-    /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
+    /* Opt-in hardware bypass charge limit. Disabled on yudi: official firmware has no XM_PROP_SMART_CHG. */
     uint8_t charge_limit_pct;
     uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
     uint8_t charge_limit_faulted;
@@ -92,7 +102,7 @@ typedef struct {
     int32_t suspend_result;
     /* Charging thermal throttling writes via OP_BATTERY_SET (0x31):
      *   prop 10 (BATT_CHG_CTRL_LIM): 0..max_level (-1 unmanaged)
-     *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
+     *   prop 12 (BATT_CONSTANT_CURRENT): 300000..10000000 uA (0 unmanaged). */
     int8_t thermal_wanted, thermal_acked, thermal_in_flight;
     uint8_t thermal_tries;
     uint32_t thermal_sets;
@@ -145,7 +155,7 @@ void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 /* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
-/* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
+/* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..10000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
 int sheng_battmgr_busy(const ShengBattmgr *b);

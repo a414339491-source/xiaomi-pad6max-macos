@@ -993,10 +993,34 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     return nil;
 }
 
+- (void)preemptActiveOperationForCatalogMutation
+{
+    atomic_fetch_add(&_activeSeq, 1);
+    sheng_display_broadcast_waiters();
+    (void)sheng_fpc_cancel(&gFpc);
+}
+
+- (int)removeIdentity:(BiometricKitIdentity *)identity
+          withOptions:(NSDictionary *)options
+           withClient:(id)client
+{
+    [self preemptActiveOperationForCatalogMutation];
+    return [super removeIdentity:identity withOptions:options withClient:client];
+}
+
+- (int)removeAllIdentitiesForUser:(uint32_t)userID
+                      withOptions:(NSDictionary *)options
+                       withClient:(id)client
+{
+    [self preemptActiveOperationForCatalogMutation];
+    return [super removeAllIdentitiesForUser:userID withOptions:options withClient:client];
+}
+
 - (int)performRemoveIdentityCommand:(const struct sheng_sep_ident *)ident
 {
     uint32_t uid = [self shengUserID];
     if (ident == NULL || ident->uid != uid) return EINVAL;
+    [self preemptActiveOperationForCatalogMutation];
     NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:ident->uuid];
     NSRecursiveLock *lock = [self catacombLock];
     [lock lock];
@@ -1022,6 +1046,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 - (int)performRemoveUserDataCommand:(uint32_t)uid
 {
     if (uid != [self shengUserID]) return EINVAL;
+    [self preemptActiveOperationForCatalogMutation];
     NSRecursiveLock *lock = [self catacombLock];
     [lock lock];
     int lock_rc = fpc_session_begin();
@@ -1338,7 +1363,6 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
     uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
     NSUUID *uuid = [NSUUID UUID];
-    NSString *fingerName = [self nextDefaultFingerNameForUser:uid];
     [self activateDeviceOperation:op];
     BiometricKitXPCExportedClientObject *client = op.client;
     dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
@@ -1370,7 +1394,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
         }
 
         uint32_t alignNodes = 0;
-        uint32_t totalSteps = SHENG_FPC_ENROLL_STEPS;
+        uint32_t totalSteps = sheng_fpc_enroll_total_steps(&gFpc);
         uint32_t lastRemaining = totalSteps;
         BOOL finished = NO;
         while (atomic_load(&_activeSeq) == seq) {
@@ -1418,6 +1442,10 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 }
                 TLOG("enroll step st=%d remaining=%u last=%u total=%u", st, remaining,
                      lastRemaining, totalSteps);
+                if (st == 0 && alignNodes == 0 && remaining >= totalSteps) {
+                    totalSteps = remaining + 1u;
+                    lastRemaining = totalSteps;
+                }
                 BOOL advanced = (remaining <= totalSteps) && (remaining < lastRemaining);
                 BOOL accepted = (st >= 0 && remaining <= totalSteps) &&
                                 (st == 6 || advanced || remaining == 0);
@@ -1442,39 +1470,47 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         uint32_t fid = 0;
                         int32_t end_st = -1;
                         int erc = sheng_fpc_end_enroll(&gFpc, &fid, &end_st);
-                        dispatch_sync(cmdQ, ^{
-                            if (atomic_load(&_activeSeq) != seq) {
-                                if (erc == 0 && fid != 0) (void)[self rollbackFid:fid];
-                                return;
-                            }
-                            if (self->_currentOp == op) self->_currentOp = nil;
-                            BiometricKitIdentity *ident = nil;
-                            if (erc == 0 && end_st == 0) {
-                                ident = [BiometricKitIdentity biometricKitIdentity];
-                                if (!ident) ident = [[BiometricKitIdentity alloc] init];
-                                ident.uuid = uuid;
-                                ident.userID = uid;
-                                ident.type = 1;
-                                ident.attribute = 0;
-                                ident.entity = (int)fid;
-                                ident.name = fingerName;
-                                ident.creationTime = [NSDate date];
-                                int rc = [self publishEnrolledIdentity:ident];
-                                if (rc) {
-                                    TERR("enroll catalog publish failed rc=%d fid=%u", rc, fid);
-                                    (void)[self rollbackFid:fid];
-                                    ident = nil;
+                        __block BOOL needRollback = NO;
+                        if (atomic_load(&_activeSeq) != seq) {
+                            needRollback = (erc == 0 && fid != 0);
+                        } else {
+                            dispatch_sync(cmdQ, ^{
+                                if (atomic_load(&_activeSeq) != seq) {
+                                    if (erc == 0 && fid != 0) needRollback = YES;
+                                    return;
                                 }
-                            } else {
-                                TERR("enroll end failed erc=%d ta=%d", erc, end_st);
-                            }
-                            if (ident) {
-                                [self sendStatusMessage:(SHENG_BK_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
-                            }
-                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
-                            [client enrollResult:ident details:nil];
-                            [self switchToNextBioOperation:YES];
-                        });
+                                if (self->_currentOp == op) self->_currentOp = nil;
+                                BiometricKitIdentity *ident = nil;
+                                if (erc == 0 && end_st == 0) {
+                                    ident = [BiometricKitIdentity biometricKitIdentity];
+                                    if (!ident) ident = [[BiometricKitIdentity alloc] init];
+                                    ident.uuid = uuid;
+                                    ident.userID = uid;
+                                    ident.type = 1;
+                                    ident.attribute = 0;
+                                    ident.entity = (int)fid;
+                                    ident.creationTime = [NSDate date];
+                                    int rc = [self publishEnrolledIdentity:ident];
+                                    if (rc) {
+                                        TERR("enroll catalog publish failed rc=%d fid=%u", rc, fid);
+                                        needRollback = YES;
+                                        ident = nil;
+                                    }
+                                } else {
+                                    TERR("enroll end failed erc=%d ta=%d", erc, end_st);
+                                }
+                                if (ident) {
+                                    [self sendStatusMessage:(SHENG_BK_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
+                                }
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                                [client enrollResult:ident details:nil];
+                                [self switchToNextBioOperation:YES];
+                            });
+                        }
+                        if (needRollback && erc == 0 && fid != 0) {
+                            int32_t rb_st = -1;
+                            (void)sheng_fpc_delete(&gFpc, fid, &rb_st);
+                        }
                         finished = YES;
                         break;
                     }
@@ -1535,12 +1571,11 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
             int irc = -1;
 
             if (forUnlock && sheng_display_is_asleep()) {
-                /* Display sleep: arm the sensor and wait at a low frequency for
-                 * a real touch. DB loading and identify begin happen only after
-                 * a touch is detected. If the CPU suspends in deep sleep this
-                 * thread freezes naturally; on wake the display state switch
-                 * falls back to normal post-wake matching unless a prematch was
-                 * already held. */
+                /* Display sleep: arm identify before low-frequency finger wait so
+                 * Goodix FDT/IRQ fires on touch, then capture image before FINGER_ON.
+                 * If the CPU suspends in deep sleep this thread freezes naturally; on
+                 * wake the display state switch falls back to normal post-wake matching
+                 * unless a prematch was already held. */
                 if (!session_open) {
                     lock_rc = fpc_session_begin();
                     if (lock_rc != 0) {
@@ -1557,6 +1592,16 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         break;
                     }
                     sensor_prepared = YES;
+                }
+                if (!identify_begun) {
+                    int begin_rc = sheng_fpc_begin_identify(&gFpc, &enrolled, &ta_status);
+                    if (begin_rc != 0) {
+                        TERR("match prewake begin failed rc=%d ta=%d enrolled=%u",
+                             begin_rc, ta_status, enrolled);
+                        begin_failed = YES;
+                        break;
+                    }
+                    identify_begun = YES;
                 }
                 if (!prewake_logged) {
                     TLOG("match prewake wait uid=%u", uid);
@@ -1576,22 +1621,14 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                     break;
                 }
 
-                if (!identify_begun) {
-                    int begin_rc = sheng_fpc_begin_identify(&gFpc, &enrolled, &ta_status);
-                    if (begin_rc != 0) {
-                        TERR("match prewake begin failed rc=%d ta=%d enrolled=%u",
-                             begin_rc, ta_status, enrolled);
-                        begin_failed = YES;
-                        break;
-                    }
-                    identify_begun = YES;
-                }
+                int cap_rc = sheng_fpc_capture_image(&gFpc, &ta_status);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (cap_rc == 1) continue;
+                if (cap_rc < 0) break;
                 dispatch_async(cmdQ, ^{
                     if (atomic_load(&_activeSeq) == seq)
                         [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:client];
                 });
-                int cap_rc = sheng_fpc_capture_image(&gFpc, &ta_status);
-                if (atomic_load(&_activeSeq) != seq) break;
                 if (cap_rc == 2) {
                     dispatch_async(cmdQ, ^{
                         if (atomic_load(&_activeSeq) == seq)
@@ -1604,7 +1641,6 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                     });
                     continue;
                 }
-                if (cap_rc < 0) break;
                 TLOG("match prewake touch uid=%u", uid);
                 irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
                 if (atomic_load(&_activeSeq) != seq) break;
@@ -1703,6 +1739,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
              * templates (a finger enrolled twice can yield matched=2); accept any
              * non-zero match and resolve the returned FID in the identity catalog. */
             if (irc == 0 && st == 0 && matched != 0) {
+                if (atomic_load(&_activeSeq) != seq) break;
                 __block BOOL shouldStop = stopOnSuccess;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
@@ -1782,6 +1819,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 });
                 if (shouldStop) break;
             } else {
+                if (atomic_load(&_activeSeq) != seq) break;
                 __block BOOL lockedNow = NO;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { lockedNow = YES; return; }
