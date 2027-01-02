@@ -14,6 +14,7 @@ import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from yudi_patches import apply_replacements
 from yudi_patches.adsp import ADSP_REPLS
+from yudi_patches.audio_service import patch_sheng_audio_service_source
 from yudi_patches.backlight import BL_REPLS
 from yudi_patches.battery_fastcharge import build_battery_fastcharge
 from yudi_patches.bluetooth import build_bluetooth
@@ -63,6 +64,15 @@ if BUILD == '26C5035r' and 'clear_up_swap_queue_gated' not in abi['methods']:
     abi['names']['are_timings_enabled'] = ['are_timings_enabled', 'Ev']
     abi['names']['clear_up_swap_queue_gated'] = ['clear_up_swap_queue_gated', 'Ev']
     abi['names']['getDigitalModeBlock'] = ['opaque333_35712', 'EP4taskjjPKyjPhm']
+if BUILD == '26C5035r' and 'setMatrix' not in abi['methods']:
+    abi['methods']['setMatrix'] = 309
+    abi['methods']['setBrightnessCorrection'] = 314
+    abi['prototypes']['setMatrix'] = 'IOReturn setMatrix(uint32_t,const uint64_t (*)[3][3])'
+    abi['prototypes']['setBrightnessCorrection'] = 'IOReturn setBrightnessCorrection(uint32_t)'
+    for old_k in ('opaque309', 'opaque314'):
+        abi['names'].pop(old_k, None)
+    abi['names']['setMatrix'] = ['opaque309_70797', 'EjPA3_A3_Ky']
+    abi['names']['setBrightnessCorrection'] = ['opaque314_12393', 'Ej']
 BASE = abi.get('base_slots', 168)
 slide = int(abi['collection_slide'], 16)
 slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
@@ -828,6 +838,61 @@ for old_s, new_s, lbl in (
     (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
     (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
     (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
+
+# DPU 8.1 DSPP_0/DSPP_1 PCC color calibration hooks (True Tone, Night Shift, Color Filters, GammaTable)
+pcc_decl_old = 'extern "C" void yudi_turnip_disarm_display_wake(void) __attribute__((weak_import));'
+pcc_decl_new = (
+    'extern "C" void yudi_turnip_disarm_display_wake(void) __attribute__((weak_import));\n'
+    'extern "C" int yudi_dpu81_set_night_shift_matrix(const uint64_t raw[9]) __attribute__((weak_import));\n'
+    'extern "C" int yudi_dpu81_set_brightness_correction(uint32_t scale_q16) __attribute__((weak_import));\n'
+    'extern "C" int yudi_dpu81_set_swap_color_matrix(const void *matrix_abi2, uint32_t function, uint32_t arg) __attribute__((weak_import));\n'
+    'extern "C" int yudi_dpu81_set_gamma_table(const void *table, uint32_t byte_len) __attribute__((weak_import));'
+)
+pcc_methods_old = (
+    '    IOReturn setGammaTable(void *) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}\n'
+    '    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}\n'
+    '    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}\n'
+    '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}'
+)
+pcc_methods_new = (
+    '    IOReturn setGammaTable(void *table) override {\n'
+    '        if(&yudi_dpu81_set_gamma_table && table) {\n'
+    '            const IOReturn rc=yudi_dpu81_set_gamma_table(table,0xc0cu);\n'
+    '            if(rc==kIOReturnSuccess)return kIOReturnSuccess;\n'
+    '        }\n'
+    '        return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;\n'
+    '    }\n'
+    '    IOReturn setMatrix(uint32_t location,const uint64_t (*matrix)[3][3]) override {\n'
+    '        if(location==9u && matrix && &yudi_dpu81_set_night_shift_matrix) {\n'
+    '            const IOReturn rc=yudi_dpu81_set_night_shift_matrix(&(*matrix)[0][0]);\n'
+    '            if(rc==kIOReturnSuccess)return kIOReturnSuccess;\n'
+    '        }\n'
+    '        return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;\n'
+    '    }\n'
+    '    IOReturn setBrightnessCorrection(uint32_t value) override {\n'
+    '        if(&yudi_dpu81_set_brightness_correction) {\n'
+    '            const IOReturn rc=yudi_dpu81_set_brightness_correction(value);\n'
+    '            if(rc==kIOReturnSuccess)return kIOReturnSuccess;\n'
+    '        }\n'
+    '        return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;\n'
+    '    }\n'
+    '    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}\n'
+    '    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}\n'
+    '    IOReturn swapSetColorMatrix(void *matrix,uint32_t function,uint32_t arg) override {\n'
+    '        if(&yudi_dpu81_set_swap_color_matrix) {\n'
+    '            const IOReturn rc=yudi_dpu81_set_swap_color_matrix(matrix,function,arg);\n'
+    '            if(rc==kIOReturnSuccess)return kIOReturnSuccess;\n'
+    '        }\n'
+    '        return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;\n'
+    '    }'
+)
+for old_s, new_s, lbl in (
+    (pcc_decl_old, pcc_decl_new, 'DPU 8.1 PCC weak decls'),
+    (pcc_methods_old, pcc_methods_new, 'DPU 8.1 PCC color method overrides'),
 ):
     if new_s not in nld_txt:
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
@@ -1958,7 +2023,9 @@ compile_c(KITS / 'YudiCs35l43.c', AUDIO_OUT / 'YudiCs35l43.o', extra=('-I', str(
 compile_c(KITS / 'YudiAudioReach.c', AUDIO_OUT / 'YudiAudioReach.o', extra=('-I', str(KITS)))
 compile_c(KITS / 'ShengGpr.c', AUDIO_OUT / 'ShengGpr.o', extra=('-I', str(KITS)))
 compile_cpp(KITS / 'YudiAudioProbe.cpp', AUDIO_OUT / 'YudiAudioProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
-compile_cpp(KITS / 'ShengAudioService.cpp', AUDIO_OUT / 'ShengAudioService.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
+audio_svc_src = AUDIO_OUT / 'ShengAudioService.cpp'
+audio_svc_src.write_text(patch_sheng_audio_service_source((KITS / 'ShengAudioService.cpp').read_text()))
+compile_cpp(audio_svc_src, AUDIO_OUT / 'ShengAudioService.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
 audio_late = AUDIO_OUT / 'ShengAudioService.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp',
      AUDIO_OUT / 'ShengAudioService.o', audio_late])

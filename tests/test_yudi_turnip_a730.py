@@ -202,6 +202,105 @@ class YudiTurnipA730Tests(unittest.TestCase):
         self.assertIn("0xfffffe000aef3e80", bld)  # IOSurfaceRoot::lookupSurface
         self.assertIn("0xfffffe000aeee280", bld)  # IOSurfaceDeviceCache::setControlFunc
 
+        wf = (REPO / ".github/workflows/build-turnipmetal-selfhosted.yml").read_text(encoding="utf-8")
+        self.assertIn('TURNIP_SHA="20f51840c8c2849e208c6e60def9065c5ec51d14"', wf)
+
+    def test_fp16_kept_from_zero_and_divide_host_cpp(self) -> None:
+        clangxx = shutil.which("clang++")
+        if not clangxx:
+            self.skipTest("clang++ not present on this host")
+        fp16_cpp = r'''
+#include <assert.h>
+#include <cmath>
+#include <stdint.h>
+#include <stdio.h>
+
+static uint16_t keptFromZeroLane(uint16_t u) {
+    constexpr uint16_t leastNormal = 0x0400;
+    if (u && u < leastNormal) u = leastNormal;
+    return u;
+}
+
+static float f16ToF32(uint16_t h) {
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else {
+            float v = std::ldexp(float(mant), -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static uint16_t f32ToF16Rtne(float f) {
+    uint32_t bits = 0;
+    __builtin_memcpy(&bits, &f, sizeof(bits));
+    const uint16_t sign = uint16_t((bits >> 16) & 0x8000u);
+    const int exp = int((bits >> 23) & 0xffu) - 127;
+    const uint32_t mant = bits & 0x007fffffu;
+    if (((bits >> 23) & 0xffu) == 0xffu) return uint16_t(sign | 0x7c00u | (mant ? 0x0200u : 0u));
+    if (exp > 15) return uint16_t(sign | 0x7c00u);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        const uint32_t sig = mant | 0x00800000u;
+        const int shift = -14 - exp + 13;
+        const uint32_t q = sig >> shift;
+        const uint32_t rem = sig & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1);
+        const uint32_t r = q + ((rem > half || (rem == half && (q & 1u))) ? 1u : 0u);
+        return uint16_t(sign | r);
+    }
+    const uint32_t r = (mant + 0x0fffu + ((mant >> 13) & 1u)) >> 13;
+    return uint16_t(sign | (uint32_t(exp + 15) << 10) | (r & 0x03ffu));
+}
+
+static uint16_t fp16DividePromoted(uint16_t x, uint16_t y) {
+    return f32ToF16Rtne(f16ToF32(x) / f16ToF32(y));
+}
+
+int main() {
+    // keptFromZero lane boundary checks
+    assert(keptFromZeroLane(0x0000u) == 0x0000u);
+    assert(keptFromZeroLane(0x8000u) == 0x8000u);
+    assert(keptFromZeroLane(0x8001u) == 0x8001u);
+    for (uint16_t u = 0x0001u; u <= 0x03ffu; ++u) assert(keptFromZeroLane(u) == 0x0400u);
+    assert(keptFromZeroLane(0x0400u) == 0x0400u);
+    assert(keptFromZeroLane(0x3c00u) == 0x3c00u);
+    assert(keptFromZeroLane(0x7bffu) == 0x7bffu);
+
+    // Weather cloud shader pattern: 0.25h / max(0.0h, 0x1p-16h) * 0.0h == 0.0h (no Inf/NaN)
+    const uint16_t hQuarter = 0x3400u;     // 0.25h
+    const uint16_t hSubnormal = 0x0100u;   // 2^-16 (flushed to 0 on Adreno without keptFromZero)
+    const uint16_t denom = keptFromZeroLane(hSubnormal); // 0x0400 (2^-14)
+    const uint16_t q = fp16DividePromoted(hQuarter, denom); // 0.25 / 2^-14 = 4096.0h (0x6c00)
+    assert(q == 0x6c00u);
+    const float prod = f16ToF32(q) * 0.0f;
+    assert(prod == 0.0f && !std::isnan(prod) && !std::isinf(prod));
+
+    // Large half division: 65504.0h / (65504.0h + 0.0h) == 1.0h (0x3c00)
+    assert(fp16DividePromoted(0x7bffu, 0x7bffu) == 0x3c00u);
+    printf("FP16 keptFromZero + promoted divide host C++ test PASS\n");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "fp16_test.cpp"
+            exe = Path(td) / "fp16_test"
+            src.write_text(fp16_cpp, encoding="utf-8")
+            subprocess.run([clangxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("FP16 keptFromZero + promoted divide host C++ test PASS", out)
+
     def test_patch_turnipmetal_a730_idempotent_and_host_cpp(self) -> None:
         if not (REF_TURNIP / "kernel/GpuDevice.cpp").is_file():
             self.skipTest("ref-turnipmetal checkout not present on this host")
@@ -214,9 +313,17 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 12, "Expected all 12 TurnipMetal files patched")
+            self.assertEqual(changed1, 18, "Expected all 18 TurnipMetal files patched")
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
+
+            # Verify Weather App FP16 div-by-zero fix (127366b2) across all 6 files
+            self.assertIn("nir_def *keptFromZero(nir_builder *, nir_def *);", (dst / "compiler/precise.h").read_text(encoding="utf-8"))
+            self.assertIn("constexpr uint16_t leastNormal = 0x0400;", (dst / "compiler/precise.cpp").read_text(encoding="utf-8"))
+            self.assertIn("precise::keptFromZero(b, x)", (dst / "compiler/builtins.cpp").read_text(encoding="utf-8"))
+            self.assertIn("t->getScalarSizeInBits() != 16", (dst / "compiler/translator.cpp").read_text(encoding="utf-8"))
+            self.assertIn("test_halves_that_the_hardware_takes_for_zero", (dst / "tests/compiler/test_builtins.py").read_text(encoding="utf-8"))
+            self.assertIn('CASE("arithmetic.halves-beside-zero")', (dst / "tests/conformance/cases/Arithmetic.mm").read_text(encoding="utf-8"))
 
             # Verify userspace A730 registers
             abi = (dst / "shader_abi.h").read_text(encoding="utf-8")

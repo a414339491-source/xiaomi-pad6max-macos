@@ -39,6 +39,7 @@ extern "C" {
 #include "YudiAudioReach.h"
 #include "YudiCs35l43.h"
 #include "YudiSpeakerRoute.h"
+#include "YudiOutputVolume.h"
 #include "YudiMicCodec.h"
 #include "YudiAudioPeriodPolicy.h"
 #include "GeniI2c.h"
@@ -206,6 +207,14 @@ struct YudiAudioState {
     uint32_t micRoute, micDec, micGain, micDvol;
     uint32_t smmuApproved, doReset;
     YudiAudioTiming timing;
+    volatile uint32_t controlSeq;
+    uint32_t seenControlSeq;
+    volatile uint32_t wantRotationDeg;
+    volatile uint32_t appliedRotationDeg;
+    uint32_t rejectedRotationDeg;
+    uint32_t rotationSwitches;
+    uint64_t nextRotRetryMs;
+    uint8_t ampSlots[YUDI_CS35_AMPS];
     IOBufferMemoryDescriptor *control, *outRing, *inRing;
     ShengAudioControl *ctl;
     int16_t *out;
@@ -252,7 +261,15 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }
 
-bool nextAnswer(YArAnswer &a, uint32_t ms) {
+bool hasPendingControl() {
+    return yudi_spk_control_wake_pending(
+        __atomic_load_n(&gAudio.controlSeq, __ATOMIC_ACQUIRE),
+        gAudio.seenControlSeq,
+        gAudio.nextRotRetryMs,
+        nowMs()) != 0;
+}
+
+bool nextAnswer(YArAnswer &a, uint32_t ms, bool breakOnControl = false) {
     const uint64_t end = nowMs() + ms;
     for (;;) {
         uint8_t data[kMessage];
@@ -272,13 +289,17 @@ bool nextAnswer(YArAnswer &a, uint32_t ms) {
             native_audio_stats[12] = (int32_t)a.opcode;
             return true;
         }
+        if (breakOnControl && hasPendingControl()) return false;
         const uint64_t now = nowMs();
         if (now >= end) return false;
         uint64_t deadline = 0;
         clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
         IOLockLock(gAudio.lock);
-        if (!gAudio.ringCount) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
+        if (!gAudio.ringCount && !(breakOnControl && hasPendingControl())) {
+            IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
+        }
         IOLockUnlock(gAudio.lock);
+        if (breakOnControl && hasPendingControl()) return false;
     }
 }
 
@@ -602,8 +623,9 @@ bool setupAmps() {
     YCs35Step steps[YUDI_CS35_MAX_STEPS];
     YCs35Run run;
     int32_t found = 0;
+    uint32_t rot = yudi_spk_normalize_rotation((int32_t)__atomic_load_n(&gAudio.wantRotationDeg, __ATOMIC_ACQUIRE));
     for (unsigned amp = 0; amp < YUDI_CS35_AMPS; ++amp) {
-        const unsigned n = ycs35_init_program(steps, amp, gAudio.gainDb);
+        const unsigned n = ycs35_init_program_rot(steps, amp, gAudio.gainDb, rot);
         if (!n || !runProgram(amp, steps, n, run)) continue;
         native_audio_amps[amp][0] = run.reads[0];
         native_audio_amps[amp][1] = run.reads[1];
@@ -612,17 +634,82 @@ bool setupAmps() {
                   amp, yudi_spk_amp(amp)->name, run.reads[0], run.reads[1]);
             continue;
         }
+        gAudio.ampSlots[amp] = (uint8_t)yudi_spk_slot_for_rotation(amp, rot);
         found |= (1 << amp);
     }
     native_audio_stats[6] = found;
-    if (!yudi_spk_stereo_ready((uint32_t)found)) {
-        IOLog("[YUDI-AUDIO] stereo fail-closed amps=0x%02x (need left and right)\n", (unsigned)found);
-        return false;
+    if (!yudi_spk_stereo_ready_for((uint32_t)found, rot)) {
+        if (rot != 0u && yudi_spk_stereo_ready_for((uint32_t)found, 0u)) {
+            IOLog("[YUDI-AUDIO] fallback rotation %u -> 0 deg on partial amps=0x%02x\n", rot, (unsigned)found);
+            for (unsigned amp = 0; amp < YUDI_CS35_AMPS; ++amp) {
+                if (!(found & (1 << amp))) continue;
+                const unsigned slot0 = yudi_spk_slot_for_rotation(amp, 0u);
+                if (gAudio.ampSlots[amp] == slot0) continue;
+                const unsigned n = ycs35_slot_program(steps, slot0);
+                if (n && runProgram(amp, steps, n, run)) {
+                    gAudio.ampSlots[amp] = (uint8_t)slot0;
+                } else {
+                    found &= ~(1 << amp);
+                }
+            }
+            native_audio_stats[6] = found;
+            if (!yudi_spk_stereo_ready_for((uint32_t)found, 0u)) {
+                IOLog("[YUDI-AUDIO] stereo fail-closed after 0 deg fallback amps=0x%02x\n", (unsigned)found);
+                return false;
+            }
+            rot = 0u;
+            __atomic_store_n(&gAudio.wantRotationDeg, 0u, __ATOMIC_RELEASE);
+        } else {
+            IOLog("[YUDI-AUDIO] stereo fail-closed amps=0x%02x (need left and right)\n", (unsigned)found);
+            return false;
+        }
     }
+    __atomic_store_n(&gAudio.appliedRotationDeg, rot, __ATOMIC_RELEASE);
     if ((uint32_t)found != YUDI_SPK_ALL_MASK) {
         IOLog("[YUDI-AUDIO] incomplete 8-speaker array amps=0x%02x; stereo L/R kept\n", (unsigned)found);
     }
     return true;
+}
+
+void syncAmpRotation(bool forceRetry) {
+    const uint32_t wantRot = __atomic_load_n(&gAudio.wantRotationDeg, __ATOMIC_ACQUIRE);
+    const uint32_t appliedRot = __atomic_load_n(&gAudio.appliedRotationDeg, __ATOMIC_ACQUIRE);
+    if (wantRot > 270u || !yudi_spk_rotation_valid((int32_t)wantRot) ||
+        wantRot == appliedRot || !native_audio_stats[6]) {
+        gAudio.nextRotRetryMs = 0u;
+        return;
+    }
+    const uint32_t found = (uint32_t)native_audio_stats[6];
+    if (!yudi_spk_stereo_ready_for(found, wantRot)) {
+        gAudio.nextRotRetryMs = 0u;
+        if (gAudio.rejectedRotationDeg != wantRot) {
+            gAudio.rejectedRotationDeg = wantRot;
+            IOLog("[YUDI-AUDIO] refuse rotation %u deg on partial amps=0x%02x (left=0x%02x right=0x%02x)\n",
+                  wantRot, found, yudi_spk_left_mask_for(wantRot), yudi_spk_right_mask_for(wantRot));
+        }
+        return;
+    }
+    if (!forceRetry && nowMs() < gAudio.nextRotRetryMs) return;
+    gAudio.nextRotRetryMs = 0u;
+    YCs35Step steps[YUDI_CS35_MAX_STEPS];
+    YCs35Run run;
+    for (unsigned amp = 0; amp < YUDI_CS35_AMPS; ++amp) {
+        if (!(found & (1u << amp))) continue;
+        const unsigned targetSlot = yudi_spk_slot_for_rotation(amp, wantRot);
+        if (gAudio.ampSlots[amp] == targetSlot) continue;
+        const unsigned n = ycs35_slot_program(steps, targetSlot);
+        if (!n || !runProgram(amp, steps, n, run)) {
+            gAudio.nextRotRetryMs = nowMs() + 100ULL;
+            return;
+        }
+        gAudio.ampSlots[amp] = (uint8_t)targetSlot;
+    }
+    __atomic_store_n(&gAudio.appliedRotationDeg, wantRot, __ATOMIC_RELEASE);
+    gAudio.rejectedRotationDeg = 0xffffffffu;
+    gAudio.nextRotRetryMs = 0u;
+    gAudio.rotationSwitches++;
+    IOLog("[YUDI-AUDIO] speaker rotation -> %u deg (left=0x%02x right=0x%02x switches=%u)\n",
+          wantRot, yudi_spk_left_mask_for(wantRot), yudi_spk_right_mask_for(wantRot), gAudio.rotationSwitches);
 }
 
 void readAmpStatus() {
@@ -814,6 +901,7 @@ bool graphs(uint32_t opcode) {
 void startOutput() {
     if (gAudio.running || !gAudio.handle) return;
     setBitClock(true);
+    syncAmpRotation(true);
     powerUpAmps();
     if (!graphs(YAR_OP_GRAPH_PREPARE) || !graphs(YAR_OP_GRAPH_START)) {
         powerDownAmps();
@@ -950,8 +1038,10 @@ void handle(const YArAnswer &a) {
 void serve(uint32_t ms) {
     const uint64_t end = ms ? nowMs() + ms : 0;
     for (;;) {
-        const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
+            gAudio.seenControlSeq = __atomic_load_n(&gAudio.controlSeq, __ATOMIC_ACQUIRE);
+            const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
+            syncAmpRotation(false);
             if (want & ShengAudioOutputRunning) {
                 gAudio.stopAsked = 0;
                 if (!gAudio.running) startOutput();
@@ -965,7 +1055,7 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         YArAnswer a;
-        if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 100 : 1000, !ms)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -1328,8 +1418,29 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     case ShengAudioStopInput:   __atomic_and_fetch(&gAudio.want, ~static_cast<uint32_t>(ShengAudioInputRunning), __ATOMIC_ACQ_REL); break;
     default: return -1;
     }
-    IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    __atomic_fetch_add(&gAudio.controlSeq, 1u, __ATOMIC_ACQ_REL);
+    if (gAudio.lock) {
+        IOLockLock(gAudio.lock);
+        IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+        IOLockUnlock(gAudio.lock);
+    }
     return 0;
+}
+
+extern "C" int yudi_audio_set_rotation(uint32_t degrees) {
+    if (degrees > 270u || !yudi_spk_rotation_valid((int32_t)degrees)) return -22;
+    __atomic_store_n(&gAudio.wantRotationDeg, degrees, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gAudio.controlSeq, 1u, __ATOMIC_ACQ_REL);
+    if (gAudio.lock) {
+        IOLockLock(gAudio.lock);
+        IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+        IOLockUnlock(gAudio.lock);
+    }
+    return 0;
+}
+
+extern "C" uint32_t yudi_audio_get_rotation(void) {
+    return __atomic_load_n(&gAudio.wantRotationDeg, __ATOMIC_ACQUIRE);
 }
 
 extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine) {
@@ -1349,6 +1460,8 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     gAudio.gainDb = 16u;
     gAudio.toneLr = YudiSpkToneBoth;
     gAudio.doReset = 1u;
+    uint32_t bootRot = 0u;
+    const bool hasBootRot = PE_parse_boot_argn("audio-rot", &bootRot, sizeof bootRot);
     (void)PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     (void)PE_parse_boot_argn("audio-atten", &gAudio.atten, sizeof gAudio.atten);
     (void)PE_parse_boot_argn("audio-gain", &gAudio.gainDb, sizeof gAudio.gainDb);
@@ -1360,6 +1473,19 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     (void)PE_parse_boot_argn("audio-mic-gain", &gAudio.micGain, sizeof gAudio.micGain);
     (void)PE_parse_boot_argn("audio-mic-dvol", &gAudio.micDvol, sizeof gAudio.micDvol);
     (void)PE_parse_boot_argn("audio-reset", &gAudio.doReset, sizeof gAudio.doReset);
+    if (hasBootRot) {
+        const uint32_t normRot = (bootRot <= 270u && yudi_spk_rotation_valid((int32_t)bootRot)) ? bootRot : 0u;
+        __atomic_store_n(&gAudio.wantRotationDeg, normRot, __ATOMIC_RELEASE);
+    } else {
+        const uint32_t curRot = __atomic_load_n(&gAudio.wantRotationDeg, __ATOMIC_ACQUIRE);
+        const uint32_t normRot = (curRot <= 270u && yudi_spk_rotation_valid((int32_t)curRot)) ? curRot : 0u;
+        __atomic_store_n(&gAudio.wantRotationDeg, normRot, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gAudio.appliedRotationDeg, 0u, __ATOMIC_RELEASE);
+    gAudio.seenControlSeq = 0u;
+    gAudio.rejectedRotationDeg = 0xffffffffu;
+    gAudio.rotationSwitches = 0u;
+    gAudio.nextRotRetryMs = 0u;
     if (gAudio.micRoute > YudiMicRouteAmic3) gAudio.micRoute = YudiMicRouteAmic1;
     if (gAudio.micDec > 7u) gAudio.micDec = 0u;
     if (gAudio.micGain > 20u) gAudio.micGain = 16u;
@@ -1406,12 +1532,14 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
 extern "C" int yudi_audio_status_text(char *out, size_t cap) {
     if (!out || !cap) return -22;
     snprintf(out, cap,
-             "st=%d dsp=%d ans=%d hdl=0x%x wr=%d/%d amps=0x%02x pll=0x%02x err=0x%02x smmu=0x%x i2c_err=%d svc=%d "
+             "st=%d dsp=%d ans=%d hdl=0x%x wr=%d/%d amps=0x%02x pll=0x%02x err=0x%02x smmu=0x%x i2c_err=%d svc=%d rot=%u/%u "
              "mic=(st=%d prm=0x%x rails=0x%x swrm=0x%x slv=0x%x dev=%u id=0x%x bank=%u cap=%d rd=%d/%d pk=%d mn=%d nz=%d live=%d/%d)",
              (int)native_audio_stats[0], (int)native_audio_stats[1], (int)native_audio_stats[2],
              (unsigned)native_audio_stats[3], (int)native_audio_stats[4], (int)native_audio_stats[5],
              (unsigned)native_audio_stats[6], (unsigned)native_audio_stats[7], (unsigned)native_audio_stats[8],
              (unsigned)native_audio_stats[9], (int)native_audio_stats[13], (int)native_audio_service[0],
+             (unsigned)__atomic_load_n(&gAudio.wantRotationDeg, __ATOMIC_ACQUIRE),
+             (unsigned)__atomic_load_n(&gAudio.appliedRotationDeg, __ATOMIC_ACQUIRE),
              (int)native_mic_stats[0], (unsigned)native_mic_stats[1], (unsigned)native_mic_stats[2],
              (unsigned)native_mic_stats[3], (unsigned)native_mic_stats[5], (unsigned)gAudio.micHw.slave_dev,
              (unsigned)native_mic_stats[9], (unsigned)gAudio.micHw.bank_after, (int)native_mic_capture[0],

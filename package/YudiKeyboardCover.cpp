@@ -15,6 +15,7 @@
 // personality, serves the 6 static Apple Multitouch device-property Feature Reports (Family ID 110, 93.50 x 55.50 mm surface), and
 // emits MTCompactV7 (report 0x31) contact frames assembled by wn8030_mt_report.
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/IOMessage.h>
 #include <kern/clock.h>
 #include "Wn8030.h"
 #include "YudiTrackpadMtFrame.h"
@@ -320,7 +321,7 @@ public:
         if (!gate || !bytes || !length || length > kLongestReport) return;
 #if NATIVE_COVER_POINTER
         if (bytes[0] == kTouchpadId) {
-            if (stopping || !trackpad || length < WN8030_TOUCHPAD_REPORT || length > 51u || ((length - 3u) % 6u) != 0u) return;
+            if (!enabled || stopping || !trackpad || length < WN8030_TOUCHPAD_REPORT || length > 51u || ((length - 3u) % 6u) != 0u) return;
             uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             const uint32_t now = static_cast<uint32_t>(ns / 1000000);
             const char *mark = nextMark;
@@ -356,7 +357,25 @@ public:
     }
     void setEnabled(bool on) {
         enabled = on ? 1 : 0;
+#if NATIVE_COVER_POINTER
+        if (!on && !stopping && trackpad) {
+            uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            const uint32_t now = static_cast<uint32_t>(ns / 1000000);
+            struct yudi_mt_batch batch;
+            const unsigned count = yudi_mt_reset(&mt, now, &batch);
+            native_keyboard_mt_diag[0] = mt.reports;
+            native_keyboard_mt_diag[1] = mt.sent;
+            native_keyboard_mt_diag[2] = mt.wide;
+            native_keyboard_mt_diag[3] = mt.max_fingers;
+            native_keyboard_mt_diag[4] = mt.last_len;
+            native_keyboard_mt_diag[5] = mt.fingers_down;
+            native_keyboard_mt_diag[6] = mt.restarts;
+            native_keyboard_mt_diag[7] = mt.single_wide;
+            for (unsigned i = 0; i < count; ++i) trackpad->deliver(batch.data[i], batch.length[i]);
+        }
+#endif
         setProperty("keyboard-cover-attached", on);
+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("keyboard-cover-attached"));
 #if !NATIVE_COVER_POINTER
         const uint8_t report[2] = {kPowerId, enabled};
         submit(report, sizeof report);

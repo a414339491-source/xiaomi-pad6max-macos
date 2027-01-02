@@ -1334,6 +1334,25 @@ static int yudi_boot_layout_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern_yudi, OID_AUTO, boot_layout, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             yudi_boot_layout_sysctl, "A", "Detected UFS root layout (dualboot|single|unknown)");
 
+extern int yudi_audio_set_rotation(uint32_t degrees) __attribute__((weak_import));
+extern uint32_t yudi_audio_get_rotation(void) __attribute__((weak_import));
+
+static int yudi_speaker_rotation_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&yudi_audio_get_rotation) return ENOTSUP;
+  int value = (int)yudi_audio_get_rotation();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 270) return EINVAL;
+  if (!&yudi_audio_set_rotation) return ENOTSUP;
+  if (yudi_audio_set_rotation((uint32_t)value) != 0) return EINVAL;
+  return 0;
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, speaker_rotation, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_speaker_rotation_sysctl, "I", "CS35L43 8-speaker stereo rotation angle in degrees (0|90|180|270)");
+
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   const _Bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
