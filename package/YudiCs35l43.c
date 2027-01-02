@@ -17,11 +17,11 @@ static void d(YP *p, uint32_t ms) {
     if (p->n < YUDI_CS35_MAX_STEPS) p->p[p->n++] = (YCs35Step){YCs35DelayMs, 0, 0, ms};
 }
 
-unsigned ycs35_init_program(YCs35Step *out, unsigned amp, unsigned gain_db)
+unsigned ycs35_init_program_rot(YCs35Step *out, unsigned amp, unsigned gain_db, unsigned degrees)
 {
     const YudiSpkAmp *info = yudi_spk_amp(amp);
     const uint32_t vpbr = yudi_spk_vpbr_config(amp);
-    if (!info || !vpbr) return 0;
+    if (!out || !info || !vpbr) return 0;
     gain_db = yudi_spk_clamp_gain(gain_db);
     YP p = {out, 0};
     r(&p, YCS35_DEVID);
@@ -55,9 +55,22 @@ unsigned ycs35_init_program(YCs35Step *out, unsigned amp, unsigned gain_db)
     w(&p, YCS35_FS_MON_0, 71u | (115u << 12));
     /* Route ASP RX1 -> DACPCM1 directly; select Left/Right slot; gain; 4 ms soft ramp. */
     u(&p, YCS35_DACPCM1_INPUT, 0x3fu, 0x08u);
-    u(&p, YCS35_ASP_FRAME_CONTROL5, 0x3fu, info->slot);
+    u(&p, YCS35_ASP_FRAME_CONTROL5, 0x3fu, yudi_spk_slot_for_rotation(amp, degrees));
     u(&p, YCS35_AMP_GAIN, 0x3e0u, gain_db << 5);
     u(&p, YCS35_AMP_CTRL, 0x7u, 4u);
+    return p.n;
+}
+
+unsigned ycs35_init_program(YCs35Step *out, unsigned amp, unsigned gain_db)
+{
+    return ycs35_init_program_rot(out, amp, gain_db, 0u);
+}
+
+unsigned ycs35_slot_program(YCs35Step *out, unsigned slot)
+{
+    if (!out || slot > 1u) return 0;
+    YP p = {out, 0};
+    u(&p, YCS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
     return p.n;
 }
 

@@ -1763,6 +1763,122 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             )
             subprocess.run([str(exe_gcc)], check=True)
 
+    def test_dpu81_pcc_pac_discriminators_and_keyboard_patches(self) -> None:
+        import struct
+        import sys
+        sys.path.insert(0, str(REPO / "scripts"))
+        from yudi_patches import apply_replacements
+        from yudi_patches.keyboard import KBP_REPLS
+
+        bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        # Extract SipHash-2-4 discriminator() from build-yudi-legacy-display-27.py and verify slots 307/309/314/343
+        m = re.search(r"def discriminator\(name\):.*?\n    return .*?\n", bld, re.S)
+        self.assertIsNotNone(m, "discriminator() not found in build-yudi-legacy-display-27.py")
+        ns: dict[str, object] = {"struct": struct}
+        exec(m.group(0), ns)
+        disc = ns["discriminator"]
+        expected = {
+            (307, "opaque307_106766", "EPv"): 0xA6AF,
+            (309, "opaque309_70797", "EjPA3_A3_Ky"): 0x8901,
+            (314, "opaque314_12393", "Ej"): 0x15D0,
+            (343, "opaque343_100630", "EPvjj"): 0x0DF3,
+        }
+        for (slot, name, suffix), want in expected.items():
+            mangled = f"_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}"
+            self.assertEqual(disc(mangled), want, f"PAC mismatch on slot {slot} ({mangled})")
+
+        # Verify build-yudi-legacy-display-27.py registers 309/314 and wires all 4 weak PCC hooks
+        for needle in (
+            "abi['methods']['setMatrix'] = 309",
+            "abi['methods']['setBrightnessCorrection'] = 314",
+            "abi['names']['setMatrix'] = ['opaque309_70797', 'EjPA3_A3_Ky']",
+            "abi['names']['setBrightnessCorrection'] = ['opaque314_12393', 'Ej']",
+            "yudi_dpu81_set_night_shift_matrix",
+            "yudi_dpu81_set_brightness_correction",
+            "yudi_dpu81_set_swap_color_matrix",
+            "yudi_dpu81_set_gamma_table",
+        ):
+            self.assertIn(needle, bld)
+
+        # Verify keyboard cover detach/attach & property-change notifications
+        kc = (REPO / "package/YudiKeyboardCover.cpp").read_text(encoding="utf-8")
+        self.assertIn("#include <IOKit/IOMessage.h>", kc)
+        self.assertIn("yudi_mt_reset(&mt, now, &batch)", kc)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("keyboard-cover-attached"))', kc)
+
+        kbp_joined = "\n".join(new for _, new in KBP_REPLS)
+        self.assertIn("#include <IOKit/IOMessage.h>", kbp_joined)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("YudiKeyboardAttached"))', kbp_joined)
+        self.assertIn("if (!kb->hid) kb->hid = createHid();", kbp_joined)
+        self.assertIn("releaseInputs();", kbp_joined)
+        self.assertIn("if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);", kbp_joined)
+
+        # Self-contained Track C anchor check against pinned UniXNU-sheng@632d260 attachCover/detachCover/readHall snippets
+        sample_kbp = (
+            '#include <IOKit/IOService.h>\n'
+            'extern "C" const uint8_t native_keyboard_firmware[];\n'
+            'extern "C" const uint32_t native_keyboard_firmware_size;\n'
+            'void attachCover() {\n'
+            '    kb->hid = createHid();\n'
+            '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);\n'
+            '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+            '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;\n'
+            '}\n'
+            'void detachCover() {\n'
+            '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+            '    if (IOService *hid = kb->hid) {\n'
+            '        kb->hid = nullptr;\n'
+            '        hid->terminate();\n'
+            '        hid->release();\n'
+            '    }\n'
+            '}\n'
+            'void readHall() {\n'
+            '    Keyboard *kb = gKb;\n'
+            '    const bool wasLid = kb->lid;\n'
+            '    kb->lid = !level(PinLid);\n'
+            '    kb->tablet = !level(PinTablet);\n'
+            '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+            '    publishLid(kb->lid, kb->lid != wasLid);\n'
+            '    const bool enabled = !kb->lid && !kb->tablet;\n'
+            '    if (enabled == kb->inputEnabled) return;\n'
+            '    kb->inputEnabled = enabled;\n'
+            '    native_keyboard_stats[10] = enabled;\n'
+            '    if (!enabled) releaseInputs();\n'
+            '    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, enabled);\n'
+            '    kb->service.statePending = true;\n'
+            '}\n'
+        )
+        track_c_repls = [
+            pair for pair in KBP_REPLS
+            if pair[0].startswith((
+                "#include <IOKit/IOService.h>",
+                'extern "C" const uint8_t native_keyboard_firmware[];',
+                "    kb->hid = createHid();",
+                "    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);",
+                "    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);",
+                "void readHall() {",
+            ))
+        ]
+        self.assertEqual(len(track_c_repls), 6)
+        out = apply_replacements(sample_kbp, track_c_repls, "KeyboardProbe.cpp (Track C)")
+        self.assertIn("#include <IOKit/IOMessage.h>", out)
+        self.assertIn('messageClients(kIOMessageServicePropertyChange, const_cast<char *>("YudiKeyboardAttached"))', out)
+        self.assertIn("if (!kb->hid) kb->hid = createHid();", out)
+        self.assertNotIn("hid->terminate();", out)
+        # P1-1 regression: sheng_keyboard_cover_enable MUST strictly precede releaseInputs() in both detachCover() and readHall()
+        detach_body = out[out.index("void detachCover()"):out.index("void readHall()")]
+        self.assertLess(
+            detach_body.index("sheng_keyboard_cover_enable(kb->hid, false);"),
+            detach_body.index("releaseInputs();"),
+            "detachCover() must disable cover (triggering yudi_mt_reset) BEFORE releaseInputs()",
+        )
+        hall_body = out[out.index("void readHall()"):]
+        self.assertLess(
+            hall_body.index("sheng_keyboard_cover_enable(kb->hid, enabled);"),
+            hall_body.index("releaseInputs();"),
+            "readHall() must disable cover (triggering yudi_mt_reset) BEFORE releaseInputs()",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -257,10 +257,10 @@ jobs:
           TOOLS="$HOME/yudi-tools"
           mkdir -p "$TOOLS/bin"
           export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-          echo "$TOOLS/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           echo "/usr/local/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
 
           echo "Host: $(uname -m) | $(sw_vers -productVersion) ($(sw_vers -buildVersion)) | CPUs=$(sysctl -n hw.ncpu) | RAM=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
           xcodebuild -version
@@ -270,13 +270,13 @@ jobs:
           if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
             echo "Using system Homebrew: $(command -v brew)"
             NEED_BREW=""
-            for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd python@3.12; do
+            for pkg in dtc llvm lld cmake ninja bison glslang pkgconf unifdef openssl@3 zstd python@3.12; do
               brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
             done
             if [ -n "$NEED_BREW" ]; then
               brew install $NEED_BREW
             fi
-            # Symlink ONLY keg-only LLVM binutils / LLD / bison / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
+            # Symlink ONLY keg-only LLVM binutils / LLD / bison / glslang / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
             BREW_LLVM="$(brew --prefix llvm)"
             BREW_LLD="$(brew --prefix lld 2>/dev/null || printf '%s' "$BREW_LLVM")"
             for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as; do
@@ -293,20 +293,22 @@ jobs:
             if [ -n "$BREW_BISON" ] && [ -x "$BREW_BISON/bin/bison" ]; then
               ln -sf "$BREW_BISON/bin/bison" "$TOOLS/bin/bison"
             fi
-            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
-              BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
-              if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
-                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
-                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
-              elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
-                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
-                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
-              fi
+            BREW_GLSLANG="$(brew --prefix glslang 2>/dev/null || true)"
+            if [ -n "$BREW_GLSLANG" ] && [ -x "$BREW_GLSLANG/bin/glslangValidator" ]; then
+              ln -sf "$BREW_GLSLANG/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
+            fi
+            BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
+            if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
+              ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
+              ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
+            elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
+              ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
+              ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
             fi
           else
             echo "Homebrew not installed; bootstrapping zero-sudo prebuilt ARM64 toolchain into $TOOLS ..."
-            # 1. Python >= 3.11 (for tomllib in ./unixnu)
-            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+            # 1. Python 3.11-3.13 (for tomllib in ./unixnu and Meson/Mako compatibility)
+            if ! python3 -c "import sys; assert (3, 11) <= sys.version_info < (3, 14)" 2>/dev/null; then
               if [ ! -x "$TOOLS/python/bin/python3" ]; then
                 echo "Installing standalone Python 3.12.16 ARM64..."
                 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
@@ -425,7 +427,34 @@ jobs:
               rm -rf /tmp/zstd-src
             fi
 
-            # 7. Minimal brew shim ONLY for `brew --prefix llvm` called by UniXNU scripts
+            # 7. glslangValidator (Khronos glslang 16.7.0 macOS universal release)
+            if ! command -v glslangValidator >/dev/null 2>&1; then
+              echo "Installing Khronos glslang 16.7.0 macOS universal..."
+              dl_gh "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" /tmp/glslang.tar.gz
+              rm -rf /tmp/glslang-dist && mkdir -p /tmp/glslang-dist
+              tar -xzf /tmp/glslang.tar.gz -C /tmp/glslang-dist
+              cp /tmp/glslang-dist/bin/glslang "$TOOLS/bin/glslang"
+              chmod +x "$TOOLS/bin/glslang"
+              ln -sf "$TOOLS/bin/glslang" "$TOOLS/bin/glslangValidator"
+              rm -rf /tmp/glslang.tar.gz /tmp/glslang-dist
+            fi
+
+            # 8. GNU bison 3.8.2 ARM64 bottle (macOS /usr/bin/bison 2.3 lacks -Wcounterexamples required by Mesa)
+            if ! bison -Wcounterexamples --version >/dev/null 2>&1; then
+              echo "Installing GNU bison 3.8.2 ARM64 bottle..."
+              curl -fL --connect-timeout 10 --max-time 120 "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/bison-3.8.2.arm64_tahoe.bottle.tar.gz" -o /tmp/bison.tar.gz
+              rm -rf "$TOOLS/bison" && mkdir -p "$TOOLS/bison"
+              tar -xzf /tmp/bison.tar.gz --strip-components=2 -C "$TOOLS/bison"
+              rm -f /tmp/bison.tar.gz
+              cat > "$TOOLS/bin/bison" <<BISON_WRAP
+          #!/bin/bash
+          export BISON_PKGDATADIR="$TOOLS/bison/share/bison"
+          exec "$TOOLS/bison/bin/bison" "\$@"
+          BISON_WRAP
+              chmod +x "$TOOLS/bin/bison"
+            fi
+
+            # 9. Minimal brew shim ONLY for `brew --prefix llvm` called by UniXNU scripts
             cat > "$TOOLS/bin/brew" <<SHIM
           #!/bin/bash
           if [ "\$1" = "--prefix" ] && [ "\$2" = "llvm" ]; then
@@ -458,6 +487,10 @@ jobs:
               ;;
           esac
           which clang && clang --version | head -n 1
+          bison --version | sed -n '1p'
+          bison -Wcounterexamples --version >/dev/null
+          flex --version | sed -n '1p'
+          glslangValidator --version | sed -n '1p'
 
       - name: Sync repositories into persistent NVMe workspace
         run: |
@@ -970,38 +1003,13 @@ jobs:
           assert b"('options')" in kb, "FATAL: ArmDTPlatform::excludeList() missing ('options') in unprelinked kernel"
           PYDATA
 
-          # Build updated 4K ShengAudio.driver with responsive perceptual volume curve (fixes barely-audible bars 1-5)
-          if [ -f "UniXNU-sheng/scripts/build-sheng-audio-hal.py" ]; then
-            python3 - <<'PYVOL'
-          from pathlib import Path
-          p = Path("UniXNU-sheng/hal/ShengAudioPlugIn.c")
-          t = p.read_text(encoding="utf-8")
-          old = (
-              "static const Float32 kMinDb = -36.0f;\n"
-              "static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}\n"
-              "static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}\n"
-              "static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}"
-          )
-          new = (
-              "static const Float32 kMinDb = -26.0f;\n"
-              "static Float32 toDb(Float32 scalar) {const Float32 s = scalar < 0 ? 0 : scalar > 1 ? 1 : scalar; return s <= 0.0f ? kMinDb : kMinDb * (1.0f - powf(s, 0.55f));}\n"
-              "static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0.0f ? 1.0f : powf(1.0f - db / kMinDb, 1.0f / 0.55f);}\n"
-              "static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}"
-          )
-          t_norm = t.replace("\r\n", "\n")
-          assert old in t_norm, "Failed to match ShengAudioPlugIn.c volume curve"
-          p.write_text(t_norm.replace(old, new, 1), encoding="utf-8")
-          print("Patched ShengAudioPlugIn.c with responsive perceptual volume curve (-26..0 dB, s^0.55)")
-          PYVOL
-            python3 UniXNU-sheng/scripts/build-sheng-audio-hal.py artifacts/audio-hal arm64e-apple-macos27.0
-            if [ "$YUDI_HAL_PAGESIZE" != "4096" ]; then
-              codesign --force --sign - --pagesize "$YUDI_HAL_PAGESIZE" --identifier org.unixnu.sheng.audio artifacts/audio-hal/ShengAudio.driver
-              codesign --verify --strict artifacts/audio-hal/ShengAudio.driver
-              HAL_CDHASH=$(codesign --display --verbose=4 artifacts/audio-hal/ShengAudio.driver 2>&1 | awk -F= '/^CDHash=/{print $2}')
-              printf '{\n  "cdhash": "%s",\n  "pagesize": %s\n}\n' "$HAL_CDHASH" "$YUDI_HAL_PAGESIZE" > artifacts/audio-hal/trust.json
-              echo "Re-signed ShengAudio.driver for ${YUDI_HAL_PAGESIZE}B pages: CDHash=$HAL_CDHASH"
-            fi
-            git -C UniXNU-sheng checkout -- hal/ShengAudioPlugIn.c || true
+          # Build ShengAudio.driver with yudi linear perceived loudness curve (-60..0 dB) & symmetric S16 mixing
+          if [ -f "yudi-port-lab/scripts/build_yudi_audio_hal.py" ]; then
+            python3 yudi-port-lab/scripts/build_yudi_audio_hal.py \
+              --sheng UniXNU-sheng \
+              --out artifacts/audio-hal \
+              --target arm64e-apple-macos27.0 \
+              --pagesize "$YUDI_HAL_PAGESIZE"
           fi
 
           # Build YudiStats v4.0 + yudi-sleepd directly on M1 Pro (3s, zero cloud queue)
@@ -1100,9 +1108,14 @@ jobs:
           set -euo pipefail
           TOOLS="$HOME/yudi-tools"
           VENV="$TOOLS/turnip-venv"
-          if [ ! -x "$VENV/bin/meson" ]; then
-            echo "Bootstrapping isolated Python Meson venv at $VENV ..."
-            python3 -m venv "$VENV"
+          if [ -x "$TOOLS/bin/python3" ]; then
+            PY_BIN="$TOOLS/bin/python3"
+          else
+            PY_BIN="$(command -v python3.12 || command -v python3)"
+          fi
+          if [ ! -x "$VENV/bin/meson" ] || ! "$VENV/bin/python3" -c "import sys, mesonbuild, mako, yaml, packaging; assert (3, 11) <= sys.version_info < (3, 14)" 2>/dev/null; then
+            echo "Bootstrapping isolated Python Meson venv at $VENV using $PY_BIN ..."
+            rm -rf "$VENV" && "$PY_BIN" -m venv "$VENV"
             if [ "$RUNNER_MODE" != "self-hosted" ]; then
               "$VENV/bin/pip" install --upgrade pip || "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
               "$VENV/bin/pip" install meson mako pyyaml packaging \
@@ -1114,6 +1127,21 @@ jobs:
             fi
           fi
           export PATH="$VENV/bin:$PATH"
+
+          if ! command -v glslangValidator >/dev/null 2>&1 && command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+            brew install glslang
+            BREW_GLSLANG="$(brew --prefix glslang 2>/dev/null || true)"
+            if [ -n "$BREW_GLSLANG" ] && [ -x "$BREW_GLSLANG/bin/glslangValidator" ]; then
+              ln -sf "$BREW_GLSLANG/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
+            fi
+            hash -r
+          fi
+          "$VENV/bin/python3" --version
+          "$VENV/bin/meson" --version
+          glslangValidator --version | sed -n '1p'
+          bison --version | sed -n '1p'
+          bison -Wcounterexamples --version >/dev/null
+          flex --version | sed -n '1p'
 
           # Keep a clean build copy of TurnipMetal so kernel staging and userspace patching stay isolated
           TM_SRC="$WS_ROOT/TurnipMetal-userspace-src"
@@ -1163,7 +1191,18 @@ jobs:
               with urllib.request.urlopen(req, timeout=300) as resp:
                   return json.loads(resp.read().decode())
 
-          rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+              payload = json.dumps({
+                  "tag_name": tag,
+                  "name": "Yudi Self-Hosted CI Unprelinked Kernel Artifacts",
+                  "body": "Automated rolling open-source unprelinked XNU artifacts (zero Apple/vendor blobs).",
+                  "prerelease": True,
+              }).encode()
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases", payload)
           for asset in rel.get("assets", []):
               if asset["name"] == os.path.basename(tarball):
                   req = urllib.request.Request(asset["url"], headers=headers, method="DELETE")

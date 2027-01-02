@@ -102,6 +102,104 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             "        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);",
         ),
     ],
+    "compiler/precise.h": [
+        (
+            "nir_def *divide(nir_builder *, nir_def *x, nir_def *y);              // also of halves",
+            "// A constant for a sum or a maximum of halves. The hardware takes halves below 2^-14 for zero, and shaders keep their divisors away from\n"
+            "// zero with such: max(alpha, 0x1p-16h). The least that it does not lose stands in for them.\n"
+            "nir_def *keptFromZero(nir_builder *, nir_def *);\n\n"
+            "nir_def *divide(nir_builder *, nir_def *x, nir_def *y);              // also of halves",
+        ),
+    ],
+    "compiler/precise.cpp": [
+        (
+            "#include <cmath>\n"
+            "#include <initializer_list>",
+            "#include <algorithm>\n"
+            "#include <cmath>\n"
+            "#include <initializer_list>",
+        ),
+        (
+            "nir_def *divide(nir_builder *b, nir_def *x, nir_def *y) {",
+            "nir_def *keptFromZero(nir_builder *b, nir_def *x) {\n"
+            "    if (x->bit_size != 16 || !nir_def_is_const(x)) return x;\n"
+            "    nir_const_value lanes[NIR_MAX_VEC_COMPONENTS];\n"
+            "    std::copy_n(nir_def_as_load_const(x)->value, x->num_components, lanes);\n"
+            "    constexpr uint16_t leastNormal = 0x0400;\n"
+            "    for (unsigned i = 0; i < x->num_components; ++i)\n"
+            "        if (lanes[i].u16 && lanes[i].u16 < leastNormal) lanes[i].u16 = leastNormal;\n"
+            "    return nir_build_imm(b, x->num_components, 16, lanes);\n"
+            "}\n\n"
+            "nir_def *divide(nir_builder *b, nir_def *x, nir_def *y) {",
+        ),
+    ],
+    "compiler/builtins.cpp": [
+        (
+            "nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) { return nir_fsub(b, x, nir_fmul(b, y, nir_fround_even(b, nir_fdiv(b, x, y)))); }",
+            "nir_def *maximum(nir_builder *b, nir_def *x, nir_def *y) { return nir_fmax(b, precise::keptFromZero(b, x), precise::keptFromZero(b, y)); }\n"
+            "nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) { return nir_fsub(b, x, nir_fmul(b, y, nir_fround_even(b, nir_fdiv(b, x, y)))); }",
+        ),
+        (
+            '        {"fmin", N(nir_fmin(b, x[0], x[1]))}, {"fmax", N(nir_fmax(b, x[0], x[1]))}, {"minnum", N(nir_fmin(b, x[0], x[1]))}, {"maxnum", N(nir_fmax(b, x[0], x[1]))},\n'
+            '        {"fmin3", N(nir_fmin(b, nir_fmin(b, x[0], x[1]), x[2]))}, {"fmax3", N(nir_fmax(b, nir_fmax(b, x[0], x[1]), x[2]))},\n'
+            '        {"fmedian3", N(median(b, x, nir_fmin, nir_fmax))}, {"clamp", N(nir_fmin(b, nir_fmax(b, x[0], x[1]), x[2]))}, {"mix", A(nir_flrp(b, x[0], x[1], x[2]))},',
+            '        {"fmin", N(nir_fmin(b, x[0], x[1]))}, {"fmax", N(maximum(b, x[0], x[1]))}, {"minnum", N(nir_fmin(b, x[0], x[1]))}, {"maxnum", N(maximum(b, x[0], x[1]))},\n'
+            '        {"fmin3", N(nir_fmin(b, nir_fmin(b, x[0], x[1]), x[2]))}, {"fmax3", N(maximum(b, maximum(b, x[0], x[1]), x[2]))},\n'
+            '        {"fmedian3", N(median(b, x, nir_fmin, nir_fmax))}, {"clamp", N(nir_fmin(b, maximum(b, x[0], x[1]), x[2]))}, {"mix", A(nir_flrp(b, x[0], x[1], x[2]))},',
+        ),
+    ],
+    "compiler/translator.cpp": [
+        (
+            "    case I::FAdd: return {nir_fadd(&b, x(0), x(1))};\n"
+            "    case I::FSub: return {nir_fsub(&b, x(0), x(1))};\n"
+            "    case I::FMul: return {nir_fmul(&b, x(0), x(1))};\n"
+            "    case I::FDiv: return {cast<llvm::FPMathOperator>(i).hasAllowReciprocal() ? nir_fdiv(&b, x(0), x(1)) : precise::divide(&b, x(0), x(1))};",
+            "    case I::FAdd: return {nir_fadd(&b, precise::keptFromZero(&b, x(0)), precise::keptFromZero(&b, x(1)))};\n"
+            "    case I::FSub: return {nir_fsub(&b, x(0), x(1))};\n"
+            "    case I::FMul: return {nir_fmul(&b, x(0), x(1))};\n"
+            "    case I::FDiv: {\n"
+            "        // The reciprocal of a half above 2^14 is zero to the hardware, and that of one below 2^-16 infinite: halves never divide as such.\n"
+            "        const bool fast = cast<llvm::FPMathOperator>(i).hasAllowReciprocal() && t->getScalarSizeInBits() != 16;\n"
+            "        return {fast ? nir_fdiv(&b, x(0), x(1)) : precise::divide(&b, x(0), x(1))};\n"
+            "    }",
+        ),
+    ],
+    "tests/compiler/test_builtins.py": [
+        (
+            "    def test_types_without_a_register(self):",
+            '    def test_halves_that_the_hardware_takes_for_zero(self):\n'
+            '        """A divisor kept from zero with a half below the least normal one stays away from it, and a half divides by any other."""\n'
+            '        alphas = [0.0, 1.0, 0.5, 65504.0]\n'
+            '        got = self.evaluate("""%a = call fast half @air.fmax.f16(half %x0, half 0xH0100)\n'
+            '%r0 = fdiv fast half 0xH3C00, %a\n'
+            '%b = fadd fast half %x0, 0xH0011\n'
+            '%r1 = fdiv fast half 0xH7BFF, %b\n'
+            '%v = insertelement <2 x half> <half 0xH0000, half 0xH0000>, half %x0, i32 0\n'
+            '%c = call fast <2 x half> @air.clamp.v2f16(<2 x half> %v, <2 x half> <half 0xH0001, half 0xH0001>, <2 x half> <half 0xH3C00, half 0xH3C00>)\n'
+            '%r2 = extractelement <2 x half> %c, i32 1""", [H], [H] * 3, [alphas], """declare half @air.fmax.f16(half, half)\n'
+            'declare <2 x half> @air.clamp.v2f16(<2 x half>, <2 x half>, <2 x half>)""")\n'
+            '        self.assertEqual([2.0 ** 14, 1.0, 2.0, 2.0 ** -16], got[0])\n'
+            '        self.assertEqual([inf, 65504.0, inf, 1.0], got[1])\n'
+            '        self.assertEqual([2.0 ** -14] * 4, got[2])\n\n'
+            '    def test_types_without_a_register(self):',
+        ),
+    ],
+    "tests/conformance/cases/Arithmetic.mm": [
+        (
+            'CASE("arithmetic.control-flow") {',
+            'CASE("arithmetic.halves-beside-zero") {\n'
+            '    // Shaders keep the alpha they divide by from zero with a half that is no normal number. Taken for zero, it makes the colour of what is\n'
+            '    // transparent infinite, and that times the alpha NaN. min(y, 0.0f) is a zero that the compiler does not know.\n'
+            '    run({\n'
+            '        {"uint(as_type<ushort>(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) * half(min(y, 0.0f))))", WANTED(0)},\n'
+            '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) > 0x1p11h)", WANTED(1)},\n'
+            '        {"uint(0.25h / max(half(min(y, 0.0f)), 0x1p-16h) < 0x1p15h)", WANTED(1)},\n'
+            '        {"uint(0x1p15h / (0x1p15h + half(min(y, 0.0f))) * 4)", WANTED(4)},\n'
+            '    });\n'
+            '}\n\n'
+            'CASE("arithmetic.control-flow") {',
+        ),
+    ],
 }
 
 KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {

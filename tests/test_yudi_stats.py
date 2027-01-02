@@ -53,6 +53,16 @@ class TestYudiStats(unittest.TestCase):
             "HiDpiTier(width: 1920, height: 1200",
             # Single unified OTA
             "model.checkOtaManifest()",
+            # Screen-authoritative speaker rotation sync (YudiStats -> ShengAudio -> YudiAudioProbe)
+            "cachedAudioSvc",
+            "lastSyncedSpeakerAngle",
+            "currentActiveDisplayAngle()",
+            "CGDisplayRotation(CGMainDisplayID())",
+            "(now - lastRotateTime) >= 0.8",
+            "syncSpeakerRotation(",
+            '"ShengAudio"',
+            '"YudiSpeakerRotation"',
+            "IORegistryEntrySetCFProperty",
         ):
             self.assertIn(needle, src, f"missing YudiStatsV3.swift invariant: {needle}")
         # Legacy hardcoded v1.1.0 updater and mislabeled TrackpadMomentumScroll must be gone
