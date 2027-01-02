@@ -269,9 +269,37 @@ class TestYudiOnTabletInstaller(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"Expected failure for {gpu_sym}=m"):
                     kverify.check_kconfig(p, is_fragment=False)
 
-            # 5. Duplicate fragment key rejected
-            dup_frag = tdp / "dup_fragment.config"
+            # 5. Promptless DRM_AUX_BRIDGE & DP-altmode mux/bridge symbols rejected
+            for val in ("m", "y"):
+                bad = dict(base)
+                bad["CONFIG_DRM_AUX_BRIDGE"] = val
+                p = tdp / f"aux_bridge_{val}.config"
+                p.write_text(self._render_kconfig(bad), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Expected failure for CONFIG_DRM_AUX_BRIDGE={val}"):
+                    kverify.check_kconfig(p, is_fragment=False)
+
             frag_txt = (INSTALLER / "kernel/yudi_installer.config").read_text(encoding="utf-8")
+            for sym in (
+                "CONFIG_DRM_DISPLAY_CONNECTOR",
+                "CONFIG_PHY_QCOM_QMP_COMBO",
+                "CONFIG_TYPEC_MUX_NB7VPQ904M",
+                "CONFIG_TYPEC_MUX_PTN36502",
+            ):
+                for val in ("m", "y"):
+                    bad = dict(base)
+                    bad[sym] = val
+                    p = tdp / f"modpost_{sym}_{val}.config"
+                    p.write_text(self._render_kconfig(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError, msg=f"Expected failure for {sym}={val}"):
+                        kverify.check_kconfig(p, is_fragment=False)
+                omitted_frag = tdp / f"omitted_{sym}.config"
+                omitted_lines = [ln for ln in frag_txt.splitlines() if sym not in ln]
+                omitted_frag.write_text("\n".join(omitted_lines) + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Expected failure when {sym} is omitted from fragment"):
+                    kverify.check_kconfig(omitted_frag, is_fragment=True)
+
+            # 6. Duplicate fragment key rejected
+            dup_frag = tdp / "dup_fragment.config"
             dup_frag.write_text("# CONFIG_DRM is not set\n" + frag_txt, encoding="utf-8")
             with self.assertRaises(ValueError):
                 kverify.check_kconfig(dup_frag, is_fragment=True)
@@ -408,13 +436,22 @@ printf '%s\\n' "$OUT"
                 finally:
                     target.write_bytes(data)
 
-            # Negative: forbidden modules present
-            for bad_ko in ("msm.ko", "simpledrm.ko", "nouveau.ko", "kirin_drm.ko", "tidss.ko"):
+            # Negative: forbidden modules present on disk
+            for bad_ko in (
+                "msm.ko",
+                "simpledrm.ko",
+                "nouveau.ko",
+                "kirin_drm.ko",
+                "tidss.ko",
+                "aux-bridge.ko",
+                "display-connector.ko",
+            ):
                 bad_path = kdir / bad_ko
                 bad_path.write_bytes(b"BAD")
                 try:
-                    with self.assertRaises(ValueError, msg=f"Expected failure when {bad_ko} is present"):
+                    with self.assertRaises(ValueError, msg=f"Expected failure when {bad_ko} is present") as ctx:
                         kverify.check_modules(mod_root, depmod_bin=depmod_shim, modprobe_bin=modprobe_ok)
+                    self.assertIn("Forbidden kernel modules present", str(ctx.exception))
                 finally:
                     bad_path.unlink()
 
@@ -423,8 +460,8 @@ printf '%s\\n' "$OUT"
             with self.assertRaises(subprocess.CalledProcessError):
                 kverify.check_modules(mod_root, depmod_bin=depmod_fail, modprobe_bin=modprobe_ok)
 
-            # Negative: forbidden DRM/bridge module pulled transitively into closure
-            for closure_bad in ("drm.ko", "aux-bridge.ko", "aux-hpd-bridge.ko"):
+            # Negative: forbidden DRM/bridge/altmode module pulled transitively into closure
+            for closure_bad in ("drm.ko", "aux-hpd-bridge.ko", "pmic_glink_altmode.ko"):
                 closure_ko = kdir / closure_bad
                 closure_ko.write_bytes(b"BADCLOSURE")
                 modprobe_closure = self._write_exec_shim(
@@ -455,8 +492,9 @@ exec "{modprobe_ok}" -C "$CFG" -d "$ROOT" -S "$KREL" --show-depends "$MOD"
                     with self.assertRaises(
                         ValueError,
                         msg=f"Expected failure when pmic_glink closure pulls {closure_bad}",
-                    ):
+                    ) as ctx:
                         kverify.check_modules(mod_root, depmod_bin=depmod_shim, modprobe_bin=modprobe_closure)
+                    self.assertIn("pulled forbidden module", str(ctx.exception))
                 finally:
                     closure_ko.unlink()
 

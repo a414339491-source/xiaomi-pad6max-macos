@@ -104,11 +104,17 @@ FRAGMENT_EXPLICIT_UNSET: tuple[str, ...] = (
     "CONFIG_DRM_CDNS_MHDP8546",
     "CONFIG_DRM_DW_HDMI_AHB_AUDIO",
     "CONFIG_DRM_DW_HDMI_CEC",
+    "CONFIG_DRM_DISPLAY_CONNECTOR",
+    # Type-C DP-altmode mux / combo PHY drivers that select promptless DRM_AUX_BRIDGE
+    "CONFIG_PHY_QCOM_QMP_COMBO",
+    "CONFIG_TYPEC_MUX_NB7VPQ904M",
+    "CONFIG_TYPEC_MUX_PTN36502",
 )
 
 EXTRA_FORBIDDEN_ACTIVE: tuple[str, ...] = (
     "CONFIG_DRM_AMDGPU",
     "CONFIG_DRM_RADEON",
+    "CONFIG_DRM_AUX_BRIDGE",
 )
 
 REQUIRED_MODULE_STEMS: tuple[str, ...] = (
@@ -141,12 +147,13 @@ FORBIDDEN_MODULE_STEMS: tuple[str, ...] = (
     "etnaviv",
     "kirin_drm",
     "tidss",
+    "aux_bridge",
+    "display_connector",
 )
 
 FORBIDDEN_CLOSURE_STEMS: frozenset[str] = frozenset(FORBIDDEN_MODULE_STEMS) | {
     "drm",
     "pmic_glink_altmode",
-    "aux_bridge",
     "aux_hpd_bridge",
     "drm_aux_hpd_bridge",
 }
