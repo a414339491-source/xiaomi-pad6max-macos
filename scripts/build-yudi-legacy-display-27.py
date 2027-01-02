@@ -806,6 +806,25 @@ for old_s, new_s, lbl in (
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
         nld_txt = nld_txt.replace(old_s, new_s, 1)
 
+# Match the multi-layer hard rejection after producer synchronization.
+single_slot = '''            const int slot=directSlot(surface,memory);
+            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+'''
+single_reject = '''            if(slot==-2) {
+                // A registered UBWC mapping failed. Never present it as linear.
+                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);
+                transferred=true;
+                finishTransfer(request,true,mach_absolute_time());
+                return;
+            }
+'''
+single_direct = '            if(slot>=0) {'
+require(nld_txt.count(single_slot) == 1, 'NativeLegacyDisplay.cpp ambiguous single-layer slot')
+if single_slot + single_direct in nld_txt:
+    nld_txt = nld_txt.replace(single_slot, single_slot + single_reject, 1)
+require(single_slot + single_reject + single_direct in nld_txt,
+        'NativeLegacyDisplay.cpp unexpected single-layer fallback')
+
 nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
