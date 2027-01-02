@@ -257,10 +257,10 @@ jobs:
           TOOLS="$HOME/yudi-tools"
           mkdir -p "$TOOLS/bin"
           export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-          echo "$TOOLS/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
           echo "/usr/local/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
 
           echo "Host: $(uname -m) | $(sw_vers -productVersion) ($(sw_vers -buildVersion)) | CPUs=$(sysctl -n hw.ncpu) | RAM=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
           xcodebuild -version
@@ -270,13 +270,13 @@ jobs:
           if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
             echo "Using system Homebrew: $(command -v brew)"
             NEED_BREW=""
-            for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd python@3.12; do
+            for pkg in dtc llvm lld cmake ninja bison glslang pkgconf unifdef openssl@3 zstd python@3.12; do
               brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
             done
             if [ -n "$NEED_BREW" ]; then
               brew install $NEED_BREW
             fi
-            # Symlink ONLY keg-only LLVM binutils / LLD / bison / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
+            # Symlink ONLY keg-only LLVM binutils / LLD / bison / glslang / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
             BREW_LLVM="$(brew --prefix llvm)"
             BREW_LLD="$(brew --prefix lld 2>/dev/null || printf '%s' "$BREW_LLVM")"
             for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as; do
@@ -293,20 +293,22 @@ jobs:
             if [ -n "$BREW_BISON" ] && [ -x "$BREW_BISON/bin/bison" ]; then
               ln -sf "$BREW_BISON/bin/bison" "$TOOLS/bin/bison"
             fi
-            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
-              BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
-              if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
-                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
-                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
-              elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
-                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
-                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
-              fi
+            BREW_GLSLANG="$(brew --prefix glslang 2>/dev/null || true)"
+            if [ -n "$BREW_GLSLANG" ] && [ -x "$BREW_GLSLANG/bin/glslangValidator" ]; then
+              ln -sf "$BREW_GLSLANG/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
+            fi
+            BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
+            if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
+              ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
+              ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
+            elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
+              ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
+              ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
             fi
           else
             echo "Homebrew not installed; bootstrapping zero-sudo prebuilt ARM64 toolchain into $TOOLS ..."
-            # 1. Python >= 3.11 (for tomllib in ./unixnu)
-            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+            # 1. Python 3.11..3.13 (for tomllib in ./unixnu and Meson compatibility)
+            if ! python3 -c "import sys; assert (3, 11) <= sys.version_info < (3, 14)" 2>/dev/null; then
               if [ ! -x "$TOOLS/python/bin/python3" ]; then
                 echo "Installing standalone Python 3.12.16 ARM64..."
                 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
@@ -441,8 +443,13 @@ jobs:
           hash -r
           echo "=== VERIFIED TOOLCHAIN ==="
           python3 --version
-          cmake --version | head -n 1
+          cmake --version | head -n 1 || true
           ninja --version
+          bison --version | head -n 1 || true
+          flex --version | head -n 1 || true
+          if command -v glslangValidator >/dev/null 2>&1; then
+            glslangValidator -v 2>&1 | head -n 1 || true
+          fi
           unifdef -V 2>&1 | head -n 1 || true
           llvm-objcopy --version | head -n 1
           if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
@@ -1089,9 +1096,15 @@ jobs:
           set -euo pipefail
           TOOLS="$HOME/yudi-tools"
           VENV="$TOOLS/turnip-venv"
-          if [ ! -x "$VENV/bin/meson" ]; then
-            echo "Bootstrapping isolated Python Meson venv at $VENV ..."
-            python3 -m venv "$VENV"
+          if [ -x "$TOOLS/bin/python3" ]; then
+            PY_BIN="$TOOLS/bin/python3"
+          else
+            PY_BIN="$(command -v python3.12 || command -v python3)"
+          fi
+          if [ ! -x "$VENV/bin/meson" ] || ! "$VENV/bin/python3" -c "import sys, mesonbuild, mako, yaml, packaging; assert (3, 11) <= sys.version_info < (3, 14)" 2>/dev/null; then
+            echo "Bootstrapping isolated Python Meson venv at $VENV using $PY_BIN ..."
+            rm -rf "$VENV"
+            "$PY_BIN" -m venv "$VENV"
             if [ "$RUNNER_MODE" != "self-hosted" ]; then
               "$VENV/bin/pip" install --upgrade pip || "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
               "$VENV/bin/pip" install meson mako pyyaml packaging \
@@ -1103,6 +1116,36 @@ jobs:
             fi
           fi
           export PATH="$VENV/bin:$PATH"
+
+          if ! command -v glslangValidator >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+              echo "Installing glslang via Homebrew for glslangValidator ..."
+              brew install glslang
+              BREW_GLSLANG="$(brew --prefix glslang 2>/dev/null || true)"
+              if [ -n "$BREW_GLSLANG" ] && [ -x "$BREW_GLSLANG/bin/glslangValidator" ]; then
+                ln -sf "$BREW_GLSLANG/bin/glslangValidator" "$TOOLS/bin/glslangValidator"
+              fi
+              hash -r
+            fi
+          fi
+          if ! command -v glslangValidator >/dev/null 2>&1; then
+            echo "FATAL: glslangValidator not found in PATH (required to compile Mesa Freedreno/Turnip shaders)" >&2
+            exit 1
+          fi
+          if ! command -v bison >/dev/null 2>&1; then
+            echo "FATAL: bison not found in PATH" >&2
+            exit 1
+          fi
+          if ! command -v flex >/dev/null 2>&1; then
+            echo "FATAL: flex not found in PATH" >&2
+            exit 1
+          fi
+          echo "=== TURNIPMETAL BUILD TOOLS ==="
+          "$VENV/bin/python3" --version
+          "$VENV/bin/meson" --version
+          bison --version | head -n 1 || true
+          flex --version | head -n 1 || true
+          glslangValidator -v 2>&1 | head -n 1 || true
 
           # Keep a clean build copy of TurnipMetal so kernel staging and userspace patching stay isolated
           TM_SRC="$WS_ROOT/TurnipMetal-userspace-src"
