@@ -12,9 +12,15 @@ class TestYudiIris2Video(unittest.TestCase):
     def test_vpu2_packets_and_unpublished_av1(self) -> None:
         venus = (REPO / "scripts/yudi_patches/video_venus.py").read_text(encoding="utf-8")
         self.assertIn("HFI_PROP_OPB_ENABLE", venus)
-        self.assertIn("s->encoder && type == QcomIrisBufComv && !release", venus)
+        self.assertIn("false && type == QcomIrisBufComv && !release", venus)
         self.assertIn("VPU3 count property", venus)
         self.assertIn("HFI_PROP_BUFFER_HOST_MAX_COUNT", venus)
+        self.assertIn("reset_ahb2axi_bridge", venus)
+        self.assertIn("qcom_iris_vpu2_unhalt", venus)
+        self.assertIn("HFI_LEVEL_NONE", venus)
+        self.assertIn("set_quality_mode", venus)
+        self.assertIn("IrisCidSpeedOverQuality", venus)
+        self.assertIn("inst->codec == V4L2_PIX_FMT_HEVC", venus)
         self.assertIn("q.max_mbpf = (4096 * 4096) / 256;", venus)
         self.assertIn("s->operating_rate = encoder ? 30 : 60;", venus)
         self.assertIn("MaxWidth = 4096, MaxHeight = 4096", venus)
@@ -67,12 +73,23 @@ class TestYudiIris2Video(unittest.TestCase):
             "claimInvalidateReply",
             "yudi_h264_enc_ok",
             "yudi_hevc_enc_ok",
+            "lookupRefused",
+            "processSurfaceClient(int pid, const IOUserClient *exclude = nullptr)",
+            "view.base != ~0ULL",
+            "const bool prepared = memory && memory->prepare() == kIOReturnSuccess;",
+            "startEncoderQueues",
+            "failEncoder",
+            "EncoderForceKeyframe",
+            "EncoderProperties",
         ):
             self.assertIn(sym, venus)
         self.assertIn("h264_enc=%u/%u/%u/%u hevc_enc=%u/%u/%u/%u", stage)
         self.assertIn("kVTCompressionPropertyKey_RealTime", enc_tool)
         self.assertIn("kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder", enc_tool)
         self.assertIn("VTCompressionSessionInvalidate", enc_tool)
+        self.assertIn("errors=%u first_err=%d", enc_tool)
+        self.assertIn("--global-surface", enc_tool)
+        self.assertIn("--repeat-after-ms", enc_tool)
 
 
 if __name__ == "__main__":

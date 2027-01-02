@@ -41,6 +41,43 @@ VIDEO_CC_REPLS = [
         'static const uint32_t mvs0_rates[] = {720000000u, 1014000000u, 1098000000u, 1332000000u, 1600000000u};',
         'static const uint32_t mvs0_rates[] = {576000000u, 720000000u, 1014000000u, 1098000000u, 1332000000u};',
     ),
+    # SM8450/SM8475 videocc-sm8450.c: dual-reset AHB2AXI bridge (GCC_VIDEO_AXI0 + MVS0C ARES) on both controller on & off.
+    (
+        '/* qcom_reset assert/deassert of a CBCR ARES bit with its udelay. */\n'
+        'static void ares_pulse(const struct sm8550_video_cc_io *io, enum sm8550_video_cc_window w, uint32_t cbcr, unsigned us)\n'
+        '{\n'
+        '    update(io, w, cbcr, CBCR_ARES, CBCR_ARES);\n'
+        '    io->delay_us(io->context, us);\n'
+        '    update(io, w, cbcr, CBCR_ARES, 0);\n'
+        '    io->delay_us(io->context, us);\n'
+        '}',
+        '/* SM8450/SM8475 (iris_vpu2.c / videocc-sm8450.c): assert both GCC_VIDEO_AXI0 and MVS0C ARES, then deassert both. */\n'
+        'static void reset_ahb2axi_bridge(const struct sm8550_video_cc_io *io)\n'
+        '{\n'
+        '    update(io, Sm8550VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES);\n'
+        '    io->delay_us(io->context, 1000);\n'
+        '    update(io, Sm8550VideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES);\n'
+        '    io->delay_us(io->context, 1000);\n'
+        '    update(io, Sm8550VideoCc, Mvs0cCbcr, CBCR_ARES, 0);\n'
+        '    update(io, Sm8550VideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, 0);\n'
+        '    io->delay_us(io->context, 10);\n'
+        '}',
+    ),
+    (
+        '    if (!gdsc_on(io, Mvs0cGdscr)) return fail(s, Sm8550VideoStepMvs0cGdsc, rd(io, Sm8550VideoCc, Mvs0cGdscr + GDSC_CFG));\n'
+        '    ares_pulse(io, Sm8550VideoGcc, GccVideoAxi0Cbcr, 1000);',
+        '    if (!gdsc_on(io, Mvs0cGdscr)) return fail(s, Sm8550VideoStepMvs0cGdsc, rd(io, Sm8550VideoCc, Mvs0cGdscr + GDSC_CFG));\n'
+        '    reset_ahb2axi_bridge(io);',
+    ),
+    (
+        '    branch(io, Sm8550VideoCc, Mvs0cCbcr, false, false, false);\n'
+        '    branch(io, Sm8550VideoGcc, GccVideoAxi0Cbcr, false, true, true);\n'
+        '    rcg_park(io, Mvs0Rcg);',
+        '    branch(io, Sm8550VideoCc, Mvs0cCbcr, false, false, false);\n'
+        '    branch(io, Sm8550VideoGcc, GccVideoAxi0Cbcr, false, true, true);\n'
+        '    reset_ahb2axi_bridge(io);\n'
+        '    rcg_park(io, Mvs0Rcg);',
+    ),
     # SM8450/SM8475 videocc-sm8450.c GDSCs do NOT set POLL_CFG_GDSCR: poll PWR_ON (bit 31) at gdscr+0x0.
     (
         '/* gdsc_check_status with POLL_CFG_GDSCR */\n'
@@ -250,7 +287,71 @@ VIDEO_PROBE_REPLS = [
     ),
 ]
 
+QCOM_IRIS_VPU_H_VPU2_REPLS = [
+    (
+        '/* iris_vpu_set_preset_registers and iris_vpu_interrupt_init */\n'
+        'void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *);',
+        '/* SM8450/SM8475 VPU 2.0: clear CTL_AXI_CLK_HALT | CTL_CLK_HALT in WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG (0xc0014) */\n'
+        'void qcom_iris_vpu2_unhalt(const struct qcom_iris_vpu_io *);\n'
+        '/* iris_vpu_set_preset_registers and iris_vpu_interrupt_init */\n'
+        'void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *);',
+    ),
+]
+
+IRIS_VPU_VPU2_REPLS = [
+    (
+        'void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)',
+        'void qcom_iris_vpu2_unhalt(const struct qcom_iris_vpu_io *io)\n'
+        '{\n'
+        '    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG,\n'
+        '       rd(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG) & ~(CTL_AXI_CLK_HALT | CTL_CLK_HALT));\n'
+        '    io->delay_us(io->context, 20);\n'
+        '}\n'
+        '\n'
+        'void qcom_iris_vpu_preset(const struct qcom_iris_vpu_io *io)',
+    ),
+    (
+        'void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)\n'
+        '{\n'
+        '    wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);\n'
+        '    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);\n'
+        '    if (!poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;\n'
+        '    wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);\n'
+        '    if (!poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000)) return;\n'
+        '    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);\n'
+        '    if (!poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000)) return;\n'
+        '    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, CTL_AXI_CLK_HALT | CTL_CLK_HALT);\n'
+        '    wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, RESET_HIGH);\n'
+        '    wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, 0);\n'
+        '    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0);\n'
+        '}',
+        'void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)\n'
+        '{\n'
+        '    /* SM8450/SM8475 VPU 2.0: run full LPI sequence without early-aborting on poll timeouts,\n'
+        '     * pulse DEBUG_BRIDGE_LPI_CONTROL 7 -> 0, and omit NEO-only 0xc0018 QNS4PDXFIFO_RESET. */\n'
+        '    wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);\n'
+        '    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);\n'
+        '    (void)poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000);\n'
+        '    wr(io, WRAPPER_IRIS_CPU_NOC_LPI_CONTROL, REQ_POWER_DOWN_PREP);\n'
+        '    (void)poll(io, WRAPPER_IRIS_CPU_NOC_LPI_STATUS, 1, 1, 200, 2000);\n'
+        '    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 7u);\n'
+        '    (void)poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 7u, 7u, 200, 2000);\n'
+        '    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0u);\n'
+        '    (void)poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0u, 200, 2000);\n'
+        '    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, CTL_AXI_CLK_HALT | CTL_CLK_HALT);\n'
+        '    io->delay_us(io->context, 20);\n'
+        '    wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0u);\n'
+        '}',
+    ),
+]
+
 IRIS_CORE_VPU2_REPLS = [
+    # VPU 2.0: unhalt CTL_AXI_CLOCK_CONFIG (0xc0014) right before WRAPPER_PRESET on every power_on()
+    (
+        '    qcom_iris_vpu_preset(&c->vpu);',
+        '    qcom_iris_vpu2_unhalt(&c->vpu);\n'
+        '    qcom_iris_vpu_preset(&c->vpu);',
+    ),
     # VPU 2.0 (iris_vpu2.c): power_off_hw calls iris_vpu_power_off_hw (no VPU3-only 0x1f000 AON NOC reset)
     (
         '    qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);\n'
@@ -260,12 +361,32 @@ IRIS_CORE_VPU2_REPLS = [
     ),
 ]
 
+QCOM_IRIS_SESSION_H_VPU2_REPLS = [
+    (
+        '    bool color_described;',
+        '    bool color_described;\n'
+        '    bool enc_speed_first;',
+    ),
+]
+
 IRIS_SESSION_VPU2_REPLS = [
     # Iris2 receives the COMV buffer itself via CMD_BUFFER. The separate
-    # VPU3 count property (0x03000193) is absent from the SM8475 HFI ABI.
+    # VPU3 count property (0x03000193) is absent from the SM8475 HFI ABI for ALL sessions.
     (
         '    if (type == QcomIrisBufComv && !release) {',
-        '    if (s->encoder && type == QcomIrisBufComv && !release) {',
+        '    if (false && type == QcomIrisBufComv && !release) {',
+    ),
+    # SM8475 VPU 2.0 (msm_vidc_set_level): send HFI_LEVEL_NONE (0xffffffffu) when client did not set level.
+    (
+        '    case SetLevel: {\n'
+        '        const enum qcom_iris_cap l = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;\n'
+        '        return property_u32(s, s->caps[l].hfi_id, port, HFI_PAYLOAD_U32_ENUM, cap_value(s, l));\n'
+        '    }',
+        '    case SetLevel: {\n'
+        '        const enum qcom_iris_cap l = h264(s) ? QcomIrisCapLevelH264 : QcomIrisCapLevelHevc;\n'
+        '        return property_u32(s, s->caps[l].hfi_id, port, HFI_PAYLOAD_U32_ENUM,\n'
+        '                            client_set(s, l) ? cap_value(s, l) : 0xffffffffu /* HFI_LEVEL_NONE */);\n'
+        '    }',
     ),
     # SM8475 vidc/src/msm_vdec.c (oppo-source @ 80bbee035abb): AVC uses the
     # default 8-bit depth. HEVC/VP9 still need the bit-depth PSC property.
@@ -354,8 +475,8 @@ IRIS_SESSION_VPU2_REPLS = [
         'static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_LINEAR_STRIDE_SCANLINE,\n'
         '    HFI_PROP_SIGNAL_COLOR_INFO};',
     ),
-    # SM8475 VPU 2.0 (msm_venc.c): send HFI_PROP_QUALITY_MODE (HFI_MODE_MAX_QUALITY=1) on BITSTREAM port
-    # and apply encoder caps per-port so OUT-port caps are set only on start_output (after BITSTREAM_RESOLUTION).
+    # SM8475 VPU 2.0 (msm_venc.c): apply encoder caps per-port so OUT-port caps are set only on start_output
+    # (after BITSTREAM_RESOLUTION), and send HFI_PROP_QUALITY_MODE (0x03000148) strictly AFTER enc_output_internal.
     (
         'static int set_properties(struct qcom_iris_session *s, bool input)\n'
         '{\n'
@@ -369,17 +490,48 @@ IRIS_SESSION_VPU2_REPLS = [
         '    const int r = config_params(s, input);\n'
         '    if (r) return r;\n'
         '    if (s->encoder) {\n'
-        '        if (input) {\n'
-        '            (void)apply_setter(s, QcomIrisCapInputBufHostMaxCount);\n'
-        '        } else {\n'
-        '            apply_caps(s);\n'
-        '            (void)property_u32(s, 0x03000148u /* HFI_PROP_QUALITY_MODE */, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32_ENUM, 1u);\n'
-        '        }\n'
+        '        if (input) (void)apply_setter(s, QcomIrisCapInputBufHostMaxCount);\n'
+        '        else apply_caps(s);\n'
         '    } else {\n'
         '        apply_caps(s);\n'
         '    }\n'
         '    return 0;\n'
         '}',
+    ),
+    (
+        '/* iris_venc_streamon_output */\n'
+        'int qcom_iris_encoder_start_output(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (!s->encoder || (s->state != QcomIrisInit && s->state != QcomIrisInputStreaming)) return -EINVAL_;\n'
+        '    int r = set_properties(s, false);\n'
+        '    if (!r) r = persist(s, QcomIrisBufArp);\n'
+        '    if (!r) r = create_and_queue(s, enc_output_internal, COUNT(enc_output_internal));\n'
+        '    if (!r) r = session_start(s, false);',
+        'static int set_quality_mode(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    const uint32_t mbpf = ((s->crop_width + 15u) / 16u) * ((s->crop_height + 15u) / 16u);\n'
+        '    uint32_t mode = 2u; /* POWER_SAVE_MODE */\n'
+        '    if (!s->enc_speed_first && (!cap_value(s, QcomIrisCapGopSize) || (mbpf <= 8160u && mbpf * s->frame_rate <= 489600u)))\n'
+        '        mode = 1u; /* MAX_QUALITY_MODE */\n'
+        '    return property_u32(s, 0x03000148u /* HFI_PROP_QUALITY_MODE */, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32_ENUM, mode);\n'
+        '}\n'
+        '\n'
+        '/* iris_venc_streamon_output */\n'
+        'int qcom_iris_encoder_start_output(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (!s->encoder || (s->state != QcomIrisInit && s->state != QcomIrisInputStreaming)) return -EINVAL_;\n'
+        '    int r = set_properties(s, false);\n'
+        '    if (!r) r = persist(s, QcomIrisBufArp);\n'
+        '    if (!r) r = create_and_queue(s, enc_output_internal, COUNT(enc_output_internal));\n'
+        '    if (!r) r = set_quality_mode(s);\n'
+        '    if (!r) r = session_start(s, false);',
+    ),
+    # SM8475/SM8550 firmware ends an encoder HFI_CMD_DRAIN with flags == 0 (msm_vidc handle_session_drain accepts either).
+    (
+        '    case HFI_CMD_DRAIN:\n'
+        '        if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, HFI_ERROR_FATAL); break;}',
+        '    case HFI_CMD_DRAIN:\n'
+        '        if (!s->encoder && !(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, HFI_ERROR_FATAL); break;}',
     ),
     # SM8475 VPU 2.0 (msm_venc.c line 925 -> venus_hfi_session_command): encoder HFI_CMD_DRAIN matches decoder flags
     (
@@ -425,6 +577,16 @@ IRIS_BUFFERS_VPU2_REPLS = [
     (
         '    if (!q->encoder && q->codec == QcomIrisCodecHevc && type == QcomIrisBufPersist) size = ALIGN(size + NUM_HW_PIC_BUF * 768, DMA_ALIGNMENT);',
         '    /* SM8475 vpu20_4v uses the pinned persist size; the VPU3 768-byte pad is omitted. */',
+    ),
+    # HEVC encoder bitstream headroom (+25%) to prevent overflow on complex I-frames
+    (
+        '    if ((!frame_rc || bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) && bitstream_size < yuv_size)\n'
+        '        bitstream_size = (bitstream_size << 1);\n'
+        '    return ALIGN(bitstream_size, 4096);',
+        '    if ((!frame_rc || bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) && bitstream_size < yuv_size)\n'
+        '        bitstream_size = (bitstream_size << 1);\n'
+        '    if (inst->codec == V4L2_PIX_FMT_HEVC) bitstream_size += bitstream_size >> 2;\n'
+        '    return ALIGN(bitstream_size, 4096);',
     ),
 ]
 
@@ -526,6 +688,11 @@ IRIS_MEDIA_VPU2_REPLS = [
         '    }',
     ),
     (
+        '    if (control[0] == CidForceKeyFrame) return qcom_iris_encoder_request_sync_frame(&m->iris) ? Eio : 0;',
+        '    if (control[0] == CidForceKeyFrame) return qcom_iris_encoder_request_sync_frame(&m->iris) ? Eio : 0;\n'
+        '    if (control[0] == 0x08000001u /* IrisCidSpeedOverQuality */) { m->iris.enc_speed_first = control[1] != 0; return 0; }',
+    ),
+    (
         '    else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;\n'
         '    else return Einval;',
         '    else if (f->pixelformat == FourccAv1) return Einval; /* SM8475 Iris2 has no AV1 decoder */\n'
@@ -567,9 +734,76 @@ VTHOST_VPU2_REPLS = [
     ),
 ]
 
-# Yudi VideoToolbox low-latency encoder properties + #820 non-blocking dinv/einv retirement.
+# Yudi VideoToolbox low-latency encoder properties, IOSurface lookup/prepare fixes, & #820 non-blocking dinv/einv retirement.
 VTHOST_YUDI_REPLS = [
-    # 1. Session fields for non-blocking dinv (#820) and low-latency encoder controls
+    # 0. Harden processSurfaceClient (exclude s->surfaces, skip inactive clients, copyProperty+release) & lookupRefused + ~0ULL base guard
+    (
+        'IOUserClient *processSurfaceClient(int pid) {\n'
+        '    IOService *root = surfaceRoot();\n'
+        '    OSIterator *clients = root ? root->getClientIterator() : nullptr;\n'
+        '    if (!clients) return nullptr;\n'
+        '    char prefix[24];\n'
+        '    snprintf(prefix, sizeof prefix, "pid %d,", pid);\n'
+        '    IOUserClient *found = nullptr;\n'
+        '    while (OSObject *object = clients->getNextObject()) {\n'
+        '        IOUserClient *client = OSDynamicCast(IOUserClient, object);\n'
+        '        OSString *creator = client ? OSDynamicCast(OSString, client->getProperty(kIOUserClientCreatorKey)) : nullptr;\n'
+        '        if (creator && !strncmp(creator->getCStringNoCopy(), prefix, strlen(prefix))) {\n'
+        '            found = client;\n'
+        '            found->retain();\n'
+        '            break;\n'
+        '        }\n'
+        '    }\n'
+        '    clients->release();\n'
+        '    return found;\n'
+        '}',
+        'IOUserClient *processSurfaceClient(int pid, const IOUserClient *exclude = nullptr) {\n'
+        '    IOService *root = surfaceRoot();\n'
+        '    OSIterator *clients = root ? root->getClientIterator() : nullptr;\n'
+        '    if (!clients) return nullptr;\n'
+        '    char prefix[24];\n'
+        '    snprintf(prefix, sizeof prefix, "pid %d,", pid);\n'
+        '    IOUserClient *found = nullptr;\n'
+        '    while (OSObject *object = clients->getNextObject()) {\n'
+        '        IOUserClient *client = OSDynamicCast(IOUserClient, object);\n'
+        '        if (!client || client == exclude || client->isInactive()) continue;\n'
+        '        OSObject *prop = client->copyProperty(kIOUserClientCreatorKey);\n'
+        '        OSString *creator = OSDynamicCast(OSString, prop);\n'
+        '        const bool match = creator && !strncmp(creator->getCStringNoCopy(), prefix, strlen(prefix));\n'
+        '        if (prop) prop->release();\n'
+        '        if (match) {\n'
+        '            found = client;\n'
+        '            found->retain();\n'
+        '            break;\n'
+        '        }\n'
+        '    }\n'
+        '    clients->release();\n'
+        '    return found;\n'
+        '}',
+    ),
+    (
+        'bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,\n'
+        '                   IOReturn *outStatus = nullptr) {',
+        'bool lookupRefused(IOReturn status) { return status == kIOReturnNotPermitted || status == kIOReturnBadArgument; }\n'
+        '\n'
+        'bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,\n'
+        '                   IOReturn *outStatus = nullptr) {',
+    ),
+    (
+        '        good = view.id == id && view.base && view.size && view.planes == 2;\n'
+        '        if (!good) {\n'
+        '            failed(40, int32_t(view.planes));\n'
+        '            releaseSurface(client, id);\n'
+        '        }\n'
+        '    } else if (holder || status != kIOReturnNotPermitted) {',
+        '        good = view.id == id && view.base && view.base != ~0ULL && view.size && view.planes == 2;\n'
+        '        if (!good) {\n'
+        '            failed(40, int32_t(view.planes));\n'
+        '            releaseSurface(client, id);\n'
+        '        }\n'
+        '    } else if (holder || !lookupRefused(status)) {',
+    ),
+    # 1. Session fields for non-blocking dinv/einv (#820) and full EncoderProperties storage
     (
         '    bool stopping = false, workerRunning = false;',
         '    bool stopping = false, workerRunning = false;\n'
@@ -577,10 +811,17 @@ VTHOST_YUDI_REPLS = [
         '    uint64_t invalidateRequest = 0;',
     ),
     (
+        '    uint32_t encBitrate = 0, encGopSize = 0, encFrameRate = 0;\n'
+        '    uint32_t encFinishType = cc("ecfr");\n'
         '    int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;',
-        '    int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;\n'
-        '    bool encRealTime = false, encConstantBitRate = false;\n'
-        '    uint32_t encMaxKeySec = 0;',
+        '    uint32_t encFinishType = cc("ecfr");\n'
+        '    int32_t encFullRange = -1;\n'
+        '    static constexpr unsigned EncoderPropertyMax = 32;\n'
+        '    uint32_t encSet = 0;\n'
+        '    int64_t encValue[EncoderPropertyMax] = {};\n'
+        '    int32_t encProfile = 0, encLevel = -1;\n'
+        '    char encProfileName[40] = "";\n'
+        '    bool encFailed = false;',
     ),
     # 2. forgetDemt wakes dinv waiter when sentDemtCount reaches 0; track Demts during invalidation too
     (
@@ -709,61 +950,766 @@ VTHOST_YUDI_REPLS = [
         '\n'
         '// --- The encoder',
     ),
-    # 5. Low-latency encoder properties in applyEncoderControls + setEncoderProperty
+    # 5. Full EncoderProperties, 4-byte float plist, emul/ecop, profileLevel, encoderGop, delayed startEncoderQueues, failEncoder, feedFrame prepare() guard
     (
-        '    setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)\n'
-        '    if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);\n'
-        '    if (s->encGopSize) setEncoderCtrl(s, CidGopSize, s->encGopSize);',
-        '    setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)\n'
-        '    if (s->encRealTime || s->encConstantBitRate) {\n'
-        '        setEncoderCtrl(s, CidBitrateMode, 1);   // V4L2_MPEG_VIDEO_BITRATE_MODE_CBR\n'
-        '        setEncoderCtrl(s, CidPrependSpsPpsToIdr, 1);\n'
-        '    }\n'
-        '    if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);\n'
-        '    uint32_t gop = s->encGopSize;\n'
-        '    if (!gop && s->encMaxKeySec) {\n'
-        '        const uint64_t fps = s->encFrameRate ? s->encFrameRate : 30u;\n'
-        '        const uint64_t prod = uint64_t(s->encMaxKeySec) * fps;\n'
-        '        gop = prod > 0x7fffffffULL ? 0x7fffffffu : uint32_t(prod);\n'
-        '    }\n'
-        '    if (gop) setEncoderCtrl(s, CidGopSize, gop);',
+        '    CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,\n'
+        '    CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,\n'
+        '    CidPrependSpsPpsToIdr = 0x00990b84,',
+        '    CidH264MinQp = 0x00990a61, CidH264MaxQp = 0x00990a62, CidH264EntropyMode = 0x00990a65,\n'
+        '    CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,\n'
+        '    CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59,\n'
+        '    CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,\n'
+        '    CidPrependSpsPpsToIdr = 0x00990b84,\n'
+        '    IrisCidSpeedOverQuality = 0x08000001,',
     ),
     (
-        '    } else if (!strcmp(name, "ProfileLevel")) {',
-        '    } else if (!strcmp(name, "RealTime") && plistInt(val.value, val.size, iv)) {\n'
-        '        s->encRealTime = iv != 0;\n'
-        '        if (s->open && !s->outputStreaming && !s->captureStreaming && s->encRealTime) {\n'
+        'bool plistNodeInt(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {\n'
+        '    const uint8_t m = p[off];\n'
+        '    if (m == 0x08) { out = 0; return true; }\n'
+        '    if (m == 0x09) { out = 1; return true; }\n'
+        '    if ((m & 0xf0) == 0x10) {\n'
+        '        const uint32_t bytes = 1u << (m & 0x0f);\n'
+        '        if (bytes > 8 || off + 1 + bytes > n - 32) return false;\n'
+        '        out = int64_t(plistReadBE(p + off + 1, bytes));\n'
+        '        return true;\n'
+        '    }\n'
+        '    if ((m & 0xf0) == 0x20) {\n'
+        '        const uint32_t bytes = 1u << (m & 0x0f);\n'
+        '        if (bytes != 8 || off + 9 > n - 32) return false;\n'
+        '        const uint64_t bits = be64(p + off + 1);\n'
+        '        const int exp = int((bits >> 52) & 0x7ffu) - 1023;\n'
+        '        if (exp < 0) { out = 0; return true; }\n'
+        '        if (exp > 62) return false;\n'
+        '        const uint64_t mant = (bits & ((1ULL << 52) - 1)) | (1ULL << 52);\n'
+        '        const uint64_t mag = exp >= 52 ? (mant << (exp - 52)) : (mant >> (52 - exp));\n'
+        '        out = (bits >> 63) ? -int64_t(mag) : int64_t(mag);\n'
+        '        return true;\n'
+        '    }\n'
+        '    return false;\n'
+        '}\n'
+        '\n'
+        'bool plistInt(const uint8_t *p, uint32_t n, int64_t &out) {\n'
+        '    uint32_t offsetSize, refSize; uint64_t objects, top, table, off;\n'
+        '    if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;\n'
+        '    if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;\n'
+        '    return plistNodeInt(p, n, off, out);\n'
+        '}\n'
+        '\n'
+        'bool plistDictBool(const uint8_t *p, uint32_t n, const char *key, bool &out) {\n'
+        '    uint32_t offsetSize, refSize; uint64_t objects, top, table, off;\n'
+        '    if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;\n'
+        '    if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;\n'
+        '    if ((p[off] & 0xf0) != 0xd0) return false;\n'
+        '    uint64_t at = off + 1, count = 0;\n'
+        '    if (!plistLength(p, n, at, p[off], count)) return false;\n'
+        '    if (count > (n - 32 - at) / (2 * refSize)) return false;\n'
+        '    const size_t keyLen = strlen(key);\n'
+        '    for (uint64_t i = 0; i < count; ++i) {\n'
+        '        const uint64_t kRef = plistReadBE(p + at + i * refSize, refSize);\n'
+        '        const uint64_t vRef = plistReadBE(p + at + (count + i) * refSize, refSize);\n'
+        '        uint64_t kOff, vOff;\n'
+        '        if (!plistObjOffset(p, n, offsetSize, objects, table, kRef, kOff) ||\n'
+        '            !plistObjOffset(p, n, offsetSize, objects, table, vRef, vOff)) continue;\n'
+        '        if ((p[kOff] & 0xf0) != 0x50) continue;\n'
+        '        uint64_t kAt = kOff + 1, kLen = 0;\n'
+        '        if (!plistLength(p, n, kAt, p[kOff], kLen) || kAt + kLen > n - 32) continue;\n'
+        '        if (kLen != keyLen || memcmp(p + kAt, key, keyLen)) continue;\n'
+        '        int64_t iv = 0;\n'
+        '        if (!plistNodeInt(p, n, vOff, iv)) return false;\n'
+        '        out = iv != 0;\n'
+        '        return true;\n'
+        '    }\n'
+        '    return false;\n'
+        '}\n'
+        '\n'
+        'void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {\n'
+        '    uint32_t control[2] = {cid, val};\n'
+        '    (void)ioctl(s, IocSCtrl, control, sizeof control, sizeof control);\n'
+        '}\n'
+        '\n'
+        'void applyEncoderControls(Session *s) {\n'
+        '    if (s->encFrameRate) {\n'
+        '        uint32_t parm[51] = {};\n'
+        '        parm[0] = TypeOutputMplane;\n'
+        '        parm[3] = 1;\n'
+        '        parm[4] = s->encFrameRate;\n'
+        '        (void)ioctl(s, IocSParm, parm, sizeof parm, sizeof parm);\n'
+        '    }\n'
+        '    if (s->encProfile >= 0) setEncoderCtrl(s, hevcSession(s) ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));\n'
+        '    if (s->encLevel >= 0) setEncoderCtrl(s, hevcSession(s) ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));\n'
+        '    setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)\n'
+        '    if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);\n'
+        '    if (s->encGopSize) setEncoderCtrl(s, CidGopSize, s->encGopSize);\n'
+        '}\n'
+        '\n'
+        'void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {\n'
+        '    if (!s || !s->encoder) return;\n'
+        '    Param key, val;\n'
+        '    char name[96] = "";\n'
+        '    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name)) return;\n'
+        '    if (!param(m, n, cc(",val"), val)) return;\n'
+        '    int64_t iv = 0;\n'
+        '    if (!strcmp(name, "AverageBitRate") && plistInt(val.value, val.size, iv) && iv > 0) {\n'
+        '        s->encBitrate = iv > 245000000 ? 245000000u : uint32_t(iv);\n'
+        '        if (s->open) setEncoderCtrl(s, CidBitrate, s->encBitrate);\n'
+        '    } else if (!strcmp(name, "MaxKeyFrameInterval") && plistInt(val.value, val.size, iv) && iv > 0) {\n'
+        '        s->encGopSize = iv > 0x7fffffff ? 0x7fffffffu : uint32_t(iv);\n'
+        '        if (s->open) setEncoderCtrl(s, CidGopSize, s->encGopSize);\n'
+        '    } else if (!strcmp(name, "ExpectedFrameRate") && plistInt(val.value, val.size, iv) && iv > 0) {\n'
+        '        s->encFrameRate = iv > 240 ? 240u : uint32_t(iv);\n'
+        '    } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {\n'
+        '        // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.\n'
+        '        (void)iv;\n'
+        '        s->encAllowBFrames = 0;\n'
+        '        if (s->open && !s->outputStreaming && !s->captureStreaming) setEncoderCtrl(s, CidBFrames, 0);\n'
+        '    } else if (!strcmp(name, "ProfileLevel")) {\n'
+        '        char prof[64] = "";\n'
+        '        if (plistString(val.value, val.size, prof, sizeof prof)) {\n'
+        '            if (!hevcSession(s)) {\n'
+        '                if (!strncmp(prof, "H264_Baseline", 13)) s->encProfile = 0;\n'
+        '                else if (!strncmp(prof, "H264_Main", 9)) s->encProfile = 2;\n'
+        '                else if (!strncmp(prof, "H264_High", 9)) s->encProfile = 4;\n'
+        '            } else if (!strncmp(prof, "HEVC_Main10", 11) || !strncmp(prof, "HEVC_Main", 9)) {\n'
+        '                // Clamp HEVC_Main10 to HEVC_Main (0) until 10-bit P010 encoder input is wired,\n'
+        '                // keeping hvcC (bit_depth=8), HFI_COLOR_FMT_NV12, and feedFrame() consistent.\n'
+        '                s->encProfile = 0;\n'
+        '            }\n'
+        '            if (s->open && !s->outputStreaming && !s->captureStreaming && s->encProfile >= 0)\n'
+        '                setEncoderCtrl(s, hevcSession(s) ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));\n'
+        '        }\n'
+        '    }\n'
+        '}',
+        'bool hevcSession(const Session *s);\n'
+        '\n'
+        '// Number or bool with 16 fraction bits: CFNumbers arrive as integers or 4-byte (0x22) / 8-byte (0x23) reals.\n'
+        'bool plistNodeFixed(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {\n'
+        '    const uint8_t m = p[off];\n'
+        '    if (m == 0x08 || m == 0x09) { out = m == 0x09 ? (1LL << 16) : 0; return true; }\n'
+        '    const uint32_t bytes = 1u << (m & 0x0f);\n'
+        '    if (((m & 0xf0) != 0x10 && (m & 0xf0) != 0x20) || (m & 0x0f) > 3 || off + 1 + bytes > n - 32) return false;\n'
+        '    const uint64_t bits = plistReadBE(p + off + 1, bytes);\n'
+        '    if ((m & 0xf0) == 0x10) {\n'
+        '        const int64_t v = int64_t(bits);\n'
+        '        if (v > (1LL << 46) || v < -(1LL << 46)) return false;\n'
+        '        out = v * (1LL << 16);\n'
+        '        return true;\n'
+        '    }\n'
+        '    if (bytes != 4 && bytes != 8) return false;\n'
+        '    const int fraction = bytes == 8 ? 52 : 23, width = bytes == 8 ? 11 : 8;\n'
+        '    const int exponent = int((bits >> fraction) & ((1u << width) - 1)) - ((1 << (width - 1)) - 1);\n'
+        '    if (exponent > 45) return false;\n'
+        '    const uint64_t mantissa = (bits & ((1ULL << fraction) - 1)) | (1ULL << fraction);\n'
+        '    const int shift = exponent - fraction + 16;\n'
+        '    const uint64_t magnitude = shift >= 0 ? (mantissa << shift) : (shift > -64 ? (mantissa >> -shift) : 0);\n'
+        '    out = (bits >> (bytes * 8 - 1)) ? -int64_t(magnitude) : int64_t(magnitude);\n'
+        '    return true;\n'
+        '}\n'
+        '\n'
+        'bool plistNodeInt(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {\n'
+        '    int64_t fixed = 0;\n'
+        '    if (!plistNodeFixed(p, n, off, fixed)) return false;\n'
+        '    out = fixed >= 0 ? (fixed >> 16) : -((-fixed) >> 16);\n'
+        '    return true;\n'
+        '}\n'
+        '\n'
+        'bool plistNodeString(const uint8_t *p, uint32_t n, uint64_t off, char *out, uint32_t outSize) {\n'
+        '    if ((p[off] & 0xf0) != 0x50) return false;\n'
+        '    uint64_t at = off + 1, length = 0;\n'
+        '    if (!plistLength(p, n, at, p[off], length) || at + length > n - 32 || length >= outSize) return false;\n'
+        '    memcpy(out, p + at, length);\n'
+        '    out[length] = 0;\n'
+        '    return true;\n'
+        '}\n'
+        '\n'
+        'template <typename Visit> bool plistEachEntry(const uint8_t *p, uint32_t n, Visit visit) {\n'
+        '    uint32_t offsetSize, refSize; uint64_t objects, top, table, off;\n'
+        '    if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;\n'
+        '    if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;\n'
+        '    if ((p[off] & 0xf0) != 0xd0) return false;\n'
+        '    uint64_t at = off + 1, count = 0;\n'
+        '    if (!plistLength(p, n, at, p[off], count)) return false;\n'
+        '    if (count > (n - 32 - at) / (2 * refSize)) return false;\n'
+        '    for (uint64_t i = 0; i < count; ++i) {\n'
+        '        const uint64_t kRef = plistReadBE(p + at + i * refSize, refSize);\n'
+        '        const uint64_t vRef = plistReadBE(p + at + (count + i) * refSize, refSize);\n'
+        '        uint64_t kOff, vOff;\n'
+        '        char name[64];\n'
+        '        if (plistObjOffset(p, n, offsetSize, objects, table, kRef, kOff) &&\n'
+        '            plistObjOffset(p, n, offsetSize, objects, table, vRef, vOff) &&\n'
+        '            plistNodeString(p, n, kOff, name, sizeof name))\n'
+        '            visit(static_cast<const char *>(name), vOff);\n'
+        '    }\n'
+        '    return true;\n'
+        '}\n'
+        '\n'
+        'bool plistTop(const uint8_t *p, uint32_t n, uint64_t &off) {\n'
+        '    uint32_t offsetSize, refSize; uint64_t objects, top, table;\n'
+        '    return plistMeta(p, n, offsetSize, refSize, objects, top, table) && plistObjOffset(p, n, offsetSize, objects, table, top, off);\n'
+        '}\n'
+        '\n'
+        'constexpr struct { const char *name; char type; } EncoderProperties[] = {\n'
+        '    {"AverageBitRate", \'n\'}, {"ConstantBitRate", \'n\'}, {"ExpectedFrameRate", \'n\'}, {"MaxKeyFrameInterval", \'n\'},\n'
+        '    {"MaxKeyFrameIntervalDuration", \'n\'}, {"AllowFrameReordering", \'b\'}, {"AllowOpenGOP", \'b\'}, {"AllowTemporalCompression", \'b\'},\n'
+        '    {"MinAllowedFrameQP", \'n\'}, {"MaxAllowedFrameQP", \'n\'}, {"PrioritizeEncodingSpeedOverQuality", \'b\'}, {"ProfileLevel", \'e\'},\n'
+        '    {"H264EntropyMode", \'e\'}, {"RealTime", \'b\'},\n'
+        '    // Accepted cleanly with no hardware stream change\n'
+        '    {"MaximizePowerEfficiency", \'b\'}, {"Priority", \'n\'}, {"InputPixelFormat", \'n\'}, {"MaximumRealTimeFrameRate", \'n\'},\n'
+        '    {"RelaxAverageBitRateTarget", \'b\'}, {"MinimizeMemoryUsage", \'b\'}, {"SourceFrameCount", \'n\'},\n'
+        '    {"QuantizationScalingMatrixPreset", \'n\'}, {"BaseLayerFrameRate", \'n\'},\n'
+        '};\n'
+        'enum : unsigned {\n'
+        '    PropAverageBitRate, PropConstantBitRate, PropExpectedFrameRate, PropMaxKeyFrameInterval, PropMaxKeyFrameIntervalDuration,\n'
+        '    PropAllowFrameReordering, PropAllowOpenGOP, PropAllowTemporalCompression, PropMinAllowedFrameQP, PropMaxAllowedFrameQP,\n'
+        '    PropSpeedOverQuality, PropProfileLevel, PropH264EntropyMode, PropRealTime,\n'
+        '    PropCount = sizeof EncoderProperties / sizeof EncoderProperties[0],\n'
+        '};\n'
+        'static_assert(PropCount <= Session::EncoderPropertyMax);\n'
+        'constexpr uint32_t DefaultBitRate = 20000000, DefaultGop = 2 * 30 - 1;\n'
+        '\n'
+        'bool encSet(const Session *s, unsigned property) { return (s->encSet >> property & 1u) != 0; }\n'
+        '\n'
+        'void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {\n'
+        '    uint32_t control[2] = {cid, val};\n'
+        '    (void)ioctl(s, IocSCtrl, control, sizeof control, sizeof control);\n'
+        '}\n'
+        '\n'
+        'uint32_t encoderGop(const Session *s) {\n'
+        '    if (encSet(s, PropAllowTemporalCompression) && !s->encValue[PropAllowTemporalCompression]) return 0;\n'
+        '    int64_t period = encSet(s, PropMaxKeyFrameInterval) ? (s->encValue[PropMaxKeyFrameInterval] >> 16) : 0;\n'
+        '    if (encSet(s, PropMaxKeyFrameIntervalDuration) && s->encValue[PropMaxKeyFrameIntervalDuration] > 0) {\n'
+        '        int64_t duration = s->encValue[PropMaxKeyFrameIntervalDuration];\n'
+        '        if (duration > (3600LL << 16)) duration = 3600LL << 16;\n'
+        '        int64_t rate = (encSet(s, PropExpectedFrameRate) && s->encValue[PropExpectedFrameRate] > 0)\n'
+        '                           ? s->encValue[PropExpectedFrameRate] : (30LL << 16);\n'
+        '        if (rate > (240LL << 16)) rate = 240LL << 16;\n'
+        '        const int64_t frames = (rate * duration + (1LL << 31)) >> 32;\n'
+        '        if (!period || frames < period) period = frames ? frames : 1;\n'
+        '    }\n'
+        '    if (period <= 0) return DefaultGop;\n'
+        '    return period > 0x7fffffff ? 0x7fffffffu : uint32_t(period - 1);\n'
+        '}\n'
+        '\n'
+        'void pushEncoderProperty(Session *s, unsigned property) {\n'
+        '    const bool hevc = hevcSession(s);\n'
+        '    const int64_t value = s->encValue[property];\n'
+        '    switch (property) {\n'
+        '    case PropRealTime:\n'
+        '        if (value != 0 && !s->outputStreaming && !s->captureStreaming) {\n'
         '            setEncoderCtrl(s, CidBitrateMode, 1);\n'
         '            setEncoderCtrl(s, CidPrependSpsPpsToIdr, 1);\n'
         '        }\n'
-        '    } else if (!strcmp(name, "ConstantBitRate") && plistInt(val.value, val.size, iv) && iv > 0) {\n'
-        '        s->encBitrate = iv > 245000000 ? 245000000u : uint32_t(iv);\n'
-        '        s->encConstantBitRate = true;\n'
-        '        if (s->open) {\n'
-        '            if (!s->outputStreaming && !s->captureStreaming) {\n'
-        '                setEncoderCtrl(s, CidBitrateMode, 1);\n'
-        '                setEncoderCtrl(s, CidPrependSpsPpsToIdr, 1);\n'
-        '            }\n'
-        '            setEncoderCtrl(s, CidBitrate, s->encBitrate);\n'
+        '        break;\n'
+        '    case PropConstantBitRate:\n'
+        '        if (!s->outputStreaming && !s->captureStreaming) {\n'
+        '            setEncoderCtrl(s, CidBitrateMode, value > 0 ? 1 : 0);\n'
+        '            if (value > 0) setEncoderCtrl(s, CidPrependSpsPpsToIdr, 1);\n'
         '        }\n'
-        '    } else if (!strcmp(name, "MaxKeyFrameIntervalDuration") && plistInt(val.value, val.size, iv) && iv > 0) {\n'
-        '        s->encMaxKeySec = iv > 3600 ? 3600u : uint32_t(iv);\n'
-        '        if (s->open && !s->encGopSize) {\n'
-        '            const uint64_t fps = s->encFrameRate ? s->encFrameRate : 30u;\n'
-        '            const uint64_t prod = uint64_t(s->encMaxKeySec) * fps;\n'
-        '            setEncoderCtrl(s, CidGopSize, prod > 0x7fffffffULL ? 0x7fffffffu : uint32_t(prod));\n'
-        '        }\n'
-        '    } else if (!strcmp(name, "PrioritizeEncodingSpeedOverQuality") && plistInt(val.value, val.size, iv)) {\n'
-        '        if (iv != 0) {\n'
-        '            s->encRealTime = true;\n'
-        '            if (s->open && !s->outputStreaming && !s->captureStreaming) {\n'
-        '                setEncoderCtrl(s, CidBitrateMode, 1);\n'
-        '                setEncoderCtrl(s, CidPrependSpsPpsToIdr, 1);\n'
+        '        [[fallthrough]];\n'
+        '    case PropAverageBitRate:\n'
+        '        if (value > 0) setEncoderCtrl(s, CidBitrate, (value >> 16) > 245000000 ? 245000000u : uint32_t(value >> 16));\n'
+        '        break;\n'
+        '    case PropExpectedFrameRate: {\n'
+        '        if (value > 0) {\n'
+        '            const int64_t rounded = (value >= (240LL << 16)) ? 240 : ((value + (1LL << 15)) >> 16);\n'
+        '            const uint32_t fps = rounded > 240 ? 240u : uint32_t(rounded);\n'
+        '            if (fps) {\n'
+        '                uint32_t parm[51] = {};\n'
+        '                parm[0] = TypeOutputMplane;\n'
+        '                parm[3] = 1;\n'
+        '                parm[4] = fps;\n'
+        '                (void)ioctl(s, IocSParm, parm, sizeof parm, sizeof parm);\n'
         '            }\n'
         '        }\n'
-        '    } else if (!strcmp(name, "MaximizePowerEfficiency") || !strcmp(name, "AllowTemporalCompression")) {\n'
-        '        (void)iv;\n'
-        '    } else if (!strcmp(name, "ProfileLevel")) {',
+        '        [[fallthrough]];\n'
+        '    }\n'
+        '    case PropMaxKeyFrameInterval: case PropMaxKeyFrameIntervalDuration: case PropAllowTemporalCompression:\n'
+        '        setEncoderCtrl(s, CidGopSize, encoderGop(s));\n'
+        '        break;\n'
+        '    case PropMinAllowedFrameQP: case PropMaxAllowedFrameQP: {\n'
+        '        const int64_t qp = (value >> 16) < 1 ? 1 : (value >> 16) > 51 ? 51 : (value >> 16);\n'
+        '        setEncoderCtrl(s, property == PropMinAllowedFrameQP ? (hevc ? CidHevcMinQp : CidH264MinQp) : (hevc ? CidHevcMaxQp : CidH264MaxQp), uint32_t(qp));\n'
+        '        break;\n'
+        '    }\n'
+        '    case PropSpeedOverQuality:\n'
+        '        setEncoderCtrl(s, IrisCidSpeedOverQuality, value != 0);\n'
+        '        break;\n'
+        '    case PropProfileLevel:\n'
+        '        setEncoderCtrl(s, hevc ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));\n'
+        '        if (s->encLevel >= 0) setEncoderCtrl(s, hevc ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));\n'
+        '        break;\n'
+        '    case PropH264EntropyMode:\n'
+        '        if (!hevc) setEncoderCtrl(s, CidH264EntropyMode, value != 0);\n'
+        '        break;\n'
+        '    default: break;\n'
+        '    }\n'
+        '}\n'
+        '\n'
+        'void applyEncoderControls(Session *s) {\n'
+        '    setEncoderCtrl(s, CidBFrames, 0);\n'
+        '    for (unsigned i = 0; i < PropCount; ++i) if (encSet(s, i)) pushEncoderProperty(s, i);\n'
+        '}\n'
+        '\n'
+        'bool profileLevel(const Session *s, const char *name, int32_t &profile, int32_t &level) {\n'
+        '    static const struct { const char *name; bool hevc; int32_t profile; } profiles[] = {\n'
+        '        {"H264_ConstrainedBaseline_", false, 1}, {"H264_Baseline_", false, 0}, {"H264_Main_", false, 2},\n'
+        '        {"H264_ConstrainedHigh_", false, 17}, {"H264_High_", false, 4}, {"HEVC_Main_", true, 0},\n'
+        '        {"HEVC_Main10_", true, 0},\n'
+        '    };\n'
+        '    static const char *const h264Levels[] = {\n'
+        '        "1_0", "1B", "1_1", "1_2", "1_3", "2_0", "2_1", "2_2", "3_0", "3_1", "3_2",\n'
+        '        "4_0", "4_1", "4_2", "5_0", "5_1", "5_2", "6_0",\n'
+        '    };\n'
+        '    for (const auto &p : profiles) {\n'
+        '        const size_t length = strlen(p.name);\n'
+        '        if (p.hevc != hevcSession(s) || strncmp(name, p.name, length)) continue;\n'
+        '        profile = p.profile;\n'
+        '        level = -1;\n'
+        '        if (!strcmp(name + length, "AutoLevel")) return true;\n'
+        '        if (!p.hevc)\n'
+        '            for (unsigned i = 0; i < sizeof h264Levels / sizeof h264Levels[0]; ++i)\n'
+        '                if (!strcmp(name + length, h264Levels[i])) { level = int32_t(i); return true; }\n'
+        '        return false;\n'
+        '    }\n'
+        '    return false;\n'
+        '}\n'
+        '\n'
+        'int setEncoderProperty(Session *s, const char *name, const uint8_t *p, uint32_t n, uint64_t off) {\n'
+        '    unsigned property = 0;\n'
+        '    while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;\n'
+        '    if (property == PropCount) return -12900;\n'
+        '    char text[sizeof s->encProfileName];\n'
+        '    int64_t value = 0;\n'
+        '    if (property == PropProfileLevel) {\n'
+        '        int32_t profile, level;\n'
+        '        if (!plistNodeString(p, n, off, text, sizeof text) || !profileLevel(s, text, profile, level)) return -12902;\n'
+        '        s->encProfile = profile;\n'
+        '        s->encLevel = level;\n'
+        '        memcpy(s->encProfileName, text, sizeof s->encProfileName);\n'
+        '        s->encProfileName[sizeof s->encProfileName - 1] = 0;\n'
+        '    } else if (property == PropH264EntropyMode) {\n'
+        '        if (!plistNodeString(p, n, off, text, sizeof text)) return -12902;\n'
+        '        value = strcmp(text, "CAVLC") ? (1LL << 16) : 0;\n'
+        '    } else if (!plistNodeFixed(p, n, off, value) || value < 0) {\n'
+        '        if (property <= PropRealTime) return -12902;\n'
+        '        value = 0;\n'
+        '    }\n'
+        '    s->encValue[property] = value;\n'
+        '    s->encSet |= 1u << property;\n'
+        '    if (s->open) pushEncoderProperty(s, property);\n'
+        '    return 0;\n'
+        '}\n'
+        '\n'
+        'int setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {\n'
+        '    Param key, val;\n'
+        '    char name[64] = "";\n'
+        '    uint64_t off;\n'
+        '    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name)) return -12902;\n'
+        '    if (!param(m, n, cc(",val"), val)) {\n'
+        '        for (unsigned i = 0; i < PropCount; ++i) if (!strcmp(EncoderProperties[i].name, name)) s->encSet &= ~(1u << i);\n'
+        '        return 0;\n'
+        '    }\n'
+        '    return plistTop(val.value, val.size, off) ? setEncoderProperty(s, name, val.value, val.size, off) : -12902;\n'
+        '}\n'
+        '\n'
+        'int setEncoderProperties(Session *s, const uint8_t *m, uint32_t n) {\n'
+        '    Param pro;\n'
+        '    int error = 0;\n'
+        '    if (!param(m, n, cc(",pro"), pro)) return -12902;\n'
+        '    plistEachEntry(pro.value, pro.size, [&](const char *name, uint64_t off) {\n'
+        '        const int e = setEncoderProperty(s, name, pro.value, pro.size, off);\n'
+        '        if (e) trace("encoder property %s: %d", name, e);\n'
+        '        if (!error) error = e;\n'
+        '    });\n'
+        '    return error;\n'
+        '}\n'
+        '\n'
+        'int encoderProperty(const Session *s, const char *name, Plist &p) {\n'
+        '    unsigned property = 0;\n'
+        '    while (property < PropCount && strcmp(EncoderProperties[property].name, name)) ++property;\n'
+        '    if (property == PropCount) return -1;\n'
+        '    if (!encSet(s, property)) switch (property) {\n'
+        '    case PropAverageBitRate: return p.integer(DefaultBitRate);\n'
+        '    case PropExpectedFrameRate: return p.integer(30);\n'
+        '    case PropMaxKeyFrameInterval: return p.integer(DefaultGop + 1);\n'
+        '    case PropAllowFrameReordering: case PropAllowOpenGOP: case PropSpeedOverQuality: case PropRealTime: return p.boolean(false);\n'
+        '    case PropAllowTemporalCompression: return p.boolean(true);\n'
+        '    case PropProfileLevel: return p.string(hevcSession(s) ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel");\n'
+        '    case PropH264EntropyMode: return hevcSession(s) ? -1 : p.string("CABAC");\n'
+        '    default: return -1;\n'
+        '    }\n'
+        '    if (property == PropProfileLevel) return p.string(s->encProfileName);\n'
+        '    if (property == PropH264EntropyMode) return p.string(s->encValue[property] ? "CABAC" : "CAVLC");\n'
+        '    return EncoderProperties[property].type == \'b\' ? p.boolean(s->encValue[property] != 0)\n'
+        '                                                   : p.integer((s->encValue[property] + (1LL << 15)) >> 16);\n'
+        '}',
+    ),
+    # 5b. Delayed startEncoderQueues + failEncoder (with unfed surface release) + feedFrame prepare() guard (both branches)
+    (
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        'void retireFrame(Session *s, Session::Frame *f);\n'
+        '#endif\n'
+        '// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).\n'
+        'bool feedFrame(Session *s) {',
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        'void retireFrame(Session *s, Session::Frame *f);\n'
+        '\n'
+        'int startEncoderQueues(Session *s, uint32_t format) {\n'
+        '    const uint32_t width = s->width, height = s->height;\n'
+        '    V4l2Format f = {};\n'
+        '    f.type = TypeOutputMplane;\n'
+        '    f.width = width;\n'
+        '    f.height = height;\n'
+        '    f.pixelformat = cc("21VN");\n'
+        '    f.num_planes = 1;\n'
+        '    f.quantization = format == cc("420f") ? QuantizationFullRange : QuantizationLimRange;\n'
+        '    int r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);\n'
+        '    if (r) { failed(92, r); return r; }\n'
+        '    s->encStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : width;\n'
+        '    s->encScanline = f.height ? f.height : height;\n'
+        '    s->encFullRange = format == cc("420f") ? 1 : 0;\n'
+        '    applyEncoderControls(s);\n'
+        '    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};\n'
+        '    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);\n'
+        '    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return r ? r : 12; }\n'
+        '    for (unsigned i = 0; i < OutputBuffers; ++i)\n'
+        '        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return 12;\n'
+        '    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};\n'
+        '    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);\n'
+        '    if (r || !captures[0]) { failed(94, r); return r ? r : 12; }\n'
+        '    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;\n'
+        '    for (unsigned i = 0; i < s->captureCount; ++i) {\n'
+        '        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return 12;\n'
+        '        requeueCapture(s, i);\n'
+        '    }\n'
+        '    uint32_t type = TypeOutputMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(95, r); return r; }\n'
+        '    s->outputStreaming = true;\n'
+        '    type = TypeCaptureMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(96, r); return r; }\n'
+        '    s->captureStreaming = true;\n'
+        '    trace("encoder %u streams: %c%c%c%c, properties %#x", s->v4l2, format >> 24, format >> 16, format >> 8, format, s->encSet);\n'
+        '    return 0;\n'
+        '}\n'
+        '\n'
+        'void failEncoder(Session *s) {\n'
+        '    s->encFailed = true;\n'
+        '    while (s->frameTail != s->frameHead) {\n'
+        '        if (s->stopping) break;\n'
+        '        const Session::Frame f = s->frames[s->frameTail++ % 64];\n'
+        '        if (f.frame == INT64_MIN) continue;\n'
+        '        IOLockUnlock(s->lock);\n'
+        '        if (!f.fed && f.releaseAfterFeed) {\n'
+        '            IOLockLock(s->surfaceLock);\n'
+        '            if (s->surfaces) releaseSurface(s->surfaces, f.view.id);\n'
+        '            IOLockUnlock(s->surfaceLock);\n'
+        '        }\n'
+        '        emitEncoded(s, f, nullptr, 0, false, -12912);\n'
+        '        IOLockLock(s->lock);\n'
+        '    }\n'
+        '}\n'
+        '#endif\n'
+        '// The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).\n'
+        'bool feedFrame(Session *s) {\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (s->encFailed) return false;\n'
+        '    if (!s->outputStreaming) {\n'
+        '        if (s->stopping || s->frameHead == s->frameTail) return false;\n'
+        '        const uint32_t format = s->frames[s->frameTail % 64].view.format;\n'
+        '        IOLockUnlock(s->lock);\n'
+        '        const int r = startEncoderQueues(s, format);\n'
+        '        IOLockLock(s->lock);\n'
+        '        if (s->stopping) return false;\n'
+        '        if (r) failEncoder(s);\n'
+        '        return true;\n'
+        '    }\n'
+        '#endif',
+    ),
+    (
+        '        IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);\n'
+        '        IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;\n'
+        '        const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;\n'
+        '        if (surface) {\n'
+        '            for (uint32_t y = 0; y < yRows; ++y) {\n'
+        '                uint8_t *dst = out.bytes + uint64_t(y) * stride;\n'
+        '                memcpy(dst, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);\n'
+        '                if (stride > w) memset(dst + w, 0, stride - w);\n'
+        '            }\n'
+        '            if (scanline > yRows) memset(out.bytes + uint64_t(yRows) * stride, 0, uint64_t(scanline - yRows) * stride);\n'
+        '            for (uint32_t y = 0; y < uvInRows; ++y) {\n'
+        '                uint8_t *dst = out.bytes + yBytes + uint64_t(y) * stride;\n'
+        '                memcpy(dst, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);\n'
+        '                if (stride > w) memset(dst + w, 0x80, stride - w);\n'
+        '            }\n'
+        '            if (uvRows > uvInRows) memset(out.bytes + yBytes + uint64_t(uvInRows) * stride, 0x80, uint64_t(uvRows - uvInRows) * stride);\n'
+        '            copied = true;\n'
+        '        }\n'
+        '        OSSafeReleaseNULL(map);\n'
+        '        if (memory) { memory->complete(); memory->release(); }',
+        '        IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);\n'
+        '        const bool prepared = memory && memory->prepare() == kIOReturnSuccess;\n'
+        '        IOMemoryMap *map = prepared ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;\n'
+        '        const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;\n'
+        '        if (surface) {\n'
+        '            for (uint32_t y = 0; y < yRows; ++y) {\n'
+        '                uint8_t *dst = out.bytes + uint64_t(y) * stride;\n'
+        '                memcpy(dst, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);\n'
+        '                if (stride > w) memset(dst + w, 0, stride - w);\n'
+        '            }\n'
+        '            if (scanline > yRows) memset(out.bytes + uint64_t(yRows) * stride, 0, uint64_t(scanline - yRows) * stride);\n'
+        '            for (uint32_t y = 0; y < uvInRows; ++y) {\n'
+        '                uint8_t *dst = out.bytes + yBytes + uint64_t(y) * stride;\n'
+        '                memcpy(dst, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);\n'
+        '                if (stride > w) memset(dst + w, 0x80, stride - w);\n'
+        '            }\n'
+        '            if (uvRows > uvInRows) memset(out.bytes + yBytes + uint64_t(uvInRows) * stride, 0x80, uint64_t(uvRows - uvInRows) * stride);\n'
+        '            copied = true;\n'
+        '        }\n'
+        '        OSSafeReleaseNULL(map);\n'
+        '        if (prepared) memory->complete();\n'
+        '        OSSafeReleaseNULL(memory);',
+    ),
+    (
+        '    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);\n'
+        '    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;\n'
+        '    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;\n'
+        '    if (surface && need <= out.length) {\n'
+        '        for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)\n'
+        '            memcpy(out.bytes + uint64_t(y) * w, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);\n'
+        '        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)\n'
+        '            memcpy(out.bytes + uint64_t(w) * h + uint64_t(y) * w, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);\n'
+        '    } else {\n'
+        '        failed(84, int32_t(need));\n'
+        '    }\n'
+        '    OSSafeReleaseNULL(map);\n'
+        '    if (memory) { memory->complete(); memory->release(); }',
+        '    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);\n'
+        '    const bool prepared = memory && memory->prepare() == kIOReturnSuccess;\n'
+        '    IOMemoryMap *map = prepared ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;\n'
+        '    const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;\n'
+        '    if (surface && need <= out.length) {\n'
+        '        for (uint32_t y = 0; y < h && y < view.plane[0].height; ++y)\n'
+        '            memcpy(out.bytes + uint64_t(y) * w, surface + view.plane[0].offset + y * view.plane[0].bytesPerRow, w);\n'
+        '        for (uint32_t y = 0; y < h / 2 && y < view.plane[1].height; ++y)\n'
+        '            memcpy(out.bytes + uint64_t(w) * h + uint64_t(y) * w, surface + view.plane[1].offset + y * view.plane[1].bytesPerRow, w);\n'
+        '    } else {\n'
+        '        failed(84, int32_t(need));\n'
+        '    }\n'
+        '    OSSafeReleaseNULL(map);\n'
+        '    if (prepared) memory->complete();\n'
+        '    OSSafeReleaseNULL(memory);',
+    ),
+    # 5c. encoderWorkerMain: BufFlagError + MediaEvtError -> failEncoder(s)
+    (
+        '            if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);\n'
+        '            if (e.flags & BufFlagLast) endEncodeDrain(s);\n'
+        '            requeueCapture(s, e.index);\n'
+        '        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {\n'
+        '            endEncodeDrain(s);\n'
+        '        } else if (e.kind == MediaEvtError) {\n'
+        '            failed(89, 0);\n'
+        '        }',
+        '            if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '            else if (e.flags & BufFlagError) {\n'
+        '                IOLockLock(s->lock);\n'
+        '                Session::Frame *f = findFrame(s, e.sec);\n'
+        '                const Session::Frame gone = f ? *f : Session::Frame();\n'
+        '                IOLockUnlock(s->lock);\n'
+        '                if (f) { emitEncoded(s, gone, nullptr, 0, false, -12912); retireFrame(s, f); }\n'
+        '            }\n'
+        '#endif\n'
+        '            if (e.flags & BufFlagLast) endEncodeDrain(s);\n'
+        '            requeueCapture(s, e.index);\n'
+        '        } else if (e.kind == MediaEvtEvent && e.type == EventEos) {\n'
+        '            endEncodeDrain(s);\n'
+        '        } else if (e.kind == MediaEvtError) {\n'
+        '            failed(89, 0);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '            IOLockLock(s->lock);\n'
+        '            failEncoder(s);\n'
+        '            IOLockUnlock(s->lock);\n'
+        '#endif\n'
+        '        }',
+    ),
+    # 5d. startEncoder delays startEncoderQueues until first efrm; queueEncodeFrame checks workerRunning, encFailed, lookupRefused, inactive holder, ,fpr+,prp
+    (
+        '    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (r) { failed(91, r); return refuse(-12911); }\n'
+        '#else\n'
+        '    if (r) { failed(91, r); return -12911; }\n'
+        '#endif\n'
+        '    f = {};\n'
+        '    f.type = TypeOutputMplane;\n'
+        '    f.width = width;\n'
+        '    f.height = height;\n'
+        '    f.pixelformat = cc("21VN");   // V4L2_PIX_FMT_NV12\n'
+        '    f.num_planes = 1;\n'
+        '    f.planes[0].bytesperline = width;\n'
+        '    f.planes[0].sizeimage = width * height * 3 / 2;\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    f.quantization = QuantizationLimRange;   // default \'420v\' limited range; reconfigured if \'420f\' arrives\n'
+        '#endif\n'
+        '    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (r) { failed(92, r); return refuse(-12911); }\n'
+        '    s->encStride = f.planes[0].bytesperline ? f.planes[0].bytesperline : width;\n'
+        '    s->encScanline = f.height ? f.height : height;\n'
+        '    s->encFullRange = 0;\n'
+        '    applyEncoderControls(s);\n'
+        '#else\n'
+        '    if (r) { failed(92, r); return -12911; }\n'
+        '#endif\n'
+        '    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};\n'
+        '    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return refuse(-12904); }\n'
+        '    for (unsigned i = 0; i < OutputBuffers; ++i)\n'
+        '        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);\n'
+        '    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};\n'
+        '    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);\n'
+        '    if (r || !captures[0]) { failed(94, r); return refuse(-12904); }\n'
+        '    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;\n'
+        '    for (unsigned i = 0; i < s->captureCount; ++i) {\n'
+        '        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return refuse(-12904);\n'
+        '        requeueCapture(s, i);\n'
+        '    }\n'
+        '    uint32_t type = TypeOutputMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(95, r); return refuse(-12911); }\n'
+        '    s->outputStreaming = true;\n'
+        '    type = TypeCaptureMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(96, r); return refuse(-12911); }\n'
+        '    s->captureStreaming = true;\n'
+        '    s->stopping = false;\n'
+        '    s->workerRunning = true;\n'
+        '    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }\n'
+        '#else\n'
+        '    if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }\n'
+        '    for (unsigned i = 0; i < OutputBuffers; ++i)\n'
+        '        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return -12904;\n'
+        '    uint32_t captures[5] = {6, TypeCaptureMplane, MemoryUserPtr, 0, 0};\n'
+        '    r = ioctl(s, IocReqbufs, captures, sizeof captures, sizeof captures);\n'
+        '    if (r || !captures[0]) { failed(94, r); return -12904; }\n'
+        '    s->captureCount = captures[0] < MaxCaptureBuffers ? captures[0] : MaxCaptureBuffers;\n'
+        '    for (unsigned i = 0; i < s->captureCount; ++i) {\n'
+        '        if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return -12904;\n'
+        '        requeueCapture(s, i);\n'
+        '    }\n'
+        '    uint32_t type = TypeOutputMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(95, r); return -12911; }\n'
+        '    s->outputStreaming = true;\n'
+        '    type = TypeCaptureMplane;\n'
+        '    r = ioctl(s, IocStreamon, &type, 4, 0);\n'
+        '    if (r) { failed(96, r); return -12911; }\n'
+        '    s->captureStreaming = true;\n'
+        '    s->stopping = false;\n'
+        '    s->workerRunning = true;\n'
+        '    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }\n'
+        '#endif',
+        '    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (r) { failed(91, r); return refuse(-12912); }\n'
+        '    s->stopping = false;\n'
+        '    s->workerRunning = true;\n'
+        '    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }\n'
+        '#else\n'
+        '    if (r) { failed(91, r); return -12912; }\n'
+        '    s->stopping = false;\n'
+        '    s->workerRunning = true;\n'
+        '    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }\n'
+        '#endif',
+    ),
+    (
+        '    if (!s->outputStreaming || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||\n'
+        '        !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;\n'
+        '    SurfaceView view;\n'
+        '    bool surface = false;\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    bool releaseAfterFeed = false;',
+        '    if (!s->workerRunning || !surfaceCount || !paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) || pts.size < 24 ||\n'
+        '        !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;\n'
+        '    SurfaceView view;\n'
+        '    bool surface = false;\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    if (s->encFailed) return -12912;\n'
+        '    bool releaseAfterFeed = false;',
+    ),
+    (
+        '        if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {\n'
+        '            if (!s->holder) s->holder = processSurfaceClient(s->client->pid);\n'
+        '            surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
+        '        }',
+        '        if (!surface && s->surfaces && lookupRefused(lookupErr)) {\n'
+        '            if (s->holder && s->holder->isInactive()) OSSafeReleaseNULL(s->holder);\n'
+        '            if (!s->holder) s->holder = processSurfaceClient(s->client->pid, s->surfaces);\n'
+        '            surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
+        '        }',
+    ),
+    (
+        '    bool forceKey = false;\n'
+        '    Param props;\n'
+        '    if (param(m, n, cc(",prp"), props)) (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);',
+        '    bool forceKey = false;\n'
+        '    Param props;\n'
+        '    if (param(m, n, cc(",fpr"), props))\n'
+        '        plistEachEntry(props.value, props.size, [&](const char *name, uint64_t off) {\n'
+        '            int64_t value = 0;\n'
+        '            if (!strcmp(name, "EncoderForceKeyframe") && plistNodeFixed(props.value, props.size, off, value)) forceKey = value != 0;\n'
+        '        });\n'
+        '    if (!forceKey && param(m, n, cc(",prp"), props))\n'
+        '        plistEachEntry(props.value, props.size, [&](const char *name, uint64_t off) {\n'
+        '            int64_t value = 0;\n'
+        '            if ((!strcmp(name, "ForceKeyFrame") || !strcmp(name, "EncoderForceKeyframe")) && plistNodeFixed(props.value, props.size, off, value))\n'
+        '                forceKey = value != 0;\n'
+        '        });',
+    ),
+    (
+        '    IOLockLock(s->lock);\n'
+        '    if (s->frameHead - s->frameTail >= 64) {',
+        '    IOLockLock(s->lock);\n'
+        '    if (s->encFailed || s->stopping || s->invalidating) {\n'
+        '        const int err = s->encFailed ? -12912 : -12903;\n'
+        '        IOLockUnlock(s->lock);\n'
+        '        if (releaseAfterFeed) {\n'
+        '            IOLockLock(s->surfaceLock);\n'
+        '            if (s->surfaces) releaseSurface(s->surfaces, view.id);\n'
+        '            IOLockUnlock(s->surfaceLock);\n'
+        '        }\n'
+        '        return err;\n'
+        '    }\n'
+        '    if (s->frameHead - s->frameTail >= 64) {',
+    ),
+    # 5e. answerEncodeFinish timeout must release unfed releaseAfterFeed surfaces under s->surfaceLock (P1-2)
+    (
+        '        if (f.frame == INT64_MIN) continue;\n'
+        '        IOLockUnlock(s->lock);\n'
+        '        emitEncoded(s, f, nullptr, 0, false, -12911);\n'
+        '        IOLockLock(s->lock);',
+        '        if (f.frame == INT64_MIN) continue;\n'
+        '        IOLockUnlock(s->lock);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '        if (!f.fed && f.releaseAfterFeed) {\n'
+        '            IOLockLock(s->surfaceLock);\n'
+        '            if (s->surfaces) releaseSurface(s->surfaces, f.view.id);\n'
+        '            IOLockUnlock(s->surfaceLock);\n'
+        '        }\n'
+        '#endif\n'
+        '        emitEncoded(s, f, nullptr, 0, false, -12911);\n'
+        '        IOLockLock(s->lock);',
+    ),
+    (
+        '        if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);\n'
+        '        if (!s->holder) s->holder = processSurfaceClient(s->client->pid);\n'
+        '        surface = s->surfaces && s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);',
+        '        if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);\n'
+        '        if (s->holder && s->holder->isInactive()) OSSafeReleaseNULL(s->holder);\n'
+        '        if (!s->holder) s->holder = processSurfaceClient(s->client->pid, s->surfaces);\n'
+        '        surface = s->surfaces && s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);',
     ),
     # 6. sendDroppedEncoded + encoderWorkerMain exit: non-blocking Eemt retirement + 500ms ACK wait + einv reply
     (
@@ -880,6 +1826,9 @@ VTHOST_YUDI_REPLS = [
         '\n'
         '// dsup/esup:',
         '    s->finishWanted = s->draining = false;\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    s->encFailed = false;\n'
+        '#endif\n'
         '    IOLockUnlock(s->lock);\n'
         '    IOLockLock(s->surfaceLock);\n'
         '    if (s->surfaces) {\n'
@@ -908,6 +1857,135 @@ VTHOST_YUDI_REPLS = [
         '}\n'
         '\n'
         '// dsup/esup:',
+    ),
+    # 7b. supportedProperties (full EncoderProperties in esup, <=160 Plist nodes, IOMallocZero(8192)/IOFree)
+    (
+        'void supportedProperties(Client *c, const Header &h) {\n'
+        '    Plist *p = new Plist();\n'
+        '    uint8_t buffer[384];\n'
+        '    if (!p) return;\n'
+        '    const int typeKeys[2] = {p->string("PropertyType"), p->string("ReadWriteStatus")};\n'
+        '    const int typeValues[2] = {p->string("Boolean"), p->string("ReadOnly")};\n'
+        '    const int names[1] = {p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder")};\n'
+        '    const int values[1] = {p->dict(typeKeys, typeValues, 2)};\n'
+        '    const int supported = p->dict(names, values, 1);\n'
+        '    Writer w(buffer, sizeof buffer);\n'
+        '    w.header(h.type, FlagReply, h.uuid, h.request);\n'
+        '    w.s32(cc(",err"), 0);\n'
+        '    w.plist(cc(",sup"), *p, supported);\n'
+        '    sendToGuest(c, w, buffer);\n'
+        '    delete p;\n'
+        '}',
+        'void supportedProperties(Client *c, const Header &h) {\n'
+        '    Plist *p = new Plist();\n'
+        '    constexpr uint32_t Capacity = 8192;\n'
+        '    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(Capacity));\n'
+        '    if (p && buffer) {\n'
+        '        const int typeKeys[3] = {p->string("PropertyType"), p->string("ReadWriteStatus"), p->string("SupportedValueList")};\n'
+        '        const int boolean = p->string("Boolean"), readOnly = p->string("ReadOnly");\n'
+        '        int names[40], values[40];\n'
+        '        uint32_t count = 0;\n'
+        '        const int hardware[2] = {boolean, readOnly};\n'
+        '        names[count] = p->string(h.type == cc("dsup") ? "UsingHardwareAcceleratedVideoDecoder" : "UsingHardwareAcceleratedVideoEncoder");\n'
+        '        values[count++] = p->dict(typeKeys, hardware, 2);\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '        const Session *s = h.type == cc("esup") ? findSession(c, h.uuid) : nullptr;\n'
+        '        if (s && s->encoder) {\n'
+        '            const int readWrite = p->string("ReadWrite"), number = p->string("Number"), enumeration = p->string("Enumeration");\n'
+        '            const int numberValues[2] = {number, readWrite}, booleanValues[2] = {boolean, readWrite};\n'
+        '            const int numbers = p->dict(typeKeys, numberValues, 2), booleans = p->dict(typeKeys, booleanValues, 2);\n'
+        '            auto enumerated = [&](const char *const *list, unsigned n) {\n'
+        '                int items[40];\n'
+        '                for (unsigned i = 0; i < n; ++i) items[i] = p->string(list[i]);\n'
+        '                const int v[3] = {enumeration, readWrite, p->array(items, n)};\n'
+        '                return p->dict(typeKeys, v, 3);\n'
+        '            };\n'
+        '            static const char *const h264[] = {\n'
+        '                "H264_Baseline_1_3", "H264_Baseline_3_0", "H264_Baseline_3_1", "H264_Baseline_3_2", "H264_Baseline_4_0", "H264_Baseline_4_1",\n'
+        '                "H264_Baseline_4_2", "H264_Baseline_5_0", "H264_Baseline_5_1", "H264_Baseline_5_2", "H264_Baseline_AutoLevel",\n'
+        '                "H264_ConstrainedBaseline_AutoLevel", "H264_Main_3_0", "H264_Main_3_1", "H264_Main_3_2", "H264_Main_4_0", "H264_Main_4_1",\n'
+        '                "H264_Main_4_2", "H264_Main_5_0", "H264_Main_5_1", "H264_Main_5_2", "H264_Main_AutoLevel", "H264_High_3_0", "H264_High_3_1",\n'
+        '                "H264_High_3_2", "H264_High_4_0", "H264_High_4_1", "H264_High_4_2", "H264_High_5_0", "H264_High_5_1", "H264_High_5_2",\n'
+        '                "H264_High_AutoLevel", "H264_ConstrainedHigh_AutoLevel"};\n'
+        '            static const char *const hevc[] = {"HEVC_Main_AutoLevel"};\n'
+        '            static const char *const entropy[] = {"CAVLC", "CABAC"};\n'
+        '            for (unsigned i = 0; i < PropCount; ++i) {\n'
+        '                if (i == PropH264EntropyMode && hevcSession(s)) continue;\n'
+        '                names[count] = p->string(EncoderProperties[i].name);\n'
+        '                values[count++] = i == PropProfileLevel ? (hevcSession(s) ? enumerated(hevc, sizeof hevc / sizeof hevc[0]) : enumerated(h264, sizeof h264 / sizeof h264[0]))\n'
+        '                                  : i == PropH264EntropyMode ? enumerated(entropy, 2)\n'
+        '                                  : EncoderProperties[i].type == \'b\' ? booleans : numbers;\n'
+        '            }\n'
+        '        }\n'
+        '#endif\n'
+        '        const int supported = p->dict(names, values, count);\n'
+        '        Writer w(buffer, Capacity);\n'
+        '        w.header(h.type, FlagReply, h.uuid, h.request);\n'
+        '        w.s32(cc(",err"), 0);\n'
+        '        w.plist(cc(",sup"), *p, supported);\n'
+        '        sendToGuest(c, w, buffer);\n'
+        '    }\n'
+        '    delete p;\n'
+        '    if (buffer) IOFree(buffer, Capacity);\n'
+        '}',
+    ),
+    # 7c. Dbuf lookupRefused + inactive holder refresh; eset/emul/ecop handlers
+    (
+        '                if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {\n'
+        '                    if (!s->holder) s->holder = processSurfaceClient(c->pid);\n'
+        '                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
+        '                }',
+        '                if (!surface && s->surfaces && lookupRefused(lookupErr)) {\n'
+        '                    if (s->holder && s->holder->isInactive()) OSSafeReleaseNULL(s->holder);\n'
+        '                    if (!s->holder) s->holder = processSurfaceClient(c->pid, s->surfaces);\n'
+        '                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
+        '                }',
+    ),
+    (
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    case cc("eset"):\n'
+        '        setEncoderProperty(s, m, n);\n'
+        '        replyStatus(c, h, 0);\n'
+        '        break;\n'
+        '    case cc("emul"): case cc("epfr"):\n'
+        '        replyStatus(c, h, 0);\n'
+        '        break;',
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '    case cc("eset"): replyStatus(c, h, s && s->encoder ? setEncoderProperty(s, m, n) : -12903); break;\n'
+        '    case cc("emul"): replyStatus(c, h, s && s->encoder ? setEncoderProperties(s, m, n) : -12903); break;\n'
+        '    case cc("epfr"): replyStatus(c, h, 0); break;',
+    ),
+    (
+        '            delete p;\n'
+        '        } else {\n'
+        '            replyStatus(c, h, -12900);\n'
+        '        }\n'
+        '        break;\n'
+        '    }\n'
+        '    case cc("dfrm"):',
+        '            delete p;\n'
+        '            break;\n'
+        '        }\n'
+        '#ifdef QCOM_IRIS_ENABLE_ENCODER\n'
+        '        if (h.type == cc("ecop") && s && s->encoder) {\n'
+        '            Plist *p = new Plist();\n'
+        '            uint8_t buffer[256];\n'
+        '            const int value = p ? encoderProperty(s, name, *p) : -1;\n'
+        '            if (value >= 0) {\n'
+        '                Writer w(buffer, sizeof buffer);\n'
+        '                w.header(h.type, FlagReply, h.uuid, h.request);\n'
+        '                w.s32(cc(",err"), 0);\n'
+        '                w.plist(cc(",val"), *p, value);\n'
+        '                sendToGuest(c, w, buffer);\n'
+        '            }\n'
+        '            delete p;\n'
+        '            if (value >= 0) break;\n'
+        '        }\n'
+        '#endif\n'
+        '        replyStatus(c, h, -12900);\n'
+        '        break;\n'
+        '    }\n'
+        '    case cc("dfrm"):',
     ),
     # 8. vt_host_client_close + FlagGuestReply + einv + dinv + -dec
     (
@@ -1125,7 +2203,19 @@ def build_video_venus(
     c_out = video_out / 'c'
     c_out.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage SM8475-patched IrisCore.c + IrisSession.c and compile all QcomIris C modules + iris_vpu_buffer.c
+    # 1. Stage SM8475-patched QcomIris headers & C modules and compile all QcomIris C modules + iris_vpu_buffer.c
+    # Copy all include/*.h into video_out so relative #include "..." inside QcomIrisDevice.h / QcomIrisCore.h
+    # resolves patched QcomIrisVpu.h and QcomIrisSession.h from video_out (avoiding struct-layout skew).
+    for hdr in (iris_dir / 'include').glob('*.h'):
+        (video_out / hdr.name).write_text(hdr.read_text())
+    (video_out / 'QcomIrisVpu.h').write_text(
+        apply_replacements((iris_dir / 'include/QcomIrisVpu.h').read_text(), QCOM_IRIS_VPU_H_VPU2_REPLS, 'QcomIrisVpu.h'))
+    (video_out / 'QcomIrisSession.h').write_text(
+        apply_replacements((iris_dir / 'include/QcomIrisSession.h').read_text(), QCOM_IRIS_SESSION_H_VPU2_REPLS, 'QcomIrisSession.h'))
+
+    patched_vpu = video_out / 'IrisVpu.c'
+    patched_vpu.write_text(apply_replacements((iris_dir / 'src/IrisVpu.c').read_text(), IRIS_VPU_VPU2_REPLS, 'IrisVpu.c'))
+
     patched_core = video_out / 'IrisCore.c'
     core_txt = apply_replacements((iris_dir / 'src/IrisCore.c').read_text(), IRIS_CORE_VPU2_REPLS, 'IrisCore.c')
     patched_core.write_text(core_txt)
@@ -1139,6 +2229,7 @@ def build_video_venus(
         '-Wno-unused-parameter',
         '-DQCOM_IRIS_HEAP_TABLES=1',
         '-DQCOM_IRIS_ENABLE_ENCODER=1',
+        '-I', str(video_out),
         '-I', str(iris_dir / 'include'),
         '-I', str(iris_dir / 'src'),
         '-I', str(iris_dir / 'shim'),
@@ -1147,7 +2238,9 @@ def build_video_venus(
     )
     objs: list[Path] = []
     for src in sorted((iris_dir / 'src').glob('*.c')):
-        if src.name == 'IrisCore.c':
+        if src.name == 'IrisVpu.c':
+            actual = patched_vpu
+        elif src.name == 'IrisCore.c':
             actual = patched_core
         elif src.name == 'IrisSession.c':
             actual = patched_sess
@@ -1202,6 +2295,7 @@ def build_video_venus(
         '-DQCOM_IRIS_HEAP_TABLES=1',
         '-DQCOM_IRIS_ENABLE_ENCODER=1',
         '-Wno-unused-function',
+        '-I', str(video_out),
         '-I', str(kits_dir),
         '-I', str(iris_dir / 'include'),
         '-I', str(iris_dir / 'kernel'),

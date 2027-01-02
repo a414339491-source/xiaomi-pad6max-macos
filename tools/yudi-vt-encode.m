@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 enum { MaxFrames = 600 };
 
@@ -125,9 +126,10 @@ static void encodeOutput(void *outputCallbackRefCon, void *sourceFrameRefCon, OS
     pthread_mutex_unlock(&st->lock);
 }
 
-static CVPixelBufferRef makeNv12Surface(int32_t width, int32_t height, unsigned frameIdx) {
+static CVPixelBufferRef makeNv12Surface(int32_t width, int32_t height, unsigned frameIdx, bool globalSurface) {
+    NSDictionary *surfProps = globalSurface ? @{ @"IOSurfaceIsGlobal" : @YES } : @{};
     NSDictionary *attrs = @{
-        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (id)kCVPixelBufferIOSurfacePropertiesKey : surfProps,
         (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
         (id)kCVPixelBufferWidthKey : @(width),
         (id)kCVPixelBufferHeightKey : @(height),
@@ -176,6 +178,8 @@ int main(int argc, char **argv) {
         unsigned frames = 60;
         bool checkCounters = true;
         bool requireHw = true;
+        bool globalSurface = false;
+        unsigned repeatAfterMs = 0;
 
         for (int i = 1; i < argc; ++i) {
             if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
@@ -204,8 +208,12 @@ int main(int argc, char **argv) {
                 checkCounters = false;
             } else if (!strcmp(argv[i], "--allow-software")) {
                 requireHw = false;
+            } else if (!strcmp(argv[i], "--global-surface")) {
+                globalSurface = true;
+            } else if (!strcmp(argv[i], "--repeat-after-ms") && i + 1 < argc) {
+                repeatAfterMs = (unsigned)atoi(argv[++i]);
             } else {
-                fprintf(stderr, "Usage: %s [--codec h264|hevc] [--width W] [--height H] [--fps FPS] [--frames N] [--bitrate BPS] [--no-counters] [--allow-software]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [--codec h264|hevc] [--width W] [--height H] [--fps FPS] [--frames N] [--bitrate BPS] [--no-counters] [--allow-software] [--global-surface] [--repeat-after-ms MS]\n", argv[0]);
                 return 2;
             }
         }
@@ -214,125 +222,137 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        EncCounters before = {0}, after = {0};
-        if (checkCounters && !readEncCounters(&before, codec)) {
-            fprintf(stderr, "FAIL: kern.yudi_video unavailable or Venus VPU not ready\n");
-            return 1;
-        }
+        const unsigned passes = repeatAfterMs > 0 ? 2u : 1u;
+        bool allOk = true;
+        for (unsigned pass = 0; pass < passes; ++pass) {
+            if (pass > 0) usleep((useconds_t)repeatAfterMs * 1000u);
 
-        EncStats stats;
-        memset(&stats, 0, sizeof(stats));
-        pthread_mutex_init(&stats.lock, NULL);
-
-        NSDictionary *encoderSpec = @{
-            (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
-        };
-        NSDictionary *srcAttrs = @{
-            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-            (id)kCVPixelBufferWidthKey : @(width),
-            (id)kCVPixelBufferHeightKey : @(height),
-            (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-        };
-
-        VTCompressionSessionRef session = NULL;
-        OSStatus st = VTCompressionSessionCreate(
-            kCFAllocatorDefault, width, height, codec,
-            (__bridge CFDictionaryRef)encoderSpec,
-            (__bridge CFDictionaryRef)srcAttrs,
-            NULL, encodeOutput, &stats, &session);
-        if (st != noErr || !session) {
-            fprintf(stderr, "FAIL: VTCompressionSessionCreate(%s) status=%d\n", codecName, (int)st);
-            return 1;
-        }
-
-        (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-        (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-        setIntProp(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
-        setIntProp(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2);
-        setIntProp(session, kVTCompressionPropertyKey_AverageBitRate, bitrate);
-
-        CFBooleanRef usingHw = NULL;
-        bool isHw = false;
-        if (VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                                  kCFAllocatorDefault, &usingHw) == noErr && usingHw) {
-            isHw = (usingHw == kCFBooleanTrue);
-            CFRelease(usingHw);
-        }
-        if (requireHw && !isHw) {
-            fprintf(stderr, "FAIL: %s encoder is NOT hardware accelerated\n", codecName);
-            VTCompressionSessionInvalidate(session);
-            CFRelease(session);
-            return 1;
-        }
-
-        st = VTCompressionSessionPrepareToEncodeFrames(session);
-        if (st != noErr) {
-            fprintf(stderr, "FAIL: PrepareToEncodeFrames status=%d\n", (int)st);
-            VTCompressionSessionInvalidate(session);
-            CFRelease(session);
-            return 1;
-        }
-
-        for (unsigned i = 0; i < frames; ++i) {
-            CVPixelBufferRef pb = makeNv12Surface(width, height, i);
-            if (!pb) {
-                fprintf(stderr, "FAIL: makeNv12Surface(%u)\n", i);
-                VTCompressionSessionInvalidate(session);
-                CFRelease(session);
+            EncCounters before = {0}, after = {0};
+            if (checkCounters && !readEncCounters(&before, codec)) {
+                fprintf(stderr, "FAIL: kern.yudi_video unavailable or Venus VPU not ready\n");
                 return 1;
             }
-            CMTime pts = CMTimeMake((int64_t)i, fps);
-            CMTime dur = CMTimeMake(1, fps);
-            stats.submitNs[i] = nowNs();
-            ++stats.submitted;
-            st = VTCompressionSessionEncodeFrame(session, pb, pts, dur, NULL, (void *)(uintptr_t)i, NULL);
-            CVPixelBufferRelease(pb);
-            if (st != noErr) {
-                fprintf(stderr, "FAIL: EncodeFrame(%u) status=%d\n", i, (int)st);
-                break;
+
+            EncStats stats;
+            memset(&stats, 0, sizeof(stats));
+            pthread_mutex_init(&stats.lock, NULL);
+
+            NSDictionary *encoderSpec = @{
+                (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
+            };
+            NSDictionary *srcAttrs = @{
+                (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                (id)kCVPixelBufferWidthKey : @(width),
+                (id)kCVPixelBufferHeightKey : @(height),
+                (id)kCVPixelBufferIOSurfacePropertiesKey : globalSurface ? @{ @"IOSurfaceIsGlobal" : @YES } : @{},
+            };
+
+            VTCompressionSessionRef session = NULL;
+            OSStatus st = VTCompressionSessionCreate(
+                kCFAllocatorDefault, width, height, codec,
+                (__bridge CFDictionaryRef)encoderSpec,
+                (__bridge CFDictionaryRef)srcAttrs,
+                NULL, encodeOutput, &stats, &session);
+            if (st != noErr || !session) {
+                fprintf(stderr, "FAIL: VTCompressionSessionCreate(%s) status=%d\n", codecName, (int)st);
+                pthread_mutex_destroy(&stats.lock);
+                return 1;
             }
-        }
 
-        OSStatus finSt = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
-        const uint64_t invStartNs = nowNs();
-        VTCompressionSessionInvalidate(session);
-        const double invMs = (double)(nowNs() - invStartNs) / 1e6;
-        CFRelease(session);
+            (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+            (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+            setIntProp(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
+            setIntProp(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2);
+            setIntProp(session, kVTCompressionPropertyKey_AverageBitRate, bitrate);
 
-        double p50 = 0.0, p95 = 0.0;
-        if (stats.latencyCount > 0) {
-            qsort(stats.latencyMs, stats.latencyCount, sizeof(double), cmpDouble);
-            p50 = stats.latencyMs[stats.latencyCount / 2];
-            size_t i95 = (size_t)((stats.latencyCount - 1) * 95 / 100);
-            p95 = stats.latencyMs[i95];
-        }
+            CFBooleanRef usingHw = NULL;
+            bool isHw = false;
+            if (VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                      kCFAllocatorDefault, &usingHw) == noErr && usingHw) {
+                isHw = (usingHw == kCFBooleanTrue);
+                CFRelease(usingHw);
+            }
+            if (requireHw && !isHw) {
+                fprintf(stderr, "FAIL: %s encoder is NOT hardware accelerated\n", codecName);
+                VTCompressionSessionInvalidate(session);
+                CFRelease(session);
+                pthread_mutex_destroy(&stats.lock);
+                return 1;
+            }
 
-        bool ok = (st == noErr && finSt == noErr && stats.errors == 0 && stats.encoded == frames && invMs < 2000.0);
-        const char *irisResult = "SKIP";
-        if (checkCounters) {
-            if (!readEncCounters(&after, codec)) {
-                irisResult = "READ_ERR";
-                ok = false;
-            } else {
-                const uint32_t dOk = after.ok - before.ok;
-                const uint32_t dErr = after.err - before.err;
-                const uint32_t dSess = after.sessions - before.sessions;
-                const uint32_t dRec = after.recoveries - before.recoveries;
-                if (dOk >= frames && dErr == 0 && dSess >= 1 && after.active == 0 && dRec == 0) {
-                    irisResult = "OK";
-                } else {
-                    irisResult = "MISMATCH";
-                    ok = false;
+            st = VTCompressionSessionPrepareToEncodeFrames(session);
+            if (st != noErr) {
+                fprintf(stderr, "FAIL: PrepareToEncodeFrames status=%d\n", (int)st);
+                VTCompressionSessionInvalidate(session);
+                CFRelease(session);
+                pthread_mutex_destroy(&stats.lock);
+                return 1;
+            }
+
+            for (unsigned i = 0; i < frames; ++i) {
+                CVPixelBufferRef pb = makeNv12Surface(width, height, i, globalSurface);
+                if (!pb) {
+                    fprintf(stderr, "FAIL: makeNv12Surface(%u)\n", i);
+                    VTCompressionSessionInvalidate(session);
+                    CFRelease(session);
+                    pthread_mutex_destroy(&stats.lock);
+                    return 1;
+                }
+                CMTime pts = CMTimeMake((int64_t)i, fps);
+                CMTime dur = CMTimeMake(1, fps);
+                stats.submitNs[i] = nowNs();
+                ++stats.submitted;
+                st = VTCompressionSessionEncodeFrame(session, pb, pts, dur, NULL, (void *)(uintptr_t)i, NULL);
+                CVPixelBufferRelease(pb);
+                if (st != noErr) {
+                    fprintf(stderr, "FAIL: EncodeFrame(%u) status=%d\n", i, (int)st);
+                    break;
                 }
             }
+
+            OSStatus finSt = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+            const uint64_t invStartNs = nowNs();
+            VTCompressionSessionInvalidate(session);
+            const double invMs = (double)(nowNs() - invStartNs) / 1e6;
+            CFRelease(session);
+
+            double p50 = 0.0, p95 = 0.0;
+            if (stats.latencyCount > 0) {
+                qsort(stats.latencyMs, stats.latencyCount, sizeof(double), cmpDouble);
+                p50 = stats.latencyMs[stats.latencyCount / 2];
+                size_t i95 = (size_t)((stats.latencyCount - 1) * 95 / 100);
+                p95 = stats.latencyMs[i95];
+            }
+
+            bool ok = (st == noErr && finSt == noErr && stats.errors == 0 && stats.encoded == frames && invMs < 2000.0);
+            const char *irisResult = "SKIP";
+            if (checkCounters) {
+                if (!readEncCounters(&after, codec)) {
+                    irisResult = "READ_ERR";
+                    ok = false;
+                } else {
+                    const uint32_t dOk = after.ok - before.ok;
+                    const uint32_t dErr = after.err - before.err;
+                    const uint32_t dSess = after.sessions - before.sessions;
+                    const uint32_t dRec = after.recoveries - before.recoveries;
+                    if (dOk >= frames && dErr == 0 && dSess >= 1 && after.active == 0 && dRec == 0) {
+                        irisResult = "OK";
+                    } else {
+                        irisResult = "MISMATCH";
+                        ok = false;
+                    }
+                }
+            }
+
+            printf("codec=%s size=%dx%d@%d hw=%d frames=%u/%u keyframes=%u dropped=%u errors=%u first_err=%d bytes=%zu "
+                   "p50_ms=%.2f p95_ms=%.2f inv_ms=%.2f iris_result=%s\n",
+                   codecName, width, height, fps, isHw ? 1 : 0, stats.encoded, frames,
+                   stats.keyframes, stats.dropped, stats.errors, (int)stats.firstError, stats.totalBytes,
+                   p50, p95, invMs, irisResult);
+
+            pthread_mutex_destroy(&stats.lock);
+            if (!ok) allOk = false;
         }
-
-        printf("codec=%s size=%dx%d@%d hw=%d frames=%u/%u keyframes=%u dropped=%u bytes=%zu "
-               "p50_ms=%.2f p95_ms=%.2f inv_ms=%.2f iris_result=%s\n",
-               codecName, width, height, fps, isHw ? 1 : 0, stats.encoded, frames,
-               stats.keyframes, stats.dropped, stats.totalBytes, p50, p95, invMs, irisResult);
-
-        pthread_mutex_destroy(&stats.lock);
-        return ok ? 0 : 1;
+        return allOk ? 0 : 1;
     }
 }

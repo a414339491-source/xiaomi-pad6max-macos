@@ -44,6 +44,26 @@ int main(void)
         CHECK(persist > 0);
         CHECK(qcom_iris_buffer_count(&nv12, QcomIrisBufOutput) >= 4);
     }
-    printf("yudi_video_buffer_host_test: 4K NV12/P010 COMV persist sizes ok\n");
+
+    /* HEVC encoder bitstream headroom (+25%) vs H.264 encoder bitstream size */
+    struct qcom_iris_buffer_query enc264 = {0};
+    enc264.encoder = true;
+    enc264.codec = QcomIrisCodecH264;
+    enc264.src_width = 1280;
+    enc264.src_height = 720;
+    enc264.dst_width = 1280;
+    enc264.dst_height = 720;
+    enc264.crop_width = 1280;
+    enc264.crop_height = 720;
+    enc264.num_vpp_pipe = 2;
+    enc264.frame_rc = 1;
+    struct qcom_iris_buffer_query encHevc = enc264;
+    encHevc.codec = QcomIrisCodecHevc;
+    const uint32_t h264Out = qcom_iris_buffer_size(&enc264, QcomIrisBufOutput);
+    const uint32_t hevcOut = qcom_iris_buffer_size(&encHevc, QcomIrisBufOutput);
+    CHECK(h264Out > 0 && hevcOut > h264Out);
+    CHECK(hevcOut >= h264Out + (h264Out >> 2) - 4096u);
+
+    printf("yudi_video_buffer_host_test: 4K NV12/P010 COMV persist + HEVC enc headroom sizes ok\n");
     return 0;
 }
