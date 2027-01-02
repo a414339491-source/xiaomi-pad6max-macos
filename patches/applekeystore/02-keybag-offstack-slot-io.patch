@@ -1,8 +1,90 @@
 diff --git a/NativeKeyStoreCrypto.h b/NativeKeyStoreCrypto.h
-index 0ccb22c..23e453c 100644
+index 0ccb22c..3b1ec64 100644
 --- a/NativeKeyStoreCrypto.h
 +++ b/NativeKeyStoreCrypto.h
-@@ -687,9 +687,8 @@ inline void argon2Permute16(uint64_t *v) {
+@@ -425,29 +425,26 @@ inline bool aes256KeyWrap(const uint8_t kek[32], const uint8_t *plain, size_t pl
+     const size_t n = plainLen / 8u;
+     if (n < 2u || n > kAesKwMaxBlocks) return false;
+ 
++    Aes256 aes(kek);
++    memmove(out + 8u, plain, plainLen);
+     uint8_t a[8];
+     memset(a, 0xa6u, 8);
+-    uint8_t r[kAesKwMaxBlocks][8];
+-    for (size_t i = 0; i < n; ++i) memcpy(r[i], plain + i * 8u, 8);
+-
+-    Aes256 aes(kek);
+-    uint8_t bIn[16], bOut[16];
++    uint8_t bIn[16], bOut[16], tBe[8];
+     for (uint64_t j = 0; j < 6u; ++j) {
+         for (size_t i = 0; i < n; ++i) {
++            uint8_t *ri = out + 8u + i * 8u;
+             memcpy(bIn, a, 8);
+-            memcpy(bIn + 8, r[i], 8);
++            memcpy(bIn + 8, ri, 8);
+             aes.encryptBlock(bIn, bOut);
+             const uint64_t t = n * j + (i + 1u);
+-            uint8_t tBe[8];
+             storeBe64(tBe, t);
+             for (unsigned k = 0; k < 8; ++k) a[k] = static_cast<uint8_t>(bOut[k] ^ tBe[k]);
+-            memcpy(r[i], bOut + 8, 8);
++            memcpy(ri, bOut + 8, 8);
+         }
+     }
+     memcpy(out, a, 8);
+-    for (size_t i = 0; i < n; ++i) memcpy(out + 8u + i * 8u, r[i], 8);
+     wipeMemory(a, sizeof a);
+-    wipeMemory(r, sizeof r);
++    wipeMemory(tBe, sizeof tBe);
+     wipeMemory(bIn, sizeof bIn);
+     wipeMemory(bOut, sizeof bOut);
+     return true;
+@@ -459,36 +456,32 @@ inline bool aes256KeyUnwrap(const uint8_t kek[32], const uint8_t *wrapped, size_
+     const size_t n = (wrappedLen / 8u) - 1u;
+     if (n > kAesKwMaxBlocks) return false;
+ 
++    Aes256 aes(kek);
+     uint8_t a[8];
+     memcpy(a, wrapped, 8);
+-    uint8_t r[kAesKwMaxBlocks][8];
+-    for (size_t i = 0; i < n; ++i) memcpy(r[i], wrapped + 8u + i * 8u, 8);
+-
+-    Aes256 aes(kek);
+-    uint8_t bIn[16], bOut[16];
++    memmove(out, wrapped + 8u, n * 8u);
++    uint8_t bIn[16], bOut[16], tBe[8];
+     for (int64_t j = 5; j >= 0; --j) {
+         for (size_t idx = n; idx > 0; --idx) {
+             const size_t i = idx - 1u;
++            uint8_t *ri = out + i * 8u;
+             const uint64_t t = static_cast<uint64_t>(n) * static_cast<uint64_t>(j) + idx;
+-            uint8_t tBe[8];
+             storeBe64(tBe, t);
+             for (unsigned k = 0; k < 8; ++k) bIn[k] = static_cast<uint8_t>(a[k] ^ tBe[k]);
+-            memcpy(bIn + 8, r[i], 8);
++            memcpy(bIn + 8, ri, 8);
+             aes.decryptBlock(bIn, bOut);
+             memcpy(a, bOut, 8);
+-            memcpy(r[i], bOut + 8, 8);
++            memcpy(ri, bOut + 8, 8);
+         }
+     }
+     uint8_t expectedIv[8];
+     memset(expectedIv, 0xa6u, 8);
+     const bool ok = ctEqual(a, expectedIv, 8);
+-    if (ok) {
+-        for (size_t i = 0; i < n; ++i) memcpy(out + i * 8u, r[i], 8);
+-    } else {
++    if (!ok) {
+         wipeMemory(out, n * 8u);
+     }
+     wipeMemory(a, sizeof a);
+-    wipeMemory(r, sizeof r);
++    wipeMemory(tBe, sizeof tBe);
+     wipeMemory(bIn, sizeof bIn);
+     wipeMemory(bOut, sizeof bOut);
+     return ok;
+@@ -687,9 +680,8 @@ inline void argon2Permute16(uint64_t *v) {
      argon2GB(v[3], v[4], v[9], v[14]);
  }
  
@@ -14,7 +96,7 @@ index 0ccb22c..23e453c 100644
      for (uint32_t i = 0; i < kArgon2BlockWords; ++i) {
          r[i] = ref[i] ^ prev[i];
          z[i] = r[i];
-@@ -716,26 +715,23 @@ inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t
+@@ -716,26 +708,23 @@ inline void argon2FillBlock(const uint64_t *prev, const uint64_t *ref, uint64_t
      } else {
          for (uint32_t i = 0; i < kArgon2BlockWords; ++i) next[i] = r[i] ^ z[i];
      }
@@ -48,7 +130,7 @@ index 0ccb22c..23e453c 100644
  }
  
  inline bool argon2id(const uint8_t *password, size_t passwordLen,
-@@ -753,10 +749,17 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -753,10 +742,17 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
  
      const uint32_t segLen = memKiB / kArgon2SyncPoints;
      const uint32_t memBlocks = segLen * kArgon2SyncPoints;
@@ -67,7 +149,7 @@ index 0ccb22c..23e453c 100644
  
      // H0 = BLAKE2b-64(p, T, m, t, v, y, |P|, P, |S|, S, |K|, K, |X|, X)
      uint8_t h0[72];
-@@ -780,7 +783,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -780,7 +776,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
      }
  
      // Initial two blocks B[0], B[1] for lane 0.
@@ -75,7 +157,7 @@ index 0ccb22c..23e453c 100644
      storeLe32(h0 + 64, 0u);
      storeLe32(h0 + 68, 0u);
      argon2Blake2bLong(h0, 72, blockRaw, kArgon2BlockBytes);
-@@ -793,14 +795,11 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -793,14 +788,11 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
          mem[kArgon2BlockWords + i] = loadLe64(blockRaw + i * 8u);
      }
  
@@ -91,7 +173,7 @@ index 0ccb22c..23e453c 100644
                  inputBlock[0] = pass;
                  inputBlock[1] = 0u;  // lane 0
                  inputBlock[2] = slice;
-@@ -808,7 +807,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -808,7 +800,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                  inputBlock[4] = passes;
                  inputBlock[5] = kArgon2TypeId;
                  inputBlock[6] = 0u;
@@ -100,7 +182,7 @@ index 0ccb22c..23e453c 100644
              }
              const uint32_t startIdx = (pass == 0u && slice == 0u) ? 2u : 0u;
              for (uint32_t idx = startIdx; idx < segLen; ++idx) {
-@@ -818,7 +817,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -818,7 +810,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                  if (dataIndependent) {
                      const uint32_t addrIdx = idx % kArgon2BlockWords;
                      if (addrIdx == 0u && idx != 0u) {
@@ -109,7 +191,7 @@ index 0ccb22c..23e453c 100644
                      }
                      pseudoRand = addressBlock[addrIdx];
                  } else {
-@@ -847,7 +846,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -847,7 +839,7 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
                  argon2FillBlock(mem + static_cast<size_t>(prev) * kArgon2BlockWords,
                                  mem + static_cast<size_t>(refIdx) * kArgon2BlockWords,
                                  mem + static_cast<size_t>(cur) * kArgon2BlockWords,
@@ -118,7 +200,7 @@ index 0ccb22c..23e453c 100644
              }
          }
      }
-@@ -858,9 +857,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
+@@ -858,9 +850,6 @@ inline bool argon2id(const uint8_t *password, size_t passwordLen,
      argon2Blake2bLong(blockRaw, kArgon2BlockBytes, out, outLen);
  
      wipeMemory(h0, sizeof h0);
@@ -129,7 +211,7 @@ index 0ccb22c..23e453c 100644
      return true;
  }
 diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
-index 79340fc..19984c5 100644
+index 79340fc..ac64b3a 100644
 --- a/NativeKeyStoreEvents.cpp
 +++ b/NativeKeyStoreEvents.cpp
 @@ -64,12 +64,21 @@ extern "C" __attribute__((weak)) bool native_aks_keybag_write_slot(uint32_t slot
@@ -189,7 +271,101 @@ index 79340fc..19984c5 100644
      return writeRc;
  }
  
-@@ -1286,7 +1303,8 @@ public:
+@@ -1064,32 +1081,7 @@ public:
+         case kSelWrapKey: rc = wrapKey(args); break;
+         case kSelUnwrapKey: rc = unwrapKey(args); break;
+         case kSelBagUuid: rc = bagUuid(args); break;
+-        case kSelGetConfiguration: {
+-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+-                (args->scalarInputCount == 1 && !args->scalarInput)) {
+-                rc = kIOReturnBadArgument;
+-                break;
+-            }
+-            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+-                rc = kAksNotFound;
+-                break;
+-            }
+-            uint8_t key[32], guuid[32], uuuid[32];
+-            const uint8_t *gp = nullptr, *up = nullptr;
+-            if (deviceKey(key)) {
+-                const uint8_t gl = 'G', ul = 'U';
+-                Sha256 hg, hu;
+-                hg.update(key, 32); hg.update(&gl, 1); hg.final(guuid);
+-                hu.update(key, 32); hu.update(&ul, 1); hu.final(uuuid);
+-                gp = guuid;
+-                up = uuuid;
+-            }
+-            uint8_t der[192];
+-            size_t n = native_aks_encode_config(der, sizeof der, gp, up);
+-            if (!n) { rc = kIOReturnNoSpace; break; }
+-            rc = writeOutput(args, der, n);
+-            break;
+-        }
++        case kSelGetConfiguration: rc = getConfigurationCall(args); break;
+         case kSelGeneration:
+             if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }
+             args->scalarOutput[0] = 0;
+@@ -1121,26 +1113,32 @@ public:
+             }
+             const size_t oldLen = static_cast<size_t>(oldLenSigned);
+             const size_t newLen = static_cast<size_t>(newLenSigned);
+-            uint8_t oldBuf[kMaxPasscodeBytes];
+-            uint8_t newBuf[kMaxPasscodeBytes];
+-            memset(oldBuf, 0, sizeof oldBuf);
+-            memset(newBuf, 0, sizeof newBuf);
++            if ((oldLen > 0 && args->scalarInput[3] == 0) ||
++                (newLen > 0 && args->scalarInput[5] == 0)) {
++                args->scalarOutputCount = 0;
++                rc = kIOReturnBadArgument;
++                break;
++            }
++            constexpr size_t kSecretScratchCap = 2u * kMaxPasscodeBytes;
++            uint8_t *secretScratch = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kSecretScratchCap));
++            if (!secretScratch) {
++                args->scalarOutputCount = 0;
++                rc = kIOReturnNoMemory;
++                break;
++            }
++            memset(secretScratch, 0, kSecretScratchCap);
++            uint8_t *oldBuf = secretScratch;
++            uint8_t *newBuf = secretScratch + kMaxPasscodeBytes;
+             bool copyOk = true;
+-            if (oldLen > 0) {
+-                if (args->scalarInput[3] == 0 ||
+-                    native_aks_keybag_copyin(args->scalarInput[3], oldBuf, oldLen) != 0) {
+-                    copyOk = false;
+-                }
++            if (oldLen > 0 && native_aks_keybag_copyin(args->scalarInput[3], oldBuf, oldLen) != 0) {
++                copyOk = false;
+             }
+-            if (copyOk && newLen > 0) {
+-                if (args->scalarInput[5] == 0 ||
+-                    native_aks_keybag_copyin(args->scalarInput[5], newBuf, newLen) != 0) {
+-                    copyOk = false;
+-                }
++            if (copyOk && newLen > 0 && native_aks_keybag_copyin(args->scalarInput[5], newBuf, newLen) != 0) {
++                copyOk = false;
+             }
+             if (!copyOk) {
+-                unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);
+-                unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);
++                unixnu::aks_crypto::wipeMemory(secretScratch, kSecretScratchCap);
++                native_aks_keybag_free_scratch(secretScratch, kSecretScratchCap);
+                 args->scalarOutputCount = 0;
+                 rc = kIOReturnBadArgument;
+                 break;
+@@ -1158,8 +1156,8 @@ public:
+                 rc = static_cast<IOReturn>(native_aks_set_passcode_kernel(
+                     oldBuf, oldLen, newBuf, newLen, unixnu::aks_keybag::kKdfArgon2id));
+             }
+-            unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);
+-            unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);
++            unixnu::aks_crypto::wipeMemory(secretScratch, kSecretScratchCap);
++            native_aks_keybag_free_scratch(secretScratch, kSecretScratchCap);
+             if (rc == kIOReturnSuccess) {
+                 args->scalarOutput[0] = 0;
+                 args->scalarOutputCount = 1;
+@@ -1286,7 +1284,8 @@ public:
                  break;
              }
              const auto *blob = static_cast<const uint8_t *>(args->structureInput);
@@ -199,6 +375,43 @@ index 79340fc..19984c5 100644
                  args->scalarOutputCount = 0;
                  rc = kAksNotPermitted;
                  break;
+@@ -1581,6 +1580,36 @@ public:
+         if (&native_aks_call_detail) native_aks_call_detail(selector, reportedInCount, reportedIn0, (int32_t)rc);
+         return rc;
+     }
++
++    __attribute__((noinline)) static IOReturn getConfigurationCall(IOExternalMethodArguments *args) {
++        if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
++            (args->scalarInputCount == 1 && !args->scalarInput)) {
++            return kIOReturnBadArgument;
++        }
++        if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
++            return kAksNotFound;
++        }
++        uint8_t key[32], guuid[32], uuuid[32];
++        const uint8_t *gp = nullptr, *up = nullptr;
++        if (deviceKey(key)) {
++            const uint8_t gl = 'G', ul = 'U';
++            {
++                Sha256 hg;
++                hg.update(key, 32); hg.update(&gl, 1); hg.final(guuid);
++            }
++            {
++                Sha256 hu;
++                hu.update(key, 32); hu.update(&ul, 1); hu.final(uuuid);
++            }
++            unixnu::aks_crypto::wipeMemory(key, sizeof key);
++            gp = guuid;
++            up = uuuid;
++        }
++        uint8_t der[192];
++        size_t n = native_aks_encode_config(der, sizeof der, gp, up);
++        if (!n) return kIOReturnNoSpace;
++        return writeOutput(args, der, n);
++    }
+ };
+ OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
+ 
 diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
 index 84b464a..3ebecab 100644
 --- a/NativeKeyStoreKeybag.h

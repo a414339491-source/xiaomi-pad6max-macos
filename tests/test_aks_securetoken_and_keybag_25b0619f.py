@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -27,18 +28,29 @@ from yudi_lab import macos_preflight  # noqa: E402
 
 
 def _find_upstream_aks() -> Path:
-    candidates = []
     env_dir = os.environ.get("AKS_UPSTREAM_DIR")
     if env_dir:
-        candidates.append(Path(env_dir))
-    candidates.extend([
-        REPO.parent / "UniXNU" / "drivers" / "AppleKeyStoreState",
-        REPO.parent / "AppleKeyStoreState",
-        Path("/tmp/aks-25b0619f-verify/drivers/AppleKeyStoreState"),
-        Path("/tmp/aks-25b0619f-verify"),
-    ])
+        candidates = [Path(env_dir)]
+    else:
+        candidates = [
+            REPO.parent / "UniXNU" / "drivers" / "AppleKeyStoreState",
+            REPO.parent / "AppleKeyStoreState",
+            REPO.parent / "upstream" / "UniXNU" / "drivers" / "AppleKeyStoreState",
+            REPO.parent / "upstream" / "AppleKeyStoreState",
+            Path("/tmp/aks-25b0619f-verify/drivers/AppleKeyStoreState"),
+            Path("/tmp/aks-25b0619f-verify"),
+        ]
     for c in candidates:
-        if (c / "NativeKeyStoreEvents.cpp").is_file() and (c / "NativeKeyStoreKeybag.h").is_file():
+        if not ((c / "NativeKeyStoreEvents.cpp").is_file() and (c / "NativeKeyStoreKeybag.h").is_file()):
+            continue
+        if (c / ".git").exists():
+            probe = subprocess.run(
+                ["git", "-C", str(c), "cat-file", "-e", f"{PATCH.AKS_PINNED_SHA}^{{commit}}"],
+                capture_output=True,
+            )
+            if probe.returncode == 0:
+                return c
+        elif (c / "NativeKeyStorePasscodePolicy.h").is_file() and (c / "NativeKeyStoreRefKey.h").is_file():
             return c
     raise unittest.SkipTest(
         "AppleKeyStoreState@25b0619f source directory not found (set AKS_UPSTREAM_DIR)."
@@ -696,6 +708,78 @@ int main() {
     gKeybagEnabled = 0;
     assert(native_aks_bio_unlocked() == kIOReturnSuccess);
 
+    // ---- Group 5: RFC 3394 in-place AES-256 Key Wrap/Unwrap KAT, max-64B, aliasing & tamper ----
+    {
+        using unixnu::aks_crypto::aes256KeyWrap;
+        using unixnu::aks_crypto::aes256KeyUnwrap;
+        // RFC 3394 Section 4.6: 256-bit KEK + 256-bit Key Data -> 40-byte ciphertext
+        const uint8_t rfcKek[32] = {
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+            0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+        };
+        const uint8_t rfcPlain[32] = {
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        };
+        const uint8_t rfcExpect[40] = {
+            0x28,0xc9,0xf4,0x04,0xc4,0xb8,0x10,0xf4,0xcb,0xcc,0xb3,0x5c,0xfb,0x87,0xf8,0x26,
+            0x3f,0x57,0x86,0xe2,0xd8,0x0e,0xd3,0x26,0xcb,0xc7,0xf0,0xe7,0x1a,0x99,0xf4,0x3b,
+            0xfb,0x98,0x8b,0x9b,0x7a,0x02,0xdd,0x21,
+        };
+        uint8_t wrapped[40] = {}, unwrapped[32] = {};
+        assert(aes256KeyWrap(rfcKek, rfcPlain, sizeof rfcPlain, wrapped));
+        assert(memcmp(wrapped, rfcExpect, sizeof rfcExpect) == 0);
+        assert(aes256KeyUnwrap(rfcKek, wrapped, sizeof wrapped, unwrapped));
+        assert(memcmp(unwrapped, rfcPlain, sizeof rfcPlain) == 0);
+
+        // Max 64-block (512 B) roundtrip + rejection of 520 B & non-8B multiples
+        uint8_t bigPlain[512], bigWrap[520], bigUnwrap[512];
+        for (size_t i = 0; i < sizeof bigPlain; ++i) bigPlain[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+        assert(aes256KeyWrap(rfcKek, bigPlain, 512, bigWrap));
+        assert(aes256KeyUnwrap(rfcKek, bigWrap, 520, bigUnwrap));
+        assert(memcmp(bigUnwrap, bigPlain, 512) == 0);
+        uint8_t dummy528[528] = {};
+        assert(!aes256KeyWrap(rfcKek, bigWrap, 520, dummy528));
+        assert(!aes256KeyUnwrap(rfcKek, dummy528, 528, bigWrap));
+        assert(!aes256KeyWrap(rfcKek, rfcPlain, 15, wrapped));
+        assert(!aes256KeyWrap(rfcKek, rfcPlain, 8, wrapped));
+        assert(!aes256KeyUnwrap(rfcKek, wrapped, 23, unwrapped));
+        assert(!aes256KeyUnwrap(rfcKek, wrapped, 16, unwrapped));
+
+        // Aliasing matrix: plain==out, plain==out+8, kek==out, kek==plain==out, wrapped==out, wrapped+8==out
+        uint8_t buf[40];
+        memcpy(buf, rfcPlain, 32);
+        assert(aes256KeyWrap(rfcKek, buf, 32, buf) && memcmp(buf, rfcExpect, 40) == 0);
+        memcpy(buf + 8, rfcPlain, 32);
+        assert(aes256KeyWrap(rfcKek, buf + 8, 32, buf) && memcmp(buf, rfcExpect, 40) == 0);
+        memcpy(buf, rfcKek, 32);
+        assert(aes256KeyWrap(buf, rfcPlain, 32, buf) && memcmp(buf, rfcExpect, 40) == 0);
+        uint8_t kekPlainExpect[40] = {};
+        assert(aes256KeyWrap(rfcKek, rfcKek, 32, kekPlainExpect));
+        memcpy(buf, rfcKek, 32);
+        assert(aes256KeyWrap(buf, buf, 32, buf) && memcmp(buf, kekPlainExpect, 40) == 0);
+        memcpy(buf, rfcExpect, 40);
+        assert(aes256KeyUnwrap(rfcKek, buf, 40, buf) && memcmp(buf, rfcPlain, 32) == 0);
+        memcpy(buf, rfcExpect, 40);
+        assert(aes256KeyUnwrap(rfcKek, buf, 40, buf + 8) && memcmp(buf + 8, rfcPlain, 32) == 0);
+
+        // Wrong-KEK and single-bit tampered-ciphertext unwrap must fail AND wipe out to all-zero
+        uint8_t badKek[32];
+        memcpy(badKek, rfcKek, 32);
+        badKek[0] ^= 0x80u;
+        memset(unwrapped, 0x5au, sizeof unwrapped);
+        assert(!aes256KeyUnwrap(badKek, rfcExpect, 40, unwrapped));
+        for (uint8_t b : unwrapped) assert(b == 0u);
+        for (size_t pos = 0; pos < 40; ++pos) {
+            uint8_t tam[40];
+            memcpy(tam, rfcExpect, 40);
+            tam[pos] ^= 1u;
+            memset(unwrapped, 0xa5u, sizeof unwrapped);
+            assert(!aes256KeyUnwrap(rfcKek, tam, 40, unwrapped));
+            for (uint8_t b : unwrapped) assert(b == 0u);
+        }
+    }
+
     delete ucNoCap;
     delete ucFvOnly;
     delete ucPtr;
@@ -721,11 +805,24 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
         src = _find_upstream_aks()
         u = td / "UniXNU"
         aks = u / "drivers" / "AppleKeyStoreState"
-        shutil.copytree(src, aks)
-        # Ensure clean 25b0619f checkout if .git exists
-        if (aks / ".git").exists():
-            subprocess.run(["git", "-C", str(aks), "reset", "--hard", PATCH.AKS_PINNED_SHA], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(aks), "clean", "-fdx"], check=True, capture_output=True)
+        if (src / ".git").exists():
+            src_git_dir = subprocess.check_output(
+                ["git", "-C", str(src), "rev-parse", "--absolute-git-dir"],
+                text=True,
+            ).strip()
+            aks.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "clone", "--quiet", "--no-checkout", src_git_dir, str(aks)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(aks), "checkout", "--quiet", "--force", PATCH.AKS_PINNED_SHA],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            shutil.copytree(src, aks)
         PATCH.patch_apple_keystore_pr10(u)
         return u
 
@@ -736,41 +833,52 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
             aks = u / "drivers" / "AppleKeyStoreState"
 
             # Static source verification: zero raw on-stack SlotImage / raw_[kSlotSize] / zeros[kSlotSize] / outRaw[3584]
+            # and zero r[kAesKwMaxBlocks][8] / oldBuf[kMaxPasscodeBytes] / newBuf[kMaxPasscodeBytes]
+            cr_txt = (aks / "NativeKeyStoreCrypto.h").read_text(encoding="utf-8")
             kb_txt = (aks / "NativeKeyStoreKeybag.h").read_text(encoding="utf-8")
             kbf_txt = (aks / "NativeKeyStoreKeybagFile.h").read_text(encoding="utf-8")
             ev_txt = (aks / "NativeKeyStoreEvents.cpp").read_text(encoding="utf-8")
+            self.assertNotIn("r[kAesKwMaxBlocks][8]", cr_txt)
             self.assertNotIn("raw_[kSlotSize]", kb_txt)
             self.assertNotIn("zeros[kSlotSize]", kb_txt)
             self.assertNotIn("zeros[unixnu::aks_keybag::kSlotSize]", kbf_txt)
             self.assertNotIn("outRaw[3584]", ev_txt)
+            self.assertNotIn("oldBuf[kMaxPasscodeBytes]", ev_txt)
+            self.assertNotIn("newBuf[kMaxPasscodeBytes]", ev_txt)
             # Only the single member `SlotImage slot_ = {};` is allowed as a raw SlotImage declaration
             raw_slot_decls = re.findall(r"^\s+SlotImage\s+\w+", kb_txt, re.MULTILINE)
             self.assertEqual(raw_slot_decls, ["    SlotImage slot_"], f"unexpected raw SlotImage decls: {raw_slot_decls}")
 
-            # Compile arm64 -O2 AND -Os with -mgeneral-regs-only -Wframe-larger-than=1024 -Werror
+            # Compile arm64 AND arm64e across -O2, -Os, -Oz with full XNU hardening flags + -Wframe-larger-than=1024 -Werror
             inc = tdp / "inc"
             (inc / "IOKit").mkdir(parents=True)
             (inc / "IOKit" / "IOService.h").write_text(IOKIT_STUB_HEADER, encoding="utf-8")
             (inc / "IOKit" / "IOUserClient.h").write_text(IOUSERCLIENT_STUB_HEADER, encoding="utf-8")
-            for opt in ("-O2", "-Os"):
-                obj = tdp / f"NativeKeyStoreEvents_{opt[1:]}.o"
-                subprocess.run(
-                    [
-                        "xcrun", "clang++", "-std=c++17", "-target", "arm64-apple-macos15",
-                        opt, "-fno-exceptions", "-fno-rtti", "-mgeneral-regs-only",
-                        "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024",
-                        "-DNATIVE_AKS_HOST_TEST=1", "-DNATIVE_AKS_SECURETOKEN=1", "-DXNU_TARGET_OS_OSX=1",
-                        "-I", str(inc), "-I", str(aks),
-                        "-c", str(aks / "NativeKeyStoreEvents.cpp"), "-o", str(obj),
-                    ],
-                    check=True,
-                )
-                sz_out = subprocess.check_output(["size", "-m", str(obj)], text=True)
-                m_data = re.search(r"Section \(__DATA, __data\):\s*(\d+)", sz_out)
-                m_bss = re.search(r"Section \(__DATA, __bss\):\s*(\d+)", sz_out)
-                data_sz = int(m_data.group(1)) if m_data else 0
-                bss_sz = int(m_bss.group(1)) if m_bss else 0
-                self.assertLess(data_sz + bss_sz, 2048, f"{opt} __DATA (__data={data_sz}, __bss={bss_sz}) >= 2048 B")
+            for target in ("arm64-apple-macos15", "arm64e-apple-macos15"):
+                for opt in ("-O2", "-Os", "-Oz"):
+                    obj = tdp / f"NativeKeyStoreEvents_{target.split('-')[0]}_{opt[1:]}.o"
+                    subprocess.run(
+                        [
+                            "xcrun", "clang++", "-std=c++17", "-target", target,
+                            opt, "-fno-exceptions", "-fno-rtti", "-mgeneral-regs-only",
+                            "-fno-omit-frame-pointer", "-fstack-protector-strong",
+                            "-ftrivial-auto-var-init=zero",
+                            "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024",
+                            "-DNATIVE_AKS_HOST_TEST=1", "-DNATIVE_AKS_SECURETOKEN=1", "-DXNU_TARGET_OS_OSX=1",
+                            "-I", str(inc), "-I", str(aks),
+                            "-c", str(aks / "NativeKeyStoreEvents.cpp"), "-o", str(obj),
+                        ],
+                        check=True,
+                    )
+                    sz_out = subprocess.check_output(["size", "-m", str(obj)], text=True)
+                    m_data = re.search(r"Section \(__DATA, __data\):\s*(\d+)", sz_out)
+                    m_bss = re.search(r"Section \(__DATA, __bss\):\s*(\d+)", sz_out)
+                    data_sz = int(m_data.group(1)) if m_data else 0
+                    bss_sz = int(m_bss.group(1)) if m_bss else 0
+                    self.assertLess(
+                        data_sz + bss_sz, 2048,
+                        f"{target} {opt} __DATA (__data={data_sz}, __bss={bss_sz}) >= 2048 B",
+                    )
 
     def test_2_3_4_asan_ubsan_securetoken_keybag_sync_and_touchid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -836,7 +944,16 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
                 aks = u / "drivers" / "AppleKeyStoreState"
                 self.assertTrue((aks / "NativeKeyStoreSecureToken.h").is_file())
                 if (aks / ".git").exists():
-                    subprocess.run(["git", "-C", str(aks), "reset", "--hard", "HEAD~1"], check=True, capture_output=True)
+                    subprocess.run(
+                        [
+                            "git", "-C", str(aks),
+                            "-c", "user.name=yudi-test",
+                            "-c", "user.email=test@yudi.local",
+                            "commit", "--quiet", "--allow-empty", "-m", "non-pinned-head",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
                     (aks / "NativeKeyStoreEvents.cpp").write_text("// dirty\n", encoding="utf-8")
                     with self.assertRaises(RuntimeError):
                         PATCH.patch_apple_keystore_pr10(u)
@@ -916,6 +1033,84 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
         board_bad = board_txt.replace('"no-effaceable-storage" = 1', '"no-effaceable-storage" = 0')
         rep_bad = macos_preflight.audit_macos_board(board_bad, defcfg_txt)
         self.assertTrue(any("no-effaceable-storage" in e for e in rep_bad["errors"]))
+
+    def test_6_git_submodule_relative_gitdir_and_shallow_depth1_staging(self) -> None:
+        with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": "/tmp/nonexistent-aks"}, clear=False):
+            with self.assertRaises(unittest.SkipTest):
+                _find_upstream_aks()
+
+        try:
+            real_src = _find_upstream_aks()
+        except unittest.SkipTest:
+            real_src = None
+
+        if real_src is None or not (real_src / ".git").exists():
+            self.skipTest("AppleKeyStoreState@25b0619f git repo not present for submodule/shallow test")
+
+        with tempfile.TemporaryDirectory(prefix="yudi-aks-submod-", dir="/tmp") as td:
+            tdp = Path(td)
+            real_git_dir = subprocess.check_output(
+                ["git", "-C", str(real_src), "rev-parse", "--absolute-git-dir"],
+                text=True,
+            ).strip()
+            # Create a --depth=1 shallow clone at AKS_PINNED_SHA inside a real git superproject
+            # with a relative-gitdir submodule (.git file pointing to ../../.git/modules/...)
+            shallow = tdp / "shallow_work"
+            subprocess.run(
+                ["git", "clone", "--quiet", "--depth=1", f"file://{real_git_dir}", str(shallow)],
+                check=True,
+                capture_output=True,
+            )
+            probe = subprocess.run(
+                ["git", "-C", str(shallow), "cat-file", "-e", f"{PATCH.AKS_PINNED_SHA}^{{commit}}"],
+                capture_output=True,
+            )
+            if probe.returncode != 0:
+                subprocess.run(
+                    ["git", "-C", str(shallow), "fetch", "--quiet", "--depth=1", "origin", PATCH.AKS_PINNED_SHA],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-C", str(shallow), "checkout", "--quiet", "--force", PATCH.AKS_PINNED_SHA],
+                    check=True,
+                    capture_output=True,
+                )
+            super_root = tdp / "ci_ws" / "UniXNU"
+            super_root.mkdir(parents=True)
+            subprocess.run(["git", "init", "--quiet", str(super_root)], check=True, capture_output=True)
+            submod_git = super_root / ".git" / "modules" / "drivers" / "AppleKeyStoreState"
+            submod_git.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(shallow / ".git"), str(submod_git))
+            submod_dir = super_root / "drivers" / "AppleKeyStoreState"
+            submod_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(shallow), str(submod_dir))
+            (submod_dir / ".git").write_text(
+                "gitdir: ../../.git/modules/drivers/AppleKeyStoreState\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": str(submod_dir)}, clear=False):
+                self.assertEqual(_find_upstream_aks(), submod_dir)
+                stage_td = tdp / "staged"
+                stage_td.mkdir()
+                u = self._stage_patched_aks(stage_td)
+                PATCH.patch_apple_keystore_pr10(u)
+                aks = u / "drivers" / "AppleKeyStoreState"
+                self.assertTrue((aks / "NativeKeyStoreSecureToken.h").is_file())
+                subprocess.run(
+                    [
+                        "git", "-C", str(aks),
+                        "-c", "user.name=yudi-test",
+                        "-c", "user.email=test@yudi.local",
+                        "commit", "--quiet", "--allow-empty", "-m", "non-pinned-head",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                (aks / "NativeKeyStoreEvents.cpp").write_text("// dirty\n", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    PATCH.patch_apple_keystore_pr10(u)
 
 
 if __name__ == "__main__":
