@@ -1,0 +1,36 @@
+name: Bug Report / 问题反馈
+description: Report a hardware, kernel, display, battery, or app issue on Xiaomi Pad 6 Max 14 (yudi, SM8475)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请在设备上点击菜单栏 **YudiStats → 诊断中心 → 导出问题诊断包**（或右键菜单栏图标选择 **收集问题诊断包…**），
+        将桌面生成的 `YudiDiag-YYYYMMDD-HHmmss.txt`（已自动脱敏用户名、主机名、序列号、UUID、MAC 及 `/Users/`、`/Volumes/` 路径）直接拖入下方附件栏。
+  - type: input
+    id: release_version
+    attributes:
+      label: System / Release Version（系统或刷机包版本）
+      description: 例如 v1.2.0 / 16K 26C5035r / YudiStats 4.2.0
+      placeholder: "v1.2.0 (16K)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description & Reproduction Steps（问题描述与复现步骤）
+      description: 请描述预期行为、实际现象以及复现步骤。
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: diag_report
+    attributes:
+      label: YudiDiag Problem Report（诊断包附件）
+      description: 请将桌面生成的 YudiDiag-*.txt 直接拖放到此处上传（请勿手动粘贴超长日志；上传前可先本地打开检查脱敏内容）。
+      placeholder: "将 YudiDiag-YYYYMMDD-HHmmss.txt 拖放到此处上传..."
+    validations:
+      required: false

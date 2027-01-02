@@ -705,5 +705,15 @@ TH_REPLS = [
      '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
      '        if (!thermal_tm_base[c] || !thermal_srot_base[c]) { gCtrl[c] = 0; for (unsigned s = 0; s < THERMAL_SENSORS; ++s) native_thermal_mc[c][s] = THERMAL_NONE; continue; }\n'
      '        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}'),
+    ('extern "C" void sheng_thermal_sample(void) {',
+     'extern "C" bool yudi_thermal_read_hid_mc(unsigned group, int32_t *out_mc) {\n'
+     '    if (!out_mc || group >= THERMAL_GROUPS) return false;\n'
+     '    if (__atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE) != 2u) return false;\n'
+     '    const int32_t mc = __atomic_load_n(&native_thermal_now[group], __ATOMIC_RELAXED);\n'
+     '    if (mc == THERMAL_NONE || mc <= -55000 || mc >= 150000) return false;\n'
+     '    *out_mc = mc;\n'
+     '    return true;\n'
+     '}\n\n'
+     'extern "C" void sheng_thermal_sample(void) {'),
 ]
 

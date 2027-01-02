@@ -20,7 +20,8 @@
 | 2.2 | 充电遥测与协议 | 插入普通 USB-C 与小米原装 MiPPS 充电器；对比 `ioreg -r -c ShengBattery -w0` | 正确显示 USB 输入 `V/A/W`、电芯 `V/A/W`、`FCC / ICL / 温控档位`、认证状态及 `MiPPS / USB-PD / USB-PD PPS`；当 `SmartChgSupported=0` 时自动隐藏无效限充/旁路按钮 |
 | 2.3 | 性能与 GPU/VPU | 打开 `YudiStats` 弹窗查看 CPU/GPU/视频硬解 | 实时显示 SM8475 3 簇频率（`E / M / X2`）、Adreno 730 频率与占用、`NativeMetal / TurnipMetal` 标识及 `Iris2` 解码计数；低电量切换与 `kern.unixnu_power_mode` 同步 |
 | 2.4 | 4 区温度显示 | 高负载（视频/GPU）下观察 `YudiStats` | CPU 卡片顶部温度徽章与「温度与显示」卡片 4 区（`CPU / GPU / SoC / 电池`）数值合理（如室温 25–45 °C，绝无 `-242°C` 异常值） |
-| 2.5 | 显示亮度与 5 档 HiDPI | 拖动亮度滑块；依次点击 `1024 / 1280 / 1440 / 1680 / 1920` HiDPI 按钮 | 亮度丝滑变化且最低不黑屏（手动 ≥15%，自动亮度 ≥25%）；5 档 16:10 2x HiDPI 切换流畅且保持 `120 Hz` |
+| 2.5 | 显示亮度与 5 档 HiDPI | 拖动亮度滑块；依次点击 `1024 / 1280 / 1440 / 1680 / 1920` HiDPI 按钮 | 亮度丝滑变化且最低不黑屏（手动 ≥15%，自动亮度 ≥25%）；5 档 16:10 2x HiDPI 切换流畅且显示真实面板刷新率（如 `120.28 Hz`，不受空闲降频 `vsync_hz=30/60` 干扰） |
+| 2.6 | AppleVendor HID 传感器与一键诊断中心 | `sysctl kern.yudi_telemetry \| grep hid_sensors`；在 `YudiStats` 点击「导出问题诊断包」或右键状态栏图标选「收集问题诊断包…」 | `hid_sensors pub=7` 正常发布（4 路 SoC 温度 + 电池温度/电流/电压，供第三方温控工具读取）；桌面生成已脱敏的 `YudiDiag-*.txt`（不含用户名、序列号、UUID、MAC 及 `/Users/`/`/Volumes/` 明文路径）并自动本地打开，绝不自动上传 |
 
 ## 3. 显示、自动亮度与自动旋转
 

@@ -310,12 +310,20 @@ require('IODeviceMemory::withRange(0xae00000,0x84000);' in nld_txt, 'NativeLegac
 # `vsync-idle-hz=30|60`): smoothly drops VSync delivery 120 -> 60 Hz after 1.0 s static and -> 30 Hz
 # after 3.0 s static without disturbing DSI panel timing, snapping back to 120 Hz in 0 ms on any swap
 # commit or HID/touch/keyboard input event!
+# Write YudiPanelRefresh.h beside OriginalLegacyFramebufferABI.h so NativeLegacyDisplay.cpp can include it.
+ypr_src = ROOT / 'kits/sheng/YudiPanelRefresh.h'
+require(ypr_src.is_file(), f'Missing {ypr_src}')
+(OUT / 'YudiPanelRefresh.h').write_bytes(ypr_src.read_bytes())
+
 VSYNC_EXTERN_OLD = 'extern "C" {volatile uint32_t native_legacy_panel_off=0;}'
 VSYNC_EXTERN_NEW = (
-    'extern "C" {volatile uint32_t native_legacy_panel_off=0; volatile uint32_t native_legacy_vsync_eff_hz=120u;}\n'
+    '#include "YudiPanelRefresh.h"\n'
+    'extern "C" {volatile uint32_t native_legacy_panel_off=0; volatile uint32_t native_legacy_vsync_eff_hz=120u; volatile uint32_t native_legacy_panel_refresh_mhz=0u;}\n'
+    'extern "C" volatile uint32_t yudi_dpu_vblank_refresh_mhz __attribute__((weak_import));\n'
+    'extern "C" volatile uint32_t yudi_dpu_timing_refresh_mhz __attribute__((weak_import));\n'
     'extern "C" volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));'
 )
-if 'native_legacy_vsync_eff_hz' not in nld_txt:
+if 'native_legacy_panel_refresh_mhz' not in nld_txt:
     require(VSYNC_EXTERN_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing native_legacy_panel_off anchor')
     nld_txt = nld_txt.replace(VSYNC_EXTERN_OLD, VSYNC_EXTERN_NEW, 1)
 
@@ -325,9 +333,20 @@ VSYNC_FIELDS_OLD = (
 )
 VSYNC_FIELDS_NEW = (
     '    unsigned vsyncHz=0;\n'
+    '    uint32_t publishedPanelMhz=0u;\n'
     '    uint64_t vsyncLastActAbs=0,vsyncIdle1sAbs=0,vsyncIdle3sAbs=0;\n'
     '    uint32_t vsyncLastHidSum=0,vsyncIdleDiv=1u,vsyncHwSkip=0u,vsyncIdleEn=1u,vsyncIdleMinHz=30u;\n'
     '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;\n'
+    '    void publishPanelRefreshMhz() {\n'
+    '        const uint32_t vblankMhz=&yudi_dpu_vblank_refresh_mhz?__atomic_load_n(&yudi_dpu_vblank_refresh_mhz,__ATOMIC_ACQUIRE):0u;\n'
+    '        const uint32_t legacyMhz=__atomic_load_n(&native_legacy_panel_refresh_mhz,__ATOMIC_ACQUIRE);\n'
+    '        const uint32_t timingMhz=&yudi_dpu_timing_refresh_mhz?__atomic_load_n(&yudi_dpu_timing_refresh_mhz,__ATOMIC_ACQUIRE):0u;\n'
+    '        const uint32_t resolved=yudi_resolve_panel_refresh_mhz(vblankMhz,legacyMhz,timingMhz);\n'
+    '        if(yudi_panel_mhz_should_publish(publishedPanelMhz,resolved)) {\n'
+    '            publishedPanelMhz=resolved;\n'
+    '            setProperty("yudi-dpu-refresh-mhz",(unsigned long long)resolved,32);\n'
+    '        }\n'
+    '    }\n'
     '    static uint32_t readHidActivitySum() {\n'
     '        if(!&native_hid_input_events)return 0u;\n'
     '        return __atomic_load_n(&native_hid_input_events[0],__ATOMIC_RELAXED)+\n'
@@ -349,6 +368,7 @@ VSYNC_FIELDS_NEW = (
     '        }\n'
     '    }\n'
     '    uint32_t computeIdleDiv(uint64_t now) {\n'
+    '        publishPanelRefreshMhz();\n'
     '        const uint32_t hidSum=readHidActivitySum();\n'
     '        if(hidSum!=vsyncLastHidSum){vsyncLastHidSum=hidSum;vsyncLastActAbs=now;}\n'
     '        if(!vsyncIdleEn || vsyncHz<90u || latchRequest || pendingSwapRequest() || !vsyncLastActAbs) {\n'
@@ -482,6 +502,27 @@ if VSYNC_OLD in nld_txt:
     nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
 require(VSYNC_NEW in nld_txt,
         'NativeLegacyDisplay.cpp missing yudi measuredPeriod + idleDiv VSync lock')
+
+LATCH_MHZ_OLD = (
+    '                if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {\n'
+    '                    measuredPeriod=periodEst.measured;\n'
+    '                }'
+)
+LATCH_MHZ_NEW = (
+    '                if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {\n'
+    '                    measuredPeriod=periodEst.measured;\n'
+    '                    uint64_t periodNs=0ull;\n'
+    '                    absolutetime_to_nanoseconds(measuredPeriod,&periodNs);\n'
+    '                    const uint32_t mhz=yudi_period_ns_to_mhz(periodNs);\n'
+    '                    if(mhz) {\n'
+    '                        __atomic_store_n(&native_legacy_panel_refresh_mhz,mhz,__ATOMIC_RELEASE);\n'
+    '                        publishPanelRefreshMhz();\n'
+    '                    }\n'
+    '                }'
+)
+if LATCH_MHZ_NEW not in nld_txt:
+    require(LATCH_MHZ_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing measuredPeriod latchTick anchor')
+    nld_txt = nld_txt.replace(LATCH_MHZ_OLD, LATCH_MHZ_NEW, 1)
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height,uint32_t rotOpt,bool swapped) {
@@ -1639,7 +1680,136 @@ compile_cpp(kbp_src, KBD_OUT / 'KeyboardProbe.o', (
 ))
 print('Keyboard: compiled SM8475 yudi Nanosic 803 magnetic keyboard + trackpad (QUP1 SE5 @ 0xa94000, SPI 358)')
 
-compile_cpp(KITS / 'HidInputProbe.cpp', HID_OUT / 'HidInputProbe.o', ('-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
+hid_probe_src = HID_OUT / 'HidInputProbe.cpp'
+hid_probe_txt = (KITS / 'HidInputProbe.cpp').read_text()
+hid_probe_decl_old = 'extern "C" IOService *native_hid_touch_allocate(void);'
+hid_probe_decl_new = (
+    'extern "C" IOService *native_hid_touch_allocate(void);\n'
+    'extern "C" void yudi_hid_sensors_publish(IOService *provider) __attribute__((weak_import));'
+)
+require(hid_probe_decl_old in hid_probe_txt, 'HidInputProbe.cpp missing native_hid_touch_allocate anchor')
+hid_probe_txt = hid_probe_txt.replace(hid_probe_decl_old, hid_probe_decl_new, 1)
+hid_probe_call_old = '        OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);'
+hid_probe_call_new = (
+    '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+    '        {\n'
+    '            unsigned hidSensorsEn = 1u;\n'
+    '            PE_parse_boot_argn("hid-sensors", &hidSensorsEn, sizeof(hidSensorsEn));\n'
+    '            if (hidSensorsEn != 0u && resource && native_hid_class_sizes[2] == 200u && &yudi_hid_sensors_publish) {\n'
+    '                yudi_hid_sensors_publish(resource);\n'
+    '            }\n'
+    '        }\n'
+    '#endif\n'
+    '        OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);'
+)
+require(hid_probe_call_old in hid_probe_txt, 'HidInputProbe.cpp missing resource release anchor')
+hid_probe_txt = hid_probe_txt.replace(hid_probe_call_old, hid_probe_call_new, 1)
+hid_probe_src.write_text(hid_probe_txt)
+compile_cpp(hid_probe_src, HID_OUT / 'HidInputProbe.o', ('-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
+
+# AppleVendor HID temperature & battery power sensors (YudiHidSensors.cpp -> IOHIDEventService, PAC-verified)
+HID_EV_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
+require(HID_EV_ABI_PATH.is_file(), f'Missing {HID_EV_ABI_PATH}')
+hid_ev_abi = json.loads(HID_EV_ABI_PATH.read_text())
+require(hid_ev_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HIDEventService fixture of the same collection')
+require(int(hid_ev_abi['instance_size'], 16) == 0xc8, 'IOHIDEventService instance size must be 0xc8 (200)')
+hid_ev_slots = [(int(t, 16), int(d, 16)) for t, d in hid_ev_abi['slots']]
+require(len(hid_ev_slots) == 326, f'Expected 326 IOHIDEventService slots, got {len(hid_ev_slots)}')
+hid_ev_pure = {i for i, (t, _) in enumerate(hid_ev_slots) if t == PURE_TARGET}
+
+hid_ev_inc = HID_OUT / 'event-include/IOKit/hid'
+hid_ev_inc.mkdir(parents=True, exist_ok=True)
+(hid_ev_inc / 'IOHIDEventTypes.h').write_text(
+    '#ifndef _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+    '#define _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+    '#include <stdint.h>\n'
+    'typedef uint32_t IOHIDEventType;\n'
+    'typedef uint32_t IOHIDEventField;\n'
+    'typedef uint32_t IOHIDEventOptionBits;\n'
+    'typedef uint8_t IOHIDEventPhaseBits;\n'
+    'typedef uint32_t IOHIDEventTimestampType;\n'
+    'typedef uint32_t IOHIDBiometricEventType;\n'
+    'typedef uint32_t IOHIDDigitizerTransducerType;\n'
+    'typedef uint32_t IOHIDUnicodeEncodingType;\n'
+    'typedef uint32_t IOHIDGenericGestureType;\n'
+    'typedef uint32_t IOHIDMotionType;\n'
+    'typedef uint32_t IOHIDMotionPath;\n'
+    'typedef uint32_t IOHIDPowerType;\n'
+    'typedef uint32_t IOHIDPowerSubType;\n'
+    'typedef uint32_t IOHIDProximityDetectionMask;\n'
+    'typedef double IOHIDDouble;\n'
+    'typedef double IOHIDFloat;\n'
+    'enum {\n'
+    '    kIOHIDEventTypeNULL = 0,\n'
+    '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
+    '    kIOHIDEventTypeTemperature = 15,\n'
+    '    kIOHIDEventTypePower = 25,\n'
+    '};\n'
+    'enum {\n'
+    '    kIOHIDEventOptionNone = 0,\n'
+    '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
+    '};\n'
+    '#endif\n'
+)
+compile_cpp(KITS / 'YudiHidSensors.cpp', HID_OUT / 'YudiHidSensors.o', (
+    '-Oz',
+    '-I', str(HID_OUT / 'event-include'),
+    '-I', str(hid_inc),
+    '-I', str(KITS),
+    '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Versions/A/Headers',
+    '-DXNU_TARGET_OS_OSX=1',
+    '-mgeneral-regs-only',
+))
+hid_ev_raw = (HID_OUT / 'YudiHidSensors.o').read_bytes()
+hid_ev_found = object_symbols(hid_ev_raw)
+hid_ev_vtables = [n for n, _, k in hid_ev_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+require(hid_ev_vtables, 'YudiHidSensors.o missing vtable')
+hid_ev_bindings = {n: int(v, 16) + slide for n, v in hid_ev_abi['bindings'].items()}
+hid_ev_bindings['__ZN10IOHIDEvent16temperatureEventEyij'] = 0xfffffe000ab65318 + slide
+hid_ev_bindings['__ZN10IOHIDEvent10powerEventEyxjjj'] = 0xfffffe000ab65c50 + slide
+hid_ev_by_div = {}
+for idx, (_, d) in enumerate(hid_ev_slots):
+    hid_ev_by_div.setdefault(d, []).append(idx)
+hid_ev_slot_of = {}
+for vt_name in hid_ev_vtables:
+    for idx, entry in enumerate(object_vtable(hid_ev_raw, hid_ev_found, vt_name, len(hid_ev_slots))):
+        if entry and '17IOHIDEventService' in entry[0]:
+            require(hid_ev_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in {vt_name}')
+for name in sorted({n for n, _, k in hid_ev_found if k == 1 and '17IOHIDEventService' in n} - set(hid_ev_bindings)):
+    if name in hid_ev_slot_of:
+        slot = hid_ev_slot_of[name]
+    else:
+        matches = hid_ev_by_div.get(discriminator(name[1:]), [])
+        require(len(matches) == 1, f'{name}: one original IOHIDEventService slot')
+        slot = matches[0]
+    require(slot not in hid_ev_pure, f'{name}: not an abstract original slot')
+    hid_ev_bindings[name] = hid_ev_slots[slot][0] + slide
+for vt_name in hid_ev_vtables:
+    entries = object_vtable(hid_ev_raw, hid_ev_found, vt_name, len(hid_ev_slots))
+    require(all(entries), f'{vt_name}: {len(hid_ev_slots)} IOHIDEventService entries')
+    for idx, (name, word) in enumerate(entries):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == hid_ev_slots[idx][1],
+                f'{vt_name} slot {idx} ({name}) diversity {hid_ev_slots[idx][1]:#x}')
+        if '17IOHIDEventService' in name:
+            require(hid_ev_bindings.get(name) == hid_ev_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) original entry')
+HID_EV_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
+hid_ev_text, hid_ev_addrs = '.text\n.p2align 2\n', ''
+for name, va in sorted(hid_ev_bindings.items()):
+    if name in hid_bindings:
+        continue
+    if name in HID_EV_DATA:
+        hid_ev_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        hid_ev_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        hid_ev_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+(HID_OUT / 'hid-event-bindings.S').write_text(hid_ev_text)
+(HID_OUT / 'hid-event-addresses.S').write_text(hid_ev_addrs)
+for stem in ('hid-event-bindings', 'hid-event-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / (stem + '.S'), '-o', HID_OUT / (stem + '.o')])
+hid_sensors_late = HID_OUT / 'YudiHidSensors.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_YudiHidSensors.cpp',
+     HID_OUT / 'YudiHidSensors.o', hid_sensors_late])
+print(f'HID Sensors: {len(hid_ev_bindings)} IOHIDEventService bindings, vtables {hid_ev_vtables} match {len(hid_ev_slots)} diversities')
 compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-I', str(KITS), '-mgeneral-regs-only'))
 # yudi Goodix REE probe. Do not compile UniXNU-sheng FingerprintProbe.cpp (FPC1020 / fpcsheng.mbn).
 require((KITS / 'YudiFingerprintProbe.cpp').is_file(), 'missing package/YudiFingerprintProbe.cpp')
@@ -2025,6 +2195,21 @@ require('for (unsigned p = 0; p < 10; ++p) {' in dpu_txt, 'DisplayTimingProbe.cp
 dpu_txt = dpu_txt.replace('IOSleep(150000);', 'IOSleep(15000);', 1)
 dpu_txt = dpu_txt.replace('kMdpBytes = 0x8f000;', 'kMdpBytes = 0x83000;', 1)
 dpu_txt = dpu_txt.replace('for (unsigned p = 0; p < 10; ++p) {', 'for (unsigned p = 0; p < 8; ++p) {', 1)
+dpu_hdr_old = 'extern "C" {volatile uint32_t native_dpu_stats[20];}'
+dpu_hdr_new = (
+    '#include "YudiPanelRefresh.h"\n'
+    'extern "C" {volatile uint32_t native_dpu_stats[20]; volatile uint32_t yudi_dpu_timing_refresh_mhz = 0;}'
+)
+require(dpu_hdr_old in dpu_txt, 'DisplayTimingProbe.cpp missing native_dpu_stats anchor')
+dpu_txt = dpu_txt.replace(dpu_hdr_old, dpu_hdr_new, 1)
+dpu_mhz_old = '        const uint32_t counted = us ? uint32_t(uint64_t(frames) * 1000000000ull / us) : 0, timed = period ? 1000000000u / period : 0;'
+dpu_mhz_new = (
+    '        const uint32_t counted = yudi_frames_us_to_mhz(frames, us), timed = period ? yudi_period_ns_to_mhz(uint64_t(period) * 1000ull) : 0u;\n'
+    '        const uint32_t resolvedMhz = yudi_resolve_panel_refresh_mhz(counted, timed, 0u);\n'
+    '        if (resolvedMhz) __atomic_store_n(&yudi_dpu_timing_refresh_mhz, resolvedMhz, __ATOMIC_RELEASE);'
+)
+require(dpu_mhz_old in dpu_txt, 'DisplayTimingProbe.cpp missing counted/timed anchor')
+dpu_txt = dpu_txt.replace(dpu_mhz_old, dpu_mhz_new, 1)
 dpu_src.write_text(dpu_txt)
 compile_cpp(dpu_src, CF_OUT / 'DisplayTimingProbe.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
 compile_cpp(KITS / 'YudiDpuVblank.cpp', CF_OUT / 'YudiDpuVblank.o', ('-I', str(KITS), '-mgeneral-regs-only', '-Wno-unused-function'))
@@ -2291,6 +2476,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      *([awdl_late] if awdl_late is not None else []),
      GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o', *turnip_objs,
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
+     hid_sensors_late, HID_OUT / 'hid-event-bindings.o', HID_OUT / 'hid-event-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'YudiFingerprintProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'YudiTrackpadMtFrame.o', KBD_OUT / 'KeyboardProbe.o',
      BL_OUT / 'GeniI2c.o', BL_OUT / 'BacklightProbe.o', BL_OUT / 'YudiPanelEsd.o', bl_late,

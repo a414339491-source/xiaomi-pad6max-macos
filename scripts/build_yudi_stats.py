@@ -21,7 +21,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SWIFT_SRC = REPO_ROOT / "tools" / "YudiStatsV3.swift"
 BUNDLE_ID = "com.yudi.stats"
-DEFAULT_VERSION = "4.1.0"
+DEFAULT_VERSION = "4.2.0"
 
 
 def build_info_plist(version: str = DEFAULT_VERSION) -> bytes:
@@ -94,6 +94,7 @@ def build_yudi_stats(
         "-framework", "CoreWLAN",
         "-framework", "IOKit",
         "-framework", "CoreGraphics",
+        "-framework", "SystemConfiguration",
         str(SWIFT_SRC),
         "-o", str(exe_path),
     ]

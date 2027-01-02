@@ -871,6 +871,7 @@ BOOT_DIAG_EXPORT_C = """\
 #include <string.h>
 #include "AksDiagExport.h"
 #include "NextStart.h"
+#include "YudiPanelRefresh.h"
 
 volatile uint32_t boot_diag_files = 0;
 volatile uint32_t boot_diag_alloc = 0;
@@ -997,6 +998,10 @@ extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_legacy_vsync_eff_hz __attribute__((weak_import));
+extern volatile uint32_t yudi_dpu_vblank_refresh_mhz __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_refresh_mhz __attribute__((weak_import));
+extern volatile uint32_t yudi_dpu_timing_refresh_mhz __attribute__((weak_import));
+extern volatile uint32_t native_hid_sensor_stats[4] __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));
@@ -1405,6 +1410,10 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t sclk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[6] : 0u;
     const uint32_t sulps = &yudi_panel_ulps_stats ? yudi_panel_ulps_stats[1] : 0u;
     const uint32_t eff_hz = &native_legacy_vsync_eff_hz ? __atomic_load_n(&native_legacy_vsync_eff_hz, __ATOMIC_RELAXED) : 120u;
+    const uint32_t panel_mhz = yudi_resolve_panel_refresh_mhz(
+        &yudi_dpu_vblank_refresh_mhz ? __atomic_load_n(&yudi_dpu_vblank_refresh_mhz, __ATOMIC_ACQUIRE) : 0u,
+        &native_legacy_panel_refresh_mhz ? __atomic_load_n(&native_legacy_panel_refresh_mhz, __ATOMIC_ACQUIRE) : 0u,
+        &yudi_dpu_timing_refresh_mhz ? __atomic_load_n(&yudi_dpu_timing_refresh_mhz, __ATOMIC_ACQUIRE) : 0u);
     const int32_t wst = &native_yudi_wifi_stats ? native_yudi_wifi_stats[0] : -1;
     const int32_t wmsi = &native_yudi_wifi_stats ? native_yudi_wifi_stats[4] : 0;
     const int32_t wps = &native_yudi_wifi_stats ? native_yudi_wifi_stats[10] : 0;
@@ -1413,8 +1422,17 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t cdtr = &yudi_cdc_stats ? yudi_cdc_stats[2] : 0u;
     const uint32_t clnk = &yudi_cdc_stats ? yudi_cdc_stats[3] : 0u;
     int n = snprintf(buf + off, cap - off,
-                     "pm panel_off=%u vsync_hz=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u ulps=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
-                     poff, eff_hz, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, sulps, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
+                     "pm panel_off=%u vsync_hz=%u panel_mhz=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u ulps=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
+                     poff, eff_hz, panel_mhz, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, sulps, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
+  if (&native_hid_sensor_stats) {
+    int n = snprintf(buf + off, cap - off,
+                     "hid_sensors pub=%u temp_ev=%u pwr_ev=%u null_ev=%u\\n",
+                     __atomic_load_n(&native_hid_sensor_stats[0], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_hid_sensor_stats[1], __ATOMIC_RELAXED),
+                     __atomic_load_n(&native_hid_sensor_stats[2], __ATOMIC_RELAXED),
+                     __atomic_load_n(&native_hid_sensor_stats[3], __ATOMIC_RELAXED));
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_thermal_now && &native_thermal_info) {
@@ -2028,7 +2046,7 @@ def stage_device(
         "usb-xhci-26C5035r.json",
     ):
         shutil.copy2(sheng_dir / "scripts" / js, yudi_dev / "scripts" / js)
-    for cam_sc in ("usb-uvc-26C5035r.json", "build-qcom-camera.py", "build-sheng-uvc.py"):
+    for cam_sc in ("usb-uvc-26C5035r.json", "hid-event-service-26C5035r.json", "build-qcom-camera.py", "build-sheng-uvc.py"):
         src_sc = (yudi_lab / "scripts" / cam_sc) if (yudi_lab / "scripts" / cam_sc).is_file() else (sheng_dir / "scripts" / cam_sc)
         dst_sc = yudi_dev / "scripts" / cam_sc
         shutil.copy2(src_sc, dst_sc)

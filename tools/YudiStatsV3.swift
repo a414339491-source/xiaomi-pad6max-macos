@@ -7,6 +7,7 @@ import CoreWLAN
 import Darwin
 import IOKit
 import IOKit.ps
+import SystemConfiguration
 
 // MARK: - Fixed-Width Stacked Menu Bar Snapshot (zero horizontal jitter)
 
@@ -34,6 +35,742 @@ struct HiDpiTier: Identifiable, Equatable {
     let height: Int
     let label: String
     var id: String { "\(width)x\(height)" }
+}
+
+// MARK: - Diagnostic Redactor (ErhaiStatus 1.3.0 Redact.h semantics + UUID/hex key scrubbing)
+
+enum YudiDiagRedactor {
+    private static func isAsciiAlnum(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+
+    private static func isAsciiHex(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+    }
+
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? (b + 32) : b
+    }
+
+    private static func macLength(_ bytes: [UInt8], at idx: Int) -> Int {
+        guard idx + 17 <= bytes.count else { return 0 }
+        let sep = bytes[idx + 2]
+        guard sep == 58 || sep == 45 else { return 0 } // ':' or '-'
+        for k in 0..<17 {
+            let b = bytes[idx + k]
+            if k % 3 == 2 {
+                if b != sep { return 0 }
+            } else {
+                if !isAsciiHex(b) { return 0 }
+            }
+        }
+        return 17
+    }
+
+    private static func hasPrefixCaseInsensitive(_ bytes: [UInt8], at idx: Int, _ pattern: [UInt8]) -> Bool {
+        guard idx + pattern.count <= bytes.count else { return false }
+        for k in 0..<pattern.count {
+            if asciiLower(bytes[idx + k]) != asciiLower(pattern[k]) { return false }
+        }
+        return true
+    }
+
+    private static func hasPrefixExact(_ bytes: [UInt8], at idx: Int, _ pattern: [UInt8]) -> Bool {
+        guard idx + pattern.count <= bytes.count else { return false }
+        for k in 0..<pattern.count {
+            if bytes[idx + k] != pattern[k] { return false }
+        }
+        return true
+    }
+
+    static func collectLocalIdentifiers() -> [String] {
+        var raw: [String] = [NSUserName(), NSFullUserName()]
+        if let comp = SCDynamicStoreCopyComputerName(nil, nil) as String? { raw.append(comp) }
+        if let host = SCDynamicStoreCopyLocalHostName(nil) as String? { raw.append(host) }
+        let platform = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        if platform != 0 {
+            defer { IOObjectRelease(platform) }
+            for key in [kIOPlatformSerialNumberKey, kIOPlatformUUIDKey] {
+                if let val = IORegistryEntryCreateCFProperty(platform, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String {
+                    raw.append(val)
+                }
+            }
+        }
+        return normalizeNames(raw)
+    }
+
+    static func normalizeNames(_ input: [String]) -> [String] {
+        var set = Set<String>()
+        for item in input {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count > 1 else { continue }
+            set.insert(trimmed)
+            let straight = trimmed.replacingOccurrences(of: "\u{2019}", with: "'")
+            if straight.count > 1 { set.insert(straight) }
+            let curly = trimmed.replacingOccurrences(of: "'", with: "\u{2019}")
+            if curly.count > 1 { set.insert(curly) }
+        }
+        return set.sorted { $0.utf8.count > $1.utf8.count }
+    }
+
+    static func redact(_ text: String, names: [String] = collectLocalIdentifiers()) -> String {
+        let normalized = normalizeNames(names)
+        let namePatterns: [[UInt8]] = normalized.map { Array($0.utf8) }.filter { $0.count > 1 }
+        let rootPatterns: [[UInt8]] = [Array("/Users/".utf8), Array("/Volumes/".utf8)]
+        let secretKeys: [[UInt8]] = [
+            Array("IOMFBUUID".utf8),
+            Array("kUSBContainerID".utf8),
+            Array("IOPlatformUUID".utf8),
+            Array("unique-chip-id".utf8),
+        ]
+
+        var bytes = Array(text.utf8)
+        let star: UInt8 = 42 // '*'
+        let nl: UInt8 = 10   // '\n'
+        var i = 0
+        var inWord = false
+
+        while i < bytes.count {
+            var matched = 0
+
+            // 1. Word-boundary case-insensitive local identifier match (longest first)
+            for pat in namePatterns {
+                if pat.count <= matched { break }
+                if inWord && isAsciiAlnum(pat[0]) { continue }
+                if !hasPrefixCaseInsensitive(bytes, at: i, pat) { continue }
+                let afterIdx = i + pat.count
+                if isAsciiAlnum(pat[pat.count - 1]) && afterIdx < bytes.count && isAsciiAlnum(bytes[afterIdx]) {
+                    continue
+                }
+                matched = pat.count
+                break
+            }
+
+            // 2. Hardware MAC / BSSID
+            if matched == 0 {
+                matched = macLength(bytes, at: i)
+            }
+
+            // 3. /Users/... and /Volumes/... to end-of-line (scrubs paths with spaces)
+            if matched == 0 {
+                for root in rootPatterns {
+                    if hasPrefixExact(bytes, at: i, root) {
+                        i += root.count
+                        var end = i
+                        while end < bytes.count && bytes[end] != nl { end += 1 }
+                        matched = end - i
+                        if matched == 0 {
+                            inWord = false
+                            matched = -1
+                        }
+                        break
+                    }
+                }
+            }
+
+            // 4. Sensitive UUID / hex values following known hardware identity keys
+            if matched == 0 {
+                for key in secretKeys {
+                    if hasPrefixCaseInsensitive(bytes, at: i, key) {
+                        var cursor = i + key.count
+                        while cursor < bytes.count && bytes[cursor] != nl {
+                            let c = bytes[cursor]
+                            if c == 32 || c == 9 || c == 61 || c == 58 || c == 34 || c == 60 { // space, tab, '=', ':', '"', '<'
+                                cursor += 1
+                                continue
+                            }
+                            break
+                        }
+                        var end = cursor
+                        while end < bytes.count && bytes[end] != nl {
+                            let c = bytes[end]
+                            if isAsciiHex(c) || c == 45 || c == 120 || c == 88 || c == 32 { // hex, '-', 'x', 'X', space inside <...>
+                                end += 1
+                            } else {
+                                break
+                            }
+                        }
+                        while end > cursor && bytes[end - 1] == 32 { end -= 1 }
+                        if end - cursor >= 8 {
+                            for k in cursor..<end { bytes[k] = star }
+                            i = end
+                            inWord = false
+                            matched = -1
+                        }
+                        break
+                    }
+                }
+            }
+
+            if matched < 0 { continue }
+            if matched > 0 {
+                for k in i..<(i + matched) { bytes[k] = star }
+                i += matched
+                inWord = false
+                continue
+            }
+
+            inWord = isAsciiAlnum(bytes[i])
+            i += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
+// MARK: - Concurrent Bounded Subprocess Runner (Zero 64 KiB Pipe Deadlock)
+
+enum YudiSubprocess {
+    struct Result {
+        let status: Int32
+        let stdoutText: String
+        let stderrText: String
+        let truncated: Bool
+        let timedOut: Bool
+    }
+
+    static func runBounded(
+        executable: String,
+        arguments: [String],
+        maxStdoutBytes: Int = 1_500_000,
+        maxStderrBytes: Int = 65_536,
+        timeoutSeconds: Double = 45.0
+    ) -> Result {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return Result(status: -1, stdoutText: "", stderrText: error.localizedDescription, truncated: false, timedOut: false)
+        }
+
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() to prevent 64 KiB pipe deadlock.
+        let group = DispatchGroup()
+        let q = DispatchQueue.global(qos: .userInitiated)
+        let stateLock = NSLock()
+        var outChunks: [Data] = []
+        var outBytes = 0
+        var outTruncated = false
+        var errBuf = Data()
+        var didTimeout = false
+
+        group.enter()
+        q.async {
+            defer { group.leave() }
+            let fh = outPipe.fileHandleForReading
+            while true {
+                let chunk = fh.availableData
+                if chunk.isEmpty { break }
+                outChunks.append(chunk)
+                outBytes += chunk.count
+                while outBytes > maxStdoutBytes, let first = outChunks.first {
+                    let excess = outBytes - maxStdoutBytes
+                    if first.count <= excess {
+                        outBytes -= first.count
+                        outChunks.removeFirst()
+                    } else {
+                        outChunks[0] = first.subdata(in: excess..<first.count)
+                        outBytes -= excess
+                    }
+                    outTruncated = true
+                }
+            }
+        }
+
+        group.enter()
+        q.async {
+            defer { group.leave() }
+            let fh = errPipe.fileHandleForReading
+            while true {
+                let chunk = fh.availableData
+                if chunk.isEmpty { break }
+                if errBuf.count < maxStderrBytes {
+                    let take = min(chunk.count, maxStderrBytes - errBuf.count)
+                    errBuf.append(chunk.prefix(take))
+                }
+            }
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + timeoutSeconds)
+        timer.setEventHandler {
+            if proc.isRunning {
+                stateLock.lock()
+                didTimeout = true
+                stateLock.unlock()
+                proc.terminate()
+                q.asyncAfter(deadline: .now() + 0.2) {
+                    if proc.isRunning {
+                        _ = kill(proc.processIdentifier, SIGKILL)
+                    }
+                }
+            }
+        }
+        timer.resume()
+
+        proc.waitUntilExit()
+        timer.cancel()
+        group.wait()
+
+        var outData = Data(capacity: outBytes)
+        for c in outChunks { outData.append(c) }
+        let outStr = String(decoding: outData, as: UTF8.self)
+        let errStr = String(decoding: errBuf, as: UTF8.self)
+        stateLock.lock()
+        let timedOut = didTimeout
+        stateLock.unlock()
+        return Result(status: proc.terminationStatus, stdoutText: outStr, stderrText: errStr, truncated: outTruncated, timedOut: timedOut)
+    }
+}
+
+// MARK: - Live AppleVendor HID Sensor Reader (Dynamic-Loaded IOHIDEventSystemClient)
+
+enum YudiHidSensorReader {
+    private typealias ClientCreateFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+    private typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Int32
+    private typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
+    private typealias CopyPropFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> Unmanaged<CFTypeRef>?
+    private typealias CopyEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, UnsafeMutableRawPointer?, Int64) -> UnsafeMutableRawPointer?
+    private typealias GetFloatFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Double
+
+    private static var loaded = false
+    private static var fnCreate: ClientCreateFn?
+    private static var fnSetMatching: SetMatchingFn?
+    private static var fnCopyServices: CopyServicesFn?
+    private static var fnCopyProp: CopyPropFn?
+    private static var fnCopyEvent: CopyEventFn?
+    private static var fnGetFloat: GetFloatFn?
+
+    private static func loadSymbols() {
+        guard !loaded else { return }
+        loaded = true
+        guard let h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) else { return }
+        if let p = dlsym(h, "IOHIDEventSystemClientCreate") { fnCreate = unsafeBitCast(p, to: ClientCreateFn.self) }
+        if let p = dlsym(h, "IOHIDEventSystemClientSetMatching") { fnSetMatching = unsafeBitCast(p, to: SetMatchingFn.self) }
+        if let p = dlsym(h, "IOHIDEventSystemClientCopyServices") { fnCopyServices = unsafeBitCast(p, to: CopyServicesFn.self) }
+        if let p = dlsym(h, "IOHIDServiceClientCopyProperty") { fnCopyProp = unsafeBitCast(p, to: CopyPropFn.self) }
+        if let p = dlsym(h, "IOHIDServiceClientCopyEvent") { fnCopyEvent = unsafeBitCast(p, to: CopyEventFn.self) }
+        if let p = dlsym(h, "IOHIDEventGetFloatValue") { fnGetFloat = unsafeBitCast(p, to: GetFloatFn.self) }
+    }
+
+    static func formatSensorLine(
+        label: String,
+        page: Int,
+        usage: Int,
+        product: String,
+        value: Double?,
+        unit: String
+    ) -> String {
+        let hexPage = String(format: "0x%04x", page)
+        if let v = value {
+            return "HID[\(label) \(hexPage)/\(usage)] \(product) = \(String(format: "%.3f", v)) \(unit)"
+        }
+        return "HID[\(label) \(hexPage)/\(usage)] \(product) = (no reading)"
+    }
+
+    static func dumpAllSensors() -> [String] {
+        loadSymbols()
+        guard let create = fnCreate, let setMatch = fnSetMatching, let copySvcs = fnCopyServices,
+              let copyProp = fnCopyProp, let copyEv = fnCopyEvent, let getFloat = fnGetFloat else {
+            return ["IOHIDEventSystemClient symbols unavailable"]
+        }
+        let queries: [(label: String, page: Int, usage: Int, eventType: Int64, unit: String)] = [
+            ("Temp",    0xff00, 5, 15, "C"),
+            ("Current", 0xff08, 2, 25, "A"),
+            ("Voltage", 0xff08, 3, 25, "V"),
+        ]
+        var lines: [String] = []
+        for q in queries {
+            guard let client = create(kCFAllocatorDefault) else { continue }
+            defer { Unmanaged<AnyObject>.fromOpaque(client).release() }
+            let match: CFDictionary = ["PrimaryUsagePage": q.page, "PrimaryUsage": q.usage] as CFDictionary
+            _ = setMatch(client, match)
+            guard let arr = copySvcs(client)?.takeRetainedValue() as? [AnyObject] else { continue }
+            let field = Int32(q.eventType << 16)
+            for item in arr {
+                let svcPtr = Unmanaged.passUnretained(item).toOpaque()
+                let prod = (copyProp(svcPtr, "Product" as CFString)?.takeRetainedValue() as? String) ?? "(unnamed)"
+                if let ev = copyEv(svcPtr, q.eventType, nil, 0) {
+                    let val = getFloat(ev, field)
+                    Unmanaged<AnyObject>.fromOpaque(ev).release()
+                    lines.append(formatSensorLine(label: q.label, page: q.page, usage: q.usage, product: prod, value: val, unit: q.unit))
+                } else {
+                    lines.append(formatSensorLine(label: q.label, page: q.page, usage: q.usage, product: prod, value: nil, unit: q.unit))
+                }
+            }
+        }
+        return lines.isEmpty ? ["(no AppleVendor HID sensors matched)"] : lines
+    }
+}
+
+// MARK: - One-Click Diagnostic Bundle Collector & Self-Test
+
+enum YudiProblemReport {
+    static let relevantCrashPrefixes: [String] = [
+        "Yudi", "WindowServer", "Turnip", "NativeAdreno", "NativeLegacy", "Sheng",
+        "coreaudiod", "bluetoothd", "airportd", "wifid", "backboardd", "hidd", "powerd", "Metal", "VTDecoder",
+    ]
+
+    private static func readSysctlString(_ name: String, maxBytes: Int = 16_384) -> String {
+        var sz = 0
+        guard sysctlbyname(name, nil, &sz, nil, 0) == 0, sz > 0 else {
+            return "(unavailable: \(String(cString: strerror(errno))))"
+        }
+        let alloc = min(sz + 1, maxBytes + 1)
+        var buf = [UInt8](repeating: 0, count: alloc)
+        var readSz = alloc - 1
+        guard sysctlbyname(name, &buf, &readSz, nil, 0) == 0 else {
+            return "(error: \(String(cString: strerror(errno))))"
+        }
+        let slice = buf.prefix(readSz)
+        let trimmed = slice.last == 0 ? slice.dropLast() : slice[...]
+        return String(decoding: trimmed, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func readSysctlOpaqueTail(_ name: String, tailBytes: Int = 16_384) -> String {
+        var sz = 0
+        guard sysctlbyname(name, nil, &sz, nil, 0) == 0, sz > 0 else {
+            return "(unavailable)"
+        }
+        var buf = [UInt8](repeating: 0, count: sz)
+        var readSz = sz
+        guard sysctlbyname(name, &buf, &readSz, nil, 0) == 0 else {
+            return "(error)"
+        }
+        let used = buf.prefix(readSz)
+        let tail = used.count > tailBytes ? used.suffix(tailBytes) : used[...]
+        let prefix = used.count > tailBytes ? "[truncated to newest \(tailBytes) of \(used.count) bytes]\n" : ""
+        return prefix + String(decoding: tail, as: UTF8.self)
+    }
+
+    private static func readSysctlInt(_ name: String) -> String {
+        var val: Int32 = 0
+        var sz = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &val, &sz, nil, 0) == 0 else { return "(unavailable)" }
+        return "\(val)"
+    }
+
+    static func parseCrashReport(_ data: Data) -> String? {
+        guard let nl = data.firstIndex(of: 0x0a) else { return nil }
+        guard let header = try? JSONSerialization.jsonObject(with: data.subdata(in: 0..<nl)) as? [String: Any] else {
+            return nil
+        }
+        let bugType = "\(header["bug_type"] ?? "")"
+        guard bugType == "309" else { return nil }
+        let bodyData = data.subdata(in: data.index(after: nl)..<data.endIndex)
+        guard let body = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] else { return nil }
+        let procName = (body["procName"] as? String) ?? "-"
+        let images = (body["usedImages"] as? [[String: Any]]) ?? []
+        var frames = (body["lastExceptionBacktrace"] as? [[String: Any]]) ?? []
+        if frames.isEmpty,
+           let threads = body["threads"] as? [[String: Any]],
+           let ft = (body["faultingThread"] as? NSNumber)?.intValue,
+           ft >= 0 && ft < threads.count {
+            frames = (threads[ft]["frames"] as? [[String: Any]]) ?? []
+        }
+        func isRelevant(_ s: String) -> Bool {
+            relevantCrashPrefixes.contains { s.hasPrefix($0) || s.localizedCaseInsensitiveContains($0) }
+        }
+        var ours = isRelevant(procName)
+        var stackLines: [String] = []
+        for frame in frames.prefix(24) {
+            let idx = (frame["imageIndex"] as? NSNumber)?.intValue ?? -1
+            let img = (idx >= 0 && idx < images.count) ? ((images[idx]["name"] as? String) ?? "-") : "-"
+            if isRelevant(img) { ours = true }
+            let off = "\(frame["imageOffset"] ?? "-")"
+            stackLines.append("  \(img)+\(off)")
+        }
+        guard ours else { return nil }
+        let ts = "\(header["timestamp"] ?? "-")"
+        let exc = (body["exception"] as? [String: Any]) ?? [:]
+        let term = (body["termination"] as? [String: Any]) ?? [:]
+        let headLine = "\(ts) \(procName): \(exc["type"] ?? "-") \(exc["signal"] ?? "-") \(exc["codes"] ?? "-"), term=\(term["namespace"] ?? "-") \(term["code"] ?? "-")"
+        return ([headLine] + stackLines).joined(separator: "\n")
+    }
+
+    private static func collectRecentCrashes() -> [String] {
+        let cutoff = Date().addingTimeInterval(-24.0 * 3600.0)
+        let dirs = [
+            URL(fileURLWithPath: "/Library/Logs/DiagnosticReports"),
+            URL(fileURLWithPath: (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/DiagnosticReports")),
+        ]
+        var candidates: [(URL, Date)] = []
+        let fm = FileManager.default
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: []) else {
+                continue
+            }
+            for url in items where url.pathExtension == "ips" {
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mtime >= cutoff {
+                    candidates.append((url, mtime))
+                }
+            }
+        }
+        candidates.sort { $0.1 > $1.1 }
+        var out: [String] = []
+        for (url, _) in candidates.prefix(20) {
+            if let data = try? Data(contentsOf: url), let summary = parseCrashReport(data) {
+                out.append("[\(url.lastPathComponent)]\n\(summary)")
+            }
+        }
+        return out.isEmpty ? ["(no relevant .ips crashes in last 24h)"] : out
+    }
+
+    private static func dumpBatterySection() -> [String] {
+        var lines: [String] = []
+        var svc: io_service_t = 0
+        var matchedClass = ""
+        for cls in ["ShengBattery", "YudiBattery", "AppleSmartBattery", "IOPMPowerSource"] {
+            let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(cls))
+            if s != 0 { svc = s; matchedClass = cls; break }
+        }
+        guard svc != 0 else { return ["(no IOPMPowerSource service found)"] }
+        defer { IOObjectRelease(svc) }
+        lines.append("ServiceClass: \(matchedClass)")
+        let keys = [
+            "ExternalConnected", "IsCharging", "CurrentCapacity", "MaxCapacity",
+            "Voltage", "InstantAmperage", "Temperature", "CycleCount",
+            "MaximumCapacityPercent", "XiaomiChargeStats", "AdapterDetails",
+            "ChargerData", "BatteryData",
+        ]
+        for k in keys {
+            if let val = IORegistryEntryCreateCFProperty(svc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                lines.append("\(k): \(String(describing: val).replacingOccurrences(of: "\n", with: " "))")
+            }
+        }
+        return lines
+    }
+
+    private static func dumpSlpiProps() -> [String] {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArmDTPlatform"))
+        guard svc != 0 else { return ["ArmDTPlatform: (not found)"] }
+        defer { IOObjectRelease(svc) }
+        let keys = ["YudiSlpiStage", "YudiAlsMlux", "YudiAlsSamples", "YudiOrientationDeg", "YudiAccelSamples", "YudiKeyboardAttached"]
+        var lines: [String] = []
+        for k in keys {
+            if let val = IORegistryEntryCreateCFProperty(svc, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() {
+                lines.append("ArmDTPlatform.\(k): \(val)")
+            }
+        }
+        return lines.isEmpty ? ["ArmDTPlatform SLPI properties: (none)"] : lines
+    }
+
+    static func assembleReport(
+        localVersion: String,
+        kernelRelease: String,
+        displaySummary: String,
+        panelMhz: Int,
+        vsyncHz: Int,
+        ubwcActive: Bool
+    ) -> String {
+        let df = ISO8601DateFormatter()
+        var sections: [String] = []
+
+        // 1. Header & Environment
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let bootArgs = readSysctlString("kern.bootargs", maxBytes: 2048)
+        sections.append([
+            "== Header & Environment ==",
+            "Generated: \(df.string(from: Date()))",
+            "YudiStats: 4.2.0 (OTA Release: v\(localVersion))",
+            "OS: \(osVer)",
+            "Kernel: XNU \(kernelRelease)",
+            "BootArgs: \(bootArgs)",
+        ].joined(separator: "\n"))
+
+        // 2. Kernel Telemetry & Sysctls
+        var sysLines = ["== Kernel Telemetry & Sysctls =="]
+        for key in [
+            "kern.yudi_telemetry", "kern.yudi_video", "kern.yudi_fingerprint",
+            "kern.yudi_camera", "kern.yudi_awdl", "kern.yudi_turnip",
+            "kern.yudi.sleep_status", "kern.yudi.boot_layout", "kern.yudi.next_start",
+            "kern.unixnu_launchd_lists", "kern.unixnu_aks_diag",
+        ] {
+            sysLines.append("--- \(key) ---")
+            sysLines.append(readSysctlString(key))
+        }
+        for key in ["kern.unixnu_power_mode", "hw.unixnu_dpu_ubwc_scanout"] {
+            sysLines.append("\(key) = \(readSysctlInt(key))")
+        }
+        sysLines.append("--- kern.unixnu_prev_log (tail <= 16 KiB) ---")
+        sysLines.append(readSysctlOpaqueTail("kern.unixnu_prev_log", tailBytes: 16_384))
+        sections.append(sysLines.joined(separator: "\n"))
+
+        // 3. ShengBattery & Power
+        sections.append((["== ShengBattery & Power =="] + dumpBatterySection()).joined(separator: "\n"))
+
+        // 4. Display, SLPI & AppleVendor HID Sensors
+        var dispLines = [
+            "== Display, SLPI & AppleVendor HID Sensors ==",
+            "Display: \(displaySummary)",
+            "PanelRefreshMhz: \(panelMhz) (\(panelMhz >= 24_000 ? String(format: "%.2f Hz", Double(panelMhz) / 1000.0) : "unmeasured"))",
+            "EffectiveVsyncHz: \(vsyncHz)",
+            "DpuUbwcActive: \(ubwcActive)",
+        ]
+        if let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()) {
+            dispLines.append("CGDisplayMode: \(mode.width)x\(mode.height) (px \(mode.pixelWidth)x\(mode.pixelHeight)) @ \(String(format: "%.2f", mode.refreshRate)) Hz")
+        }
+        dispLines += dumpSlpiProps()
+        dispLines += YudiHidSensorReader.dumpAllSensors()
+        sections.append(dispLines.joined(separator: "\n"))
+
+        // 5. Recent Relevant Crashes (Last 24h)
+        sections.append((["== Recent Relevant Crashes (Last 24h) =="] + collectRecentCrashes()).joined(separator: "\n"))
+
+        // 6. Unified Logs (Last 5m)
+        let logRes = YudiSubprocess.runBounded(
+            executable: "/usr/bin/log",
+            arguments: [
+                "show", "--last", "5m", "--style", "compact", "--predicate",
+                "processID == 0 OR process == \"WindowServer\" OR process == \"YudiStats\" OR process == \"coreaudiod\" OR process == \"bluetoothd\"",
+            ],
+            maxStdoutBytes: 1_500_000,
+            timeoutSeconds: 45.0
+        )
+        var logLines = ["== Unified Logs (Last 5m) =="]
+        if logRes.timedOut { logLines.append("[note: /usr/bin/log timed out after 45s; partial output preserved]") }
+        if logRes.truncated { logLines.append("[note: truncated to newest 1,500,000 bytes]") }
+        if logRes.status != 0 && !logRes.stderrText.isEmpty {
+            logLines.append("[log show status=\(logRes.status): \(logRes.stderrText.trimmingCharacters(in: .whitespacesAndNewlines))]")
+        }
+        logLines.append(logRes.stdoutText.isEmpty ? "(no log output)" : logRes.stdoutText)
+        sections.append(logLines.joined(separator: "\n"))
+
+        let raw = sections.joined(separator: "\n\n") + "\n"
+        return YudiDiagRedactor.redact(raw)
+    }
+
+    static func writeReportAtomically(_ content: String, preferredDir: URL) throws -> URL {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = df.string(from: Date())
+        let data = Data(content.utf8)
+
+        let dirs = [preferredDir, FileManager.default.temporaryDirectory]
+        var lastErr: Error = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+        for dir in dirs {
+            for attempt in 0..<100 {
+                let suffix = attempt == 0 ? "" : "-\(attempt)"
+                let url = dir.appendingPathComponent("YudiDiag-\(stamp)\(suffix).txt")
+                let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    let ok = data.withUnsafeBytes { rawBuf -> Bool in
+                        guard let base = rawBuf.baseAddress else { return true }
+                        var written = 0
+                        while written < rawBuf.count {
+                            let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                            if n <= 0 { return false }
+                            written += n
+                        }
+                        return true
+                    }
+                    if ok { return url }
+                    lastErr = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    unlink(url.path)
+                } else if errno == EEXIST {
+                    continue
+                } else {
+                    lastErr = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    break
+                }
+            }
+        }
+        throw lastErr
+    }
+
+    static func runSelfTestDiag() -> Bool {
+        func fail(_ msg: String) -> Bool {
+            fputs("YudiStats --self-test-diag FAIL: \(msg)\n", stderr)
+            return false
+        }
+
+        // 1. Redactor tests: 1-char immunity, word boundary, curly apostrophe, MAC :/ -, /Users spaces, /Volumes, serial/UUID keys
+        let sample = """
+        user=ann channel=11 host=Alice\u{2019}s-iPad alt=Alice's-iPad serial=C02XYZ987654
+        mac1=aa:bb:cc:dd:ee:ff mac2=01-23-45-67-89-AB
+        path1=/Users/First Last/Desktop/secret file.txt
+        path2=/Volumes/My External Disk/backup/data.bin
+        IOMFBUUID = 12345678-1234-5678-9abc-def012345678
+        kUSBContainerID: "abcdef01-2345-6789-abcd-ef0123456789"
+        IOPlatformUUID = 99999999-aaaa-bbbb-cccc-dddddddddddd
+        unique-chip-id = <01234567 89abcdef>
+        """
+        let redacted = YudiDiagRedactor.redact(sample, names: ["a", "ann", "Alice\u{2019}s-iPad", "C02XYZ987654"])
+        if !redacted.contains("channel=11") { return fail("word boundary broke 'channel=11': \(redacted)") }
+        if redacted.contains("user=ann") { return fail("failed to redact 'ann'") }
+        if redacted.contains("Alice") { return fail("failed to redact curly/straight apostrophe name") }
+        if redacted.contains("C02XYZ987654") { return fail("failed to redact serial") }
+        if redacted.contains("aa:bb:cc:dd:ee:ff") || redacted.contains("01-23-45-67-89-AB") { return fail("failed to redact MAC") }
+        if redacted.contains("First Last") || redacted.contains("secret file.txt") { return fail("failed to redact /Users path with spaces") }
+        if redacted.contains("My External Disk") || redacted.contains("data.bin") { return fail("failed to redact /Volumes path") }
+        if redacted.contains("12345678-1234") || redacted.contains("abcdef01-2345") || redacted.contains("99999999-aaaa") || redacted.contains("89abcdef") {
+            return fail("failed to redact UUID/chip-id values")
+        }
+        // D3 regression: trailing /Users/ or /Volumes/ at EOF or before newline must never OOB-crash
+        if YudiDiagRedactor.redact("foo /Users/", names: []) != "foo /Users/" {
+            return fail("unexpected redaction for trailing /Users/")
+        }
+        if YudiDiagRedactor.redact("/Volumes/", names: []) != "/Volumes/" {
+            return fail("unexpected redaction for trailing /Volumes/")
+        }
+        if YudiDiagRedactor.redact("/Users/a", names: []) != "/Users/*" {
+            return fail("unexpected redaction for /Users/a")
+        }
+        if YudiDiagRedactor.redact("/Users/\nnext", names: []) != "/Users/\nnext" {
+            return fail("unexpected redaction for /Users/ followed by newline")
+        }
+        // D1 regression: HID sensor formatter must safely format both valid and nil readings without %s crash
+        let hidValLine = YudiHidSensorReader.formatSensorLine(label: "Temp", page: 0xff00, usage: 5, product: "eACC MTR Temp Sensor0", value: 41.25, unit: "C")
+        if hidValLine != "HID[Temp 0xff00/5] eACC MTR Temp Sensor0 = 41.250 C" {
+            return fail("unexpected HID value line: \(hidValLine)")
+        }
+        let hidNilLine = YudiHidSensorReader.formatSensorLine(label: "Current", page: 0xff08, usage: 2, product: "Battery Current", value: nil, unit: "A")
+        if hidNilLine != "HID[Current 0xff08/2] Battery Current = (no reading)" {
+            return fail("unexpected HID nil line: \(hidNilLine)")
+        }
+
+        // 2. Real panel_mhz formatting (immune to idle-divided vsync_hz=30)
+        let realStr = SystemStatsModel.formatDisplaySummary(logicalW: 1440, logicalH: 900, pixelW: 2880, pixelH: 1800, modeHz: 120, vsyncHz: 30, panelMhz: 120_280)
+        if realStr != "1440×900 @2x (2880×1800) · 120.28 Hz" {
+            return fail("unexpected panel_mhz summary: \(realStr)")
+        }
+        let fallbackStr = SystemStatsModel.formatDisplaySummary(logicalW: 1440, logicalH: 900, pixelW: 2880, pixelH: 1800, modeHz: 120, vsyncHz: 60, panelMhz: 0)
+        if fallbackStr != "1440×900 @2x (2880×1800) · 60 Hz" {
+            return fail("unexpected fallback summary: \(fallbackStr)")
+        }
+
+        // 3. .ips crash report filtering
+        let ipsKeep = Data("{\"bug_type\":\"309\",\"timestamp\":\"2026-01-01 00:00:00\"}\n{\"procName\":\"WindowServer\",\"faultingThread\":0,\"threads\":[{\"frames\":[{\"imageIndex\":0,\"imageOffset\":42}]}],\"usedImages\":[{\"name\":\"TurnipMetal\"}],\"exception\":{\"type\":\"EXC_BAD_ACCESS\",\"signal\":\"SIGSEGV\",\"codes\":\"0x1\"},\"termination\":{\"namespace\":\"SIGNAL\",\"code\":11}}".utf8)
+        if parseCrashReport(ipsKeep) == nil { return fail("expected relevant WindowServer/TurnipMetal 309 crash to pass") }
+        let ipsDrop = Data("{\"bug_type\":\"309\",\"timestamp\":\"2026-01-01 00:00:00\"}\n{\"procName\":\"Calculator\",\"faultingThread\":0,\"threads\":[{\"frames\":[{\"imageIndex\":0,\"imageOffset\":4}]}],\"usedImages\":[{\"name\":\"AppKit\"}]}".utf8)
+        if parseCrashReport(ipsDrop) != nil { return fail("expected unrelated Calculator crash to be filtered out") }
+        let ipsNon309 = Data("{\"bug_type\":\"210\",\"timestamp\":\"2026-01-01 00:00:00\"}\n{\"procName\":\"YudiStats\"}".utf8)
+        if parseCrashReport(ipsNon309) != nil { return fail("expected non-309 bug_type to be filtered out") }
+
+        // 4. Concurrent bounded subprocess pipe reader with > 2 MB synthetic stdout + 100 KB stderr
+        let pipeRes = YudiSubprocess.runBounded(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", "import sys; sys.stdout.write('A'*2200000); sys.stdout.flush(); sys.stderr.write('E'*100000); sys.stderr.flush()"],
+            maxStdoutBytes: 1_500_000,
+            maxStderrBytes: 65_536,
+            timeoutSeconds: 15.0
+        )
+        if pipeRes.status != 0 || pipeRes.timedOut { return fail("bounded pipe test failed status=\(pipeRes.status) timedOut=\(pipeRes.timedOut)") }
+        if !pipeRes.truncated || pipeRes.stdoutText.utf8.count > 1_500_000 {
+            return fail("bounded pipe failed to cap stdout: truncated=\(pipeRes.truncated) len=\(pipeRes.stdoutText.utf8.count)")
+        }
+
+        print("YudiStats --self-test-diag: PASS")
+        return true
+    }
 }
 
 // MARK: - Live Telemetry Model (v4.1: PR #20 Layout + ShengBattery/XiaomiChargeStats + Iris2 VPU + 5-Tier HiDPI)
@@ -124,7 +861,11 @@ final class SystemStatsModel: ObservableObject {
     var displayPixelHeight: Int = 1800
     var displayIsHiDPI: Bool = true
     var displayVsyncHz: Int = 120
+    var displayPanelMhz: Int = 0
+    var displayRealRefreshHz: Double { displayPanelMhz >= 24_000 ? Double(displayPanelMhz) / 1000.0 : 0.0 }
     var dpuUbwcActive: Bool = false
+    var isExportingDiagnostics: Bool = false
+    var diagExportStatus: String = "本地收集硬件遥测、崩溃与日志（自动脱敏，不上传）"
     let hidpiTiers: [HiDpiTier] = [
         HiDpiTier(width: 1024, height: 640, label: "1024"),
         HiDpiTier(width: 1280, height: 800, label: "1280"),
@@ -746,6 +1487,48 @@ final class SystemStatsModel: ObservableObject {
         }
     }
 
+    func exportProblemReport() {
+        guard !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        diagExportStatus = "正在收集硬件遥测、崩溃与系统日志…"
+        notifyUI()
+        let ver = otaLocalVersion
+        let krel = kernelRelease
+        let disp = displayInfo
+        let pmhz = displayPanelMhz
+        let vhz = displayVsyncHz
+        let ubwc = dpuUbwcActive
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let text = YudiProblemReport.assembleReport(
+                localVersion: ver,
+                kernelRelease: krel,
+                displaySummary: disp,
+                panelMhz: pmhz,
+                vsyncHz: vhz,
+                ubwcActive: ubwc
+            )
+            let desktop = URL(fileURLWithPath: (NSHomeDirectory() as NSString).appendingPathComponent("Desktop"))
+            do {
+                let url = try YudiProblemReport.writeReportAtomically(text, preferredDir: desktop)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isExportingDiagnostics = false
+                    self.diagExportStatus = "已导出：\(url.lastPathComponent)"
+                    self.notifyUI()
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    NSWorkspace.shared.open(url)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isExportingDiagnostics = false
+                    self.diagExportStatus = "导出失败：\(error.localizedDescription)"
+                    self.notifyUI()
+                }
+            }
+        }
+    }
+
     func startSystemOta() {
         if battPercent < 30 && !battCharging && !battExternal {
             otaManifestStatus = "电量低于 30% 且未接电源，请接通充电器后再更新"
@@ -1020,6 +1803,9 @@ final class SystemStatsModel: ObservableObject {
                 if let hz = intField("vsync_hz=") ?? intField("vsync="), hz >= 30 && hz <= 240 {
                     displayVsyncHz = hz
                 }
+                if let mhz = intField("panel_mhz="), mhz >= 24_000 && mhz <= 240_000 {
+                    displayPanelMhz = mhz
+                }
             } else if line.hasPrefix("dpu81 ") {
                 dpuUbwcActive = ((intField("ubwc_rdy=") ?? 0) != 0 && (intField("mode=") ?? 0) > 0)
             } else if line.hasPrefix("heat_limit ") {
@@ -1269,7 +2055,48 @@ final class SystemStatsModel: ObservableObject {
         netWifiInfo = parts.isEmpty ? "en0 · \(netIP)" : parts.joined(separator: " · ")
     }
 
+    static func formatDisplaySummary(
+        logicalW: Int,
+        logicalH: Int,
+        pixelW: Int,
+        pixelH: Int,
+        modeHz: Int,
+        vsyncHz: Int,
+        panelMhz: Int
+    ) -> String {
+        let isHiDPI = (pixelW >= logicalW * 2)
+        let rateStr: String
+        if panelMhz >= 24_000 && panelMhz <= 240_000 {
+            rateStr = String(format: "%.2f Hz", Double(panelMhz) / 1000.0)
+        } else {
+            let hz = vsyncHz >= 30 ? vsyncHz : modeHz
+            rateStr = "\(hz) Hz"
+        }
+        if isHiDPI {
+            return "\(logicalW)×\(logicalH) @2x (\(pixelW)×\(pixelH)) · \(rateStr)"
+        }
+        return "\(pixelW)×\(pixelH) · \(rateStr)"
+    }
+
+    private func readPanelRefreshMhzFromIORegistry() -> Int {
+        for cls in ["NativeLegacyDisplay", "IOMobileFramebufferLegacy", "IOMobileFramebuffer"] {
+            let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(cls))
+            if svc != 0 {
+                defer { IOObjectRelease(svc) }
+                if let num = IORegistryEntryCreateCFProperty(svc, "yudi-dpu-refresh-mhz" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
+                    let mhz = num.intValue
+                    if mhz >= 24_000 && mhz <= 240_000 { return mhz }
+                }
+            }
+        }
+        return 0
+    }
+
     private func sampleDisplayInfo() {
+        let ioPanelMhz = readPanelRefreshMhzFromIORegistry()
+        if ioPanelMhz >= 24_000 {
+            displayPanelMhz = ioPanelMhz
+        }
         let did = CGMainDisplayID()
         if let mode = CGDisplayCopyDisplayMode(did) {
             displayLogicalWidth = mode.width
@@ -1278,12 +2105,15 @@ final class SystemStatsModel: ObservableObject {
             displayPixelHeight = mode.pixelHeight
             displayIsHiDPI = (mode.pixelWidth >= mode.width * 2)
             let modeHz = mode.refreshRate > 1 ? Int(mode.refreshRate.rounded()) : displayVsyncHz
-            let hz = displayVsyncHz >= 30 ? displayVsyncHz : modeHz
-            if displayIsHiDPI {
-                displayInfo = "\(mode.width)×\(mode.height) @2x (\(mode.pixelWidth)×\(mode.pixelHeight)) · \(hz) Hz"
-            } else {
-                displayInfo = "\(mode.pixelWidth)×\(mode.pixelHeight) · \(hz) Hz"
-            }
+            displayInfo = Self.formatDisplaySummary(
+                logicalW: mode.width,
+                logicalH: mode.height,
+                pixelW: mode.pixelWidth,
+                pixelH: mode.pixelHeight,
+                modeHz: modeHz,
+                vsyncHz: displayVsyncHz,
+                panelMhz: displayPanelMhz
+            )
         }
         if let b = readDisplayBrightness(), b >= 0.05 {
             displayBrightness = max(0.15, min(1.0, b))
@@ -1348,6 +2178,17 @@ struct DashboardView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
+                Button(action: { model.exportProblemReport() }) {
+                    Image(systemName: model.isExportingDiagnostics ? "hourglass" : "stethoscope")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isExportingDiagnostics)
+                .help("收集问题诊断包")
                 Button(action: { model.checkOtaManifest() }) {
                     Image(systemName: model.isCheckingUpdate ? "hourglass" : "arrow.triangle.2.circlepath")
                         .font(.system(size: 11.5, weight: .medium))
@@ -1638,6 +2479,40 @@ struct DashboardView: View {
                 .cornerRadius(12)
             }
 
+            // Row 5.5: Diagnostic Center — 一键问题反馈 (inside ScrollView)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Image(systemName: "stethoscope.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(.teal)
+                    Text("诊断中心 · 一键问题反馈")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                }
+                Text(model.diagExportStatus)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                Button(action: { model.exportProblemReport() }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: model.isExportingDiagnostics ? "hourglass" : "doc.text.magnifyingglass")
+                            .font(.system(size: 10.5))
+                        Text(model.isExportingDiagnostics ? "正在收集诊断信息…" : "导出问题诊断包")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(model.isExportingDiagnostics ? Color.gray : Color.teal)
+                    .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isExportingDiagnostics)
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.045))
+            .cornerRadius(12)
+
             // Row 6: Native macOS System Settings — 软件更新与启动磁盘 (inside ScrollView so never clipped)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -1865,6 +2740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private static let kImageSize = NSSize(width: 174, height: 22)
 
     private var statusItem: NSStatusItem!
+    private var statusMenu: NSMenu!
     private var popover: NSPopover!
     private let model = SystemStatsModel()
     private var termSignalSource: DispatchSourceSignal?
@@ -1919,6 +2795,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        statusMenu = NSMenu()
+        let diagItem = NSMenuItem(title: "收集问题诊断包…", action: #selector(menuExportDiag(_:)), keyEquivalent: "")
+        diagItem.target = self
+        statusMenu.addItem(diagItem)
+        let otaItem = NSMenuItem(title: "检查系统 OTA 更新", action: #selector(menuCheckOta(_:)), keyEquivalent: "")
+        otaItem.target = self
+        statusMenu.addItem(otaItem)
+        statusMenu.addItem(NSMenuItem.separator())
+        let quitItem = NSMenuItem(title: "退出 YudiStats", action: #selector(menuQuit(_:)), keyEquivalent: "q")
+        quitItem.target = self
+        statusMenu.addItem(quitItem)
+
         // Strict fixed width: numeric updates never resize the status item or shift the popover!
         statusItem = NSStatusBar.system.statusItem(withLength: Self.kItemWidth)
         if let btn = statusItem.button {
@@ -1926,7 +2814,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             btn.imagePosition = .imageOnly
             btn.imageScaling = .scaleNone
             btn.image = Self.renderMenuBarImage(MenuBarSnapshot(cpu: 0, ram: 0, ssd: 0, upText: "0.0 K", downText: "0.0 K"))
-            btn.action = #selector(togglePopover(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            btn.action = #selector(handleStatusItemClick(_:))
             btn.target = self
         }
 
@@ -1999,6 +2888,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    @objc private func menuExportDiag(_ sender: Any?) {
+        model.exportProblemReport()
+    }
+
+    @objc private func menuCheckOta(_ sender: Any?) {
+        model.checkOtaManifest()
+    }
+
+    @objc private func menuQuit(_ sender: Any?) {
+        NSApp.terminate(nil)
+    }
+
+    @objc private func handleStatusItemClick(_ sender: Any?) {
+        if let ev = NSApp.currentEvent,
+           ev.type == .rightMouseUp || (ev.type == .leftMouseUp && ev.modifierFlags.contains(.control)) {
+            if popover.isShown { popover.performClose(sender) }
+            statusItem.menu = statusMenu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+            return
+        }
+        togglePopover(sender)
+    }
+
     @objc private func togglePopover(_ sender: Any?) {
         guard let btn = statusItem.button else { return }
         if popover.isShown {
@@ -2014,6 +2927,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.contentViewController?.view.window?.makeKey()
         }
     }
+}
+
+if CommandLine.arguments.contains("--self-test-diag") {
+    exit(YudiProblemReport.runSelfTestDiag() ? 0 : 1)
 }
 
 let app = NSApplication.shared
