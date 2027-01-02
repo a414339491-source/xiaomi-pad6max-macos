@@ -11,7 +11,7 @@
 //   - Dual-DSI (INTF_1 + INTF_2) frame-counter latch verification + unlatched overwrite refusal
 //   - Lock-free RAII DpuMmioGuard paired with YudiPanelEsd DISP_CC clock-gating drain
 //   - Bounded <= 50 ms stop() with deferred stop continuation kicked on wake
-//   - Heap-allocated BackendState (IOMallocZero) keeping Track B .data+.bss well under budget
+//   - Heap-allocated BackendState (IOMallocData) keeping Track B .data+.bss well under budget
 //
 // Strict SM8475 DPU 8.1 hardware boundaries (NEVER violated):
 //   - MDSS/MDP aperture 0x0ae00000, size 0x00084000 (MDP span 0x83000)
@@ -30,10 +30,11 @@
 
 #ifndef YUDI_DPU81_HOST_TEST
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
 #include <kern/thread_call.h>
-#include <libkern/c++/OSSharedPtr.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
@@ -507,24 +508,33 @@ struct MmioOps {
 
 #ifndef YUDI_DPU81_HOST_TEST
 struct KernelMmio {
-    OSSharedPtr<IOMemoryMap> map;
+    IOMemoryMap *map = nullptr;
     volatile uint8_t *base = nullptr;
 
     bool mapAll() {
+        unmapAll();
         const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
         const uint64_t alignedPhys = kMdpMapPhysBase & ~pageMask;
         const uint64_t offset = kMdpMapPhysBase - alignedPhys;
         const uint64_t span = (kMdpMapSize + offset + pageMask) & ~pageMask;
         IODeviceMemory *mem = IODeviceMemory::withRange(alignedPhys, span);
         if (!mem) return false;
-        map = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+        map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
         mem->release();
-        base = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + offset) : nullptr;
+        const uint64_t va = map ? map->getVirtualAddress() : 0u;
+        base = va ? reinterpret_cast<volatile uint8_t *>(va + offset) : nullptr;
+        if (!base && map) {
+            map->release();
+            map = nullptr;
+        }
         return base != nullptr;
     }
 
     void unmapAll() {
-        map.reset();
+        if (map) {
+            map->release();
+            map = nullptr;
+        }
         base = nullptr;
     }
 
@@ -551,7 +561,13 @@ void     kWrMdss(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(
 uint32_t kRdMdp(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->rdMdp(off); }
 void     kWrMdp(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->wrMdp(off, v); }
 uint64_t kNowAbs(void *) { return mach_absolute_time(); }
-void     kBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void     kBarrier(void *) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 uint64_t kNsToAbs(void *, uint64_t ns) {
     uint64_t abs = 0;
     nanoseconds_to_absolutetime(ns, &abs);
@@ -893,6 +909,7 @@ struct BackendState {
     yudi_pcc::PanelPcc lastPcc{};
     uint32_t pccReadback[9] = {};
 };
+static_assert(__is_trivially_destructible(BackendState), "BackendState must be trivially destructible");
 
 BackendState *gState = nullptr;
 volatile uint64_t gDeferredStopEpochAtom = 0u;
@@ -937,16 +954,19 @@ BackendState *ensureState() {
     auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (st) return st;
 #ifndef YUDI_DPU81_HOST_TEST
-    auto *fresh = static_cast<BackendState *>(IOMallocZero(sizeof(BackendState)));
+    void *raw = IOMallocData(sizeof(BackendState));
+    if (!raw) return nullptr;
+    memset(raw, 0, sizeof(BackendState));
+    auto *fresh = static_cast<BackendState *>(raw);
 #else
     auto *fresh = new BackendState{};
-#endif
     if (!fresh) return nullptr;
+#endif
     initBackendStateDefaults(*fresh);
     BackendState *expected = nullptr;
     if (!__atomic_compare_exchange_n(&gState, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 #ifndef YUDI_DPU81_HOST_TEST
-        IOFree(fresh, sizeof(BackendState));
+        IOFreeData(fresh, sizeof(BackendState));
 #else
         delete fresh;
 #endif
@@ -1834,19 +1854,23 @@ void kDeferredStopEntry(thread_call_param_t p0, thread_call_param_t) {
     if (ep) (void)dpu81RunDeferredStop(st, ep);
 }
 
-void kScheduleDeferredStop(void *cookie, uint64_t epoch, uint32_t delayMs) {
-    auto *st = static_cast<BackendState *>(cookie ? cookie : gState);
-    if (!st || !st->deferredStopCall) return;
-    __atomic_store_n(&gDeferredStopEpochAtom, epoch, __ATOMIC_RELEASE);
-    uint64_t dl = 0;
-    clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &dl);
-    thread_call_enter_delayed(st->deferredStopCall, dl);
+void kScheduleDeferredStop(void *, uint64_t epoch, uint32_t delayMs) {
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->deferredStopCall || epoch == 0u) return;
+    if (__atomic_load_n(&gDeferredStopEpochAtom, __ATOMIC_ACQUIRE) != epoch) return;
+    if (delayMs == 0u) {
+        (void)thread_call_enter(st->deferredStopCall);
+    } else {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &dl);
+        (void)thread_call_enter_delayed(st->deferredStopCall, dl);
+    }
 }
 
-void kCancelDeferredStop(void *cookie) {
-    auto *st = static_cast<BackendState *>(cookie ? cookie : gState);
+void kCancelDeferredStop(void *) {
+    auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
-    if (st && st->deferredStopCall) thread_call_cancel(st->deferredStopCall);
+    if (st && st->deferredStopCall) (void)thread_call_cancel(st->deferredStopCall);
 }
 #endif
 
@@ -2137,6 +2161,7 @@ bool dpu81Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         st->stopNeedsBlank = false;
         st->stopPendingClear = false;
         __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+        if (st->io.cancelDeferredStop) st->io.cancelDeferredStop(st->io.cookie);
     }
     if (st->stopPendingClear || st->pendingFlushMask || st->blankPendingClear) {
         if (flushLatchedLocked(*st)) {
@@ -2219,6 +2244,7 @@ void dpu81Stop(void *ctx) {
         st->stopPendingClear = false;
         st->blankPendingClear = false;
         __atomic_store_n(&gDeferredStopEpochAtom, 0u, __ATOMIC_RELEASE);
+        if (st->io.cancelDeferredStop) st->io.cancelDeferredStop(st->io.cookie);
         if (st->busy.clearAll()) wake = true;
     } else if (st->lifecycleEpoch == myEpoch) {
         // S5-03: retain shown scanout-busy protection until hardware latches detach;
@@ -2807,10 +2833,13 @@ void sheng_dpu9_kick_deferred_stop(void) {
     __atomic_add_fetch(&gDeferredStopKickSeq, 1u, __ATOMIC_RELEASE);
     auto *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st) return;
+    if (st->io.scheduleDeferredStop) {
+        st->io.scheduleDeferredStop(st->io.cookie, ep, 0u);
+    }
 #ifndef YUDI_DPU81_HOST_TEST
-    kScheduleDeferredStop(st, ep, 0u);
-#else
-    if (st->io.scheduleDeferredStop) st->io.scheduleDeferredStop(st->io.cookie, ep, 0u);
+    else {
+        kScheduleDeferredStop(nullptr, ep, 0u);
+    }
 #endif
 }
 
