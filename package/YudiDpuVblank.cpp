@@ -16,6 +16,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
@@ -26,6 +27,9 @@ extern "C" {
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx,
                       uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+uint64_t mach_continuous_time(void);
+
+typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 
 // Live telemetry exported to Port 0 `dpu` command:
 // [0]=enabled, [1]=armed, [2]=faulted, [3]=spurious, [4]=attached, [5]=suspended,
@@ -45,20 +49,27 @@ constexpr uint32_t kMdssGicIntId      = 32u + 83u; // GIC_SPI 83 (0x53)
 constexpr uint32_t kMdssHwIntrStatus  = 0x010u;
 constexpr uint32_t kMdssIntrMdpBit    = (1u << 0);
 
-constexpr uint32_t kMdpIntrEn         = 0x010u;
-constexpr uint32_t kMdpIntrStatus     = 0x014u;
-constexpr uint32_t kMdpIntrClear      = 0x018u;
-constexpr uint32_t kMdpIrqIntf1Vsync  = (1u << 27);
+constexpr uint32_t kMdpIntrEn           = 0x010u;
+constexpr uint32_t kMdpIntrStatus       = 0x014u;
+constexpr uint32_t kMdpIntrClear        = 0x018u;
+constexpr uint32_t kMdpIrqIntf0Underrun = (1u << 24);
+constexpr uint32_t kMdpIrqIntf0Vsync    = (1u << 25);
+constexpr uint32_t kMdpIrqIntf1Vsync    = (1u << 27);
+constexpr uint32_t kMdpIrqAllManaged    = kMdpIrqIntf1Vsync | kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun;
 
-constexpr uint32_t kSpuriousLimit     = 256u;
+constexpr uint32_t kSpuriousLimit       = 256u;
+constexpr uint32_t kExtUnderrunMax      = 64u;
 
 struct VblankState {
     IOMemoryMap *mdssMap;
     IOMemoryMap *mdpMap;
     volatile uint32_t *mdssVa;
     volatile uint32_t *mdpVa;
+    IOSimpleLock *intrLock;
     void (*volatile cb)(void *);
     void *volatile cbCtx;
+    ShengExtVblankCb volatile extCb;
+    void *volatile extCbCtx;
     volatile uint64_t lastAbs;
     YudiVblankSpan span; // IRQ-context only; invalidated across CPUs via atomic spanEpoch
     volatile uint32_t spanEpoch;
@@ -67,6 +78,10 @@ struct VblankState {
     volatile uint32_t suspended;
     volatile uint32_t faulted;
     volatile uint32_t spurious;
+    volatile uint32_t extEnabled;
+    volatile uint32_t extVblanks;
+    volatile uint32_t extUnderruns;
+    volatile uint32_t extUnderrunMasked;
 };
 
 VblankState gVb = {};
@@ -103,18 +118,37 @@ static void vblankFaultShutoff(uint32_t hwSt, uint32_t mdpSt) {
     yudi_dpu_vblank_stats[6] = hwSt;
     yudi_dpu_vblank_stats[8] = mdpSt;
     if (gVb.mdpVa) {
+        IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
         const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
         yudi_dpu_vblank_stats[7] = cur;
-        wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf1Vsync);
-        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+        wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqAllManaged);
+        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqAllManaged);
+        if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
     }
     if (&armcpu_spi_mask) {
         (void)armcpu_spi_mask(kMdssGicIntId, true);
     }
 }
 
+static void extVblankApplyHw(bool enable) {
+    if (!gVb.mdpVa || __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
+    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+    const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
+    if (enable) {
+        __atomic_store_n(&gVb.extUnderrunMasked, 0u, __ATOMIC_RELEASE);
+        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun);
+        wr32(gVb.mdpVa, kMdpIntrEn, cur | kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun);
+    } else {
+        wr32(gVb.mdpVa, kMdpIntrEn, cur & ~(kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun));
+        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf0Vsync | kMdpIrqIntf0Underrun);
+    }
+    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+    if (enable && &armcpu_spi_mask) (void)armcpu_spi_mask(kMdssGicIntId, false);
+}
+
 static void vblankApplyHw(bool enable) {
     if (!gVb.mdpVa || __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) != 0u) return;
+    IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
     const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
     if (enable) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
@@ -126,6 +160,7 @@ static void vblankApplyHw(bool enable) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
         yudi_dpu_vblank_stats[1] = 0u;
     }
+    if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
 }
 
 static void yudiDpuVblankIrq(void *) {
@@ -148,8 +183,10 @@ static void yudiDpuVblankIrq(void *) {
     }
 
     const uint32_t mdpSt = rd32(gVb.mdpVa, kMdpIntrStatus);
+    bool handled = false;
     if ((mdpSt & kMdpIrqIntf1Vsync) != 0u) {
         wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+        handled = true;
         if (__atomic_load_n(&gVb.suspended, __ATOMIC_ACQUIRE) == 0u) {
             const uint64_t nowAbs = mach_absolute_time();
             __atomic_store_n(&gVb.lastAbs, nowAbs, __ATOMIC_RELEASE);
@@ -163,8 +200,31 @@ static void yudiDpuVblankIrq(void *) {
             void *ctx = __atomic_load_n(&gVb.cbCtx, __ATOMIC_ACQUIRE);
             if (cb) cb(ctx);
         }
-        return;
     }
+    if ((mdpSt & kMdpIrqIntf0Vsync) != 0u) {
+        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf0Vsync);
+        handled = true;
+        __atomic_fetch_add(&gVb.extVblanks, 1u, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&gVb.extEnabled, __ATOMIC_ACQUIRE) != 0u) {
+            ShengExtVblankCb ecb = __atomic_load_n(&gVb.extCb, __ATOMIC_ACQUIRE);
+            void *ectx = __atomic_load_n(&gVb.extCbCtx, __ATOMIC_ACQUIRE);
+            if (ecb) ecb(mach_absolute_time(), mach_continuous_time(), ectx);
+        }
+    }
+    if ((mdpSt & kMdpIrqIntf0Underrun) != 0u) {
+        wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf0Underrun);
+        handled = true;
+        const uint32_t ur = __atomic_add_fetch(&gVb.extUnderruns, 1u, __ATOMIC_RELAXED);
+        if (ur >= kExtUnderrunMax) {
+            IOInterruptState ist = gVb.intrLock ? IOSimpleLockLockDisableInterrupts(gVb.intrLock) : 0;
+            if (__atomic_exchange_n(&gVb.extUnderrunMasked, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                const uint32_t cur = rd32(gVb.mdpVa, kMdpIntrEn);
+                wr32(gVb.mdpVa, kMdpIntrEn, cur & ~kMdpIrqIntf0Underrun);
+            }
+            if (gVb.intrLock) IOSimpleLockUnlockEnableInterrupts(gVb.intrLock, ist);
+        }
+    }
+    if (handled) return;
 
     const uint32_t sp = __atomic_add_fetch(&gVb.spurious, 1u, __ATOMIC_RELAXED);
     yudi_dpu_vblank_stats[3] = sp;
@@ -188,16 +248,18 @@ static bool ensureInit(void) {
         return st == 2u;
     }
 
-    uint32_t en = 0u;
+    uint32_t en = 0u, dp = 0u;
     PE_parse_boot_argn("dpu-vblank", &en, sizeof(en));
-    if (en == 0u || !&armcpu_spi_attach) {
+    PE_parse_boot_argn("dp", &dp, sizeof(dp));
+    if ((en == 0u && dp < 3u) || !&armcpu_spi_attach) {
         __atomic_store_n(&gVb.initState, 3u, __ATOMIC_RELEASE);
         return false;
     }
 
+    gVb.intrLock = IOSimpleLockAlloc();
     gVb.mdssVa = mapPageAligned(kMdssBase, kRegSpan, &gVb.mdssMap);
     gVb.mdpVa  = mapPageAligned(kMdpBase, kRegSpan, &gVb.mdpMap);
-    if (!gVb.mdssVa || !gVb.mdpVa) {
+    if (!gVb.intrLock || !gVb.mdssVa || !gVb.mdpVa) {
         IOLog("[YUDI-VBLANK] map failed mdss=%p mdp=%p\n", gVb.mdssVa, gVb.mdpVa);
         __atomic_store_n(&gVb.initState, 3u, __ATOMIC_RELEASE);
         return false;
@@ -210,10 +272,10 @@ static bool ensureInit(void) {
     yudi_dpu_vblank_stats[7] = preEn;
     yudi_dpu_vblank_stats[8] = preSt;
 
-    // Match upstream ShengDisplayStandby.cpp: ONLY mask & clear INTF_1 VSYNC (bit 27)
+    // Mask & clear only our managed MDP bits (INTF_1 VSYNC, INTF_0 VSYNC/UNDERRUN)
     // before attaching level-triggered GIC SPI 83 (INTID 115); never wipe MDP_INTR_EN or write DSI_INTR_CTRL.
-    wr32(gVb.mdpVa, kMdpIntrEn, preEn & ~kMdpIrqIntf1Vsync);
-    wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqIntf1Vsync);
+    wr32(gVb.mdpVa, kMdpIntrEn, preEn & ~kMdpIrqAllManaged);
+    wr32(gVb.mdpVa, kMdpIntrClear, kMdpIrqAllManaged);
 
     const int rc = armcpu_spi_attach(kMdssGicIntId, false, yudiDpuVblankIrq, nullptr, nullptr, nullptr);
     if (rc != 0) {
@@ -268,10 +330,37 @@ extern "C" void yudi_dpu_vblank_suspend(bool suspend) {
     __atomic_store_n(&gVb.suspended, val, __ATOMIC_RELEASE);
     yudi_dpu_vblank_stats[5] = val;
     if (suspend) {
+        // Only mask internal INTF_1 VSYNC (bit 27); NEVER mask SPI 83 while external INTF_0 VSYNC is enabled.
         __atomic_fetch_add(&gVb.spanEpoch, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&yudi_dpu_vblank_refresh_mhz, 0u, __ATOMIC_RELEASE);
         vblankApplyHw(false);
     } else if (__atomic_load_n(&gVb.wanted, __ATOMIC_ACQUIRE) != 0u) {
         vblankApplyHw(true);
     }
+}
+
+extern "C" void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) {
+    if (cb && !ensureInit()) return;
+    __atomic_store_n(&gVb.extCbCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gVb.extCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void sheng_ext_vblank_frame(uint32_t lines, uint32_t frame_ns) {
+    (void)lines;
+    (void)frame_ns;
+}
+
+extern "C" void sheng_ext_vblank_enable(bool on) {
+    if (on && !ensureInit()) return;
+    if (__atomic_load_n(&gVb.initState, __ATOMIC_ACQUIRE) != 2u) return;
+    __atomic_store_n(&gVb.extEnabled, on ? 1u : 0u, __ATOMIC_RELEASE);
+    extVblankApplyHw(on);
+}
+
+extern "C" uint32_t sheng_ext_vblank_count(void) {
+    return __atomic_load_n(&gVb.extVblanks, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t sheng_ext_underrun_count(void) {
+    return __atomic_load_n(&gVb.extUnderruns, __ATOMIC_ACQUIRE);
 }

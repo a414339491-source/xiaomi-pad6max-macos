@@ -462,6 +462,7 @@ struct Dpu81State {
     bool blanked = false;
     bool hasLayout = false;
     bool ubwcReady = false;
+    bool externalPipesReserved = false;
     uint32_t ubwcPipeMask = 0u;
 
     uint32_t hbb = kUbwcDefaultHbb;
@@ -597,7 +598,8 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
 }
 
 void applySm8475AllPipesQos(Dpu81State &st) {
-    for (unsigned p = 0; p < kPipeCount; ++p) {
+    const unsigned limit = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE) ? 6u : kPipeCount;
+    for (unsigned p = 0; p < limit; ++p) {
         const uint32_t base = kPipeBases[p];
         st.io.wrMdp(st.io.cookie, base + kSsppDangerLut, 0x03ffffffu);
         st.io.wrMdp(st.io.cookie, base + kSsppSafeLut,   0x0000e000u);
@@ -612,12 +614,15 @@ bool planLayers(const Dpu81State &st, const native_dpu::LayerDesc *layers, uint3
                 FramePlan &plan) {
     plan = {};
     if (!layers || count > native_dpu::kMaxLayers || (st.width & 1u) != 0u) return false;
+    const bool extReserved = __atomic_load_n(&st.externalPipesReserved, __ATOMIC_ACQUIRE);
+    const uint32_t maxLayers = extReserved ? 3u : native_dpu::kMaxLayers;
     const uint32_t sliceW = st.width / 2u;
 
     uint8_t orderIdx = 0u;
     for (uint32_t l = 0; l < count; ++l) {
         const auto &L = layers[l];
         if (!L.active) continue;
+        if (orderIdx >= maxLayers) return false;
         // Require unscaled BGRA8 (linear or UBWC 4.0) within panel bounds.
         if (!L.iova || L.video.enabled() || L.format != native_dpu::kFmtBgra8) return false;
         if (L.geom.scaled()) return false;
@@ -646,6 +651,8 @@ bool planLayers(const Dpu81State &st, const native_dpu::LayerDesc *layers, uint3
         const unsigned s1 = (L.geom.dx + L.geom.dw - 1u) / sliceW;
         for (unsigned s = s0; s <= s1; ++s) {
             if (plan.count >= kPipeCount || s >= 2u) return false;
+            const unsigned pipe = pipeForSlotSlice(orderIdx, s);
+            if (extReserved && pipe >= 6u) return false;
             const uint32_t lx0 = s * sliceW;
             const uint32_t lx1 = lx0 + sliceW;
             const uint16_t ox0 = uint16_t(L.geom.dx > lx0 ? L.geom.dx : lx0);
@@ -653,7 +660,7 @@ bool planLayers(const Dpu81State &st, const native_dpu::LayerDesc *layers, uint3
             const uint16_t oy0 = uint16_t(L.geom.dy);
             const uint16_t oy1 = uint16_t(L.geom.dy + L.geom.dh);
             plan.items[plan.count++] = {
-                uint8_t(pipeForSlotSlice(orderIdx, s)),
+                uint8_t(pipe),
                 uint8_t(l),
                 orderIdx,
                 uint8_t(s),
@@ -1707,6 +1714,87 @@ void sheng_dpu9_backend_probe(void) {
     const int rc = native_dpu_register_backend(&gYudiDpu81Ops);
     yudi_dpu81_stats[0] = (rc == 0) ? 1 : -2;
 #endif
+}
+
+bool yudi_dpu81_acquire_external_pipes(bool acquire) {
+    hwLock();
+    if (!acquire) {
+        __atomic_store_n(&gDpu81.externalPipesReserved, false, __ATOMIC_RELEASE);
+        gDpu81.hasLayout = false;
+        hwUnlock();
+        return true;
+    }
+
+    __atomic_store_n(&gDpu81.externalPipesReserved, true, __ATOMIC_RELEASE);
+    if (gDpu81.started && gDpu81.io.rdMdp && gDpu81.io.wrMdp) {
+        const uint32_t extFetchBits = pipeFetchActiveBit(6u) | pipeFetchActiveBit(7u);
+        const uint32_t liveFetch = gDpu81.io.rdMdp(gDpu81.io.cookie, kCtl0Base + kCtlFetchPipeActive);
+        bool hadExtInPlan = false;
+        for (unsigned i = 0; i < gDpu81.lastPlan.count; ++i) {
+            if (gDpu81.lastPlan.items[i].pipe >= 6u) {
+                hadExtInPlan = true;
+                break;
+            }
+        }
+        if (hadExtInPlan || (liveFetch & extFetchBits) != 0u) {
+            const FramePlan prevPlan = gDpu81.lastPlan;
+            const bool prevHasLayout = gDpu81.hasLayout;
+            const uint32_t prevPendingFlush = gDpu81.pendingFlushMask;
+
+            FramePlan trimmed{};
+            trimmed.baseFullScreen = gDpu81.lastPlan.baseFullScreen;
+            uint8_t maxOrder = 0u;
+            for (unsigned i = 0; i < gDpu81.lastPlan.count; ++i) {
+                const auto &it = gDpu81.lastPlan.items[i];
+                if (it.pipe < 6u) {
+                    trimmed.items[trimmed.count++] = it;
+                    if (it.orderIdx + 1u > maxOrder) maxOrder = uint8_t(it.orderIdx + 1u);
+                }
+            }
+            trimmed.activeLayerCount = maxOrder;
+            programMixersAndCtl0(gDpu81, trimmed, 0xff000000u, gDpu81.blanked);
+            const uint32_t detachFlush = kCtlFlushLm01 | pipeCtlFlushBit(6u) | pipeCtlFlushBit(7u);
+            gDpu81.io.wrMdp(gDpu81.io.cookie, kCtl0Base + kCtlFlush, detachFlush);
+            if (gDpu81.io.barrier) gDpu81.io.barrier(gDpu81.io.cookie);
+
+            const bool intf1Active = (gDpu81.io.rdMdp(gDpu81.io.cookie, kIntf1Base + kIntfTimingEn) & 1u) != 0u;
+            if (!intf1Active) {
+                // Clamshell / internal panel standby: INTF_1 timing engine is off so CTL_0 has no live VSync.
+                // DMA2/3 layer/fetch bits are already cleared; succeed immediately without blocking.
+                gDpu81.lastPlan = trimmed;
+                gDpu81.hasLayout = false;
+                gDpu81.pendingFlushMask = prevPendingFlush & ~detachFlush;
+                hwUnlock();
+                return true;
+            }
+
+            bool latched = false;
+            for (unsigned tries = 0; tries < 50u; ++tries) {
+                const uint32_t pending = gDpu81.io.rdMdp(gDpu81.io.cookie, kCtl0Base + kCtlFlush);
+                if ((pending & detachFlush) == 0u) {
+                    latched = true;
+                    break;
+                }
+#ifndef YUDI_DPU81_HOST_TEST
+                IOSleep(1);
+#endif
+            }
+            if (!latched) {
+                // Fail-closed: restore consistent software state before releasing lock.
+                gDpu81.lastPlan = prevPlan;
+                gDpu81.hasLayout = prevHasLayout;
+                gDpu81.pendingFlushMask = prevPendingFlush;
+                __atomic_store_n(&gDpu81.externalPipesReserved, false, __ATOMIC_RELEASE);
+                hwUnlock();
+                return false;
+            }
+            gDpu81.lastPlan = trimmed;
+            gDpu81.hasLayout = false;
+            gDpu81.pendingFlushMask = prevPendingFlush & ~detachFlush;
+        }
+    }
+    hwUnlock();
+    return true;
 }
 
 const NativeDpuBackendOps *yudi_dpu81_backend_ops(void) {

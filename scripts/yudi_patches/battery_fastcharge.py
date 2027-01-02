@@ -47,7 +47,19 @@ SHENG_BATTERY_YUDI_REPLS = [
         'static volatile int32_t gYudiChargeCtrlDirty = 0;\n'
         'static volatile int32_t gYudiChargeLimitWanted = 0;\n'
         'static volatile int32_t gYudiChargeBypassWanted = 0;\n'
+        'static volatile uint32_t gYudiPanReenableReq = 0;\n'
         'static IOInterruptEventSource *volatile gYudiChargeInbox = nullptr;\n'
+        'uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));\n'
+        'uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));\n'
+        'bool sheng_dp_altmode_is_acked(void) __attribute__((weak_import));\n'
+        'void sheng_dp_altmode_note_sent(uint32_t) __attribute__((weak_import));\n'
+        'void sheng_dp_altmode_reset_link(void) __attribute__((weak_import));\n'
+        'bool sheng_dp_is_active(void) __attribute__((weak_import));\n'
+        'void sheng_battery_pan_reenable(void) {\n'
+        '    __atomic_store_n(&gYudiPanReenableReq, 1u, __ATOMIC_RELEASE);\n'
+        '    IOInterruptEventSource *ev = __atomic_load_n(&gYudiChargeInbox, __ATOMIC_ACQUIRE);\n'
+        '    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);\n'
+        '}\n'
         'void sheng_battery_set_charge_control(int limit_pct, int bypass) {\n'
         '    int lim = (limit_pct >= 60 && limit_pct <= 95) ? limit_pct : 0;\n'
         '    int bp = bypass ? 1 : 0;\n'
@@ -338,7 +350,8 @@ SHENG_BATTERY_YUDI_REPLS = [
         '        sender->setTimeoutMS(refreshMs);',
     ),
     (
-        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);\n'
+        '        if (self->wasUp && attached >= 0) {',
         '        if (self->wasUp && __atomic_exchange_n(&gYudiChargeCtrlDirty, 0, __ATOMIC_ACQ_REL)) {\n'
         '            self->chargeLimitPct = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);\n'
         '            self->chargeBypass = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE) != 0;\n'
@@ -348,10 +361,44 @@ SHENG_BATTERY_YUDI_REPLS = [
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {\n'
         '            yudi_battery_reserve_reset(&self->reserve);\n'
-        '            if (self->wasUp) { sheng_battmgr_refresh(&self->bm, 1); self->pump(); }\n'
+        '            if (self->wasUp) {\n'
+        '                if (&sheng_dp_altmode_start && self->channel) {\n'
+        '                    const uint32_t dpN = sheng_dp_altmode_start(self->ucsiOut);\n'
+        '                    if (dpN && dpN <= kMessage) {\n'
+        '                        sheng_adsp_send(self->channel, self->ucsiOut, dpN);\n'
+        '                        if (&sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(0u);\n'
+        '                    }\n'
+        '                }\n'
+        '                sheng_battmgr_refresh(&self->bm, 1); self->pump();\n'
+        '            }\n'
         '        }\n'
         '#endif\n'
-        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+        '        if (self->wasUp && self->channel) {\n'
+        '            if (__atomic_exchange_n(&gYudiPanReenableReq, 0u, __ATOMIC_ACQ_REL) != 0u &&\n'
+        '                &sheng_dp_altmode_start) {\n'
+        '                const uint32_t dpN = sheng_dp_altmode_start(self->ucsiOut);\n'
+        '                if (dpN && dpN <= kMessage) {\n'
+        '                    sheng_adsp_send(self->channel, self->ucsiOut, dpN);\n'
+        '                    if (&sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(1u);\n'
+        '                }\n'
+        '            } else if (&sheng_dp_altmode_start && &sheng_dp_altmode_is_acked &&\n'
+        '                       !sheng_dp_altmode_is_acked()) {\n'
+        '                static uint32_t panRetries = 0;\n'
+        '                static uint64_t panRetryAtMs = 0;\n'
+        '                const uint64_t nowMs = chargeNowMs();\n'
+        '                if (panRetries < 8u && nowMs >= panRetryAtMs) {\n'
+        '                    ++panRetries;\n'
+        '                    panRetryAtMs = nowMs + 500ull;\n'
+        '                    const uint32_t dpN = sheng_dp_altmode_start(self->ucsiOut);\n'
+        '                    if (dpN && dpN <= kMessage) {\n'
+        '                        sheng_adsp_send(self->channel, self->ucsiOut, dpN);\n'
+        '                        if (&sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(panRetries);\n'
+        '                    }\n'
+        '                }\n'
+        '            }\n'
+        '        }\n'
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);\n'
+        '        if (self->wasUp && attached >= 0) {',
     ),
     (
         '        __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);',
@@ -392,6 +439,33 @@ SHENG_BATTERY_YUDI_REPLS = [
         '                self->bm.sdp_limit_ua = self->sdpLimit;',
     ),
     (
+        '            if (auth.state == ChargeHostRole) {\n'
+        '                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;\n'
+        '                if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));\n'
+        '            }',
+        '            if (auth.state == ChargeHostRole) {\n'
+        '                if (&sheng_dp_is_active && sheng_dp_is_active()) {\n'
+        '                    auth.host_ready = -16;\n'
+        '                } else {\n'
+        '                    auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;\n'
+        '                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));\n'
+        '                }\n'
+        '            }',
+    ),
+    (
+        '                if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}\n'
+        '                else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));',
+        '                if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}\n'
+        '                else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));\n'
+        '                if (&sheng_dp_altmode_start && self->channel) {\n'
+        '                    const uint32_t dpN = sheng_dp_altmode_start(self->ucsiOut);\n'
+        '                    if (dpN && dpN <= kMessage) {\n'
+        '                        sheng_adsp_send(self->channel, self->ucsiOut, dpN);\n'
+        '                        if (&sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(0u);\n'
+        '                    }\n'
+        '                }',
+    ),
+    (
         '                sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);\n'
         '                self->cableKnown = self->usbDisconnected = false;\n'
         '            }',
@@ -399,6 +473,28 @@ SHENG_BATTERY_YUDI_REPLS = [
         '                self->cableKnown = self->usbDisconnected = false;\n'
         '                yudi_battery_hid_clear();\n'
         '                yudi_battery_reserve_reset(&self->reserve);\n'
+        '                if (&sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();\n'
+        '            }',
+    ),
+    (
+        '            if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {\n'
+        '                self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));\n'
+        '                self->observeCable();\n'
+        '                self->pump();\n'
+        '                continue;\n'
+        '            }',
+        '            if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {\n'
+        '                self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));\n'
+        '                self->observeCable();\n'
+        '                self->pump();\n'
+        '                continue;\n'
+        '            }\n'
+        '            if (&sheng_dp_altmode_receive && length >= 4 &&\n'
+        '                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {\n'
+        '                const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);\n'
+        '                if (reply && reply <= kMessage && self->channel)\n'
+        '                    sheng_adsp_send(self->channel, self->ucsiOut, reply);\n'
+        '                continue;\n'
         '            }',
     ),
     (

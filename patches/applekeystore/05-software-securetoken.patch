@@ -1,0 +1,1470 @@
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index a16dfe3..8e73f5e 100644
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -47,6 +47,10 @@
+ #include "NativeKeyStoreKeybagFile.h"
+ #include "NativeKeyStorePasscodePolicy.h"
+ #include "NativeKeyStoreRefKey.h"
++#if (defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)) || defined(NATIVE_AKS_SECURETOKEN)
++#define NATIVE_AKS_USE_SECURETOKEN 1
++#include "NativeKeyStoreSecureToken.h"
++#endif
+ 
+ extern "C" void native_keyevents_open_refused(void);
+ extern "C" bool native_aks_state_enabled(void);
+@@ -101,15 +105,18 @@ namespace {
+ constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
+ constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelStashCreate = 34, kSelExtendedDeviceState = 35;
+ constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelChangeSecret = 15, kSelBagUuid = 23, kSelGeneration = 40;
+-constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvNewAccessToken = 74, kSelFvNewVerifier = 76;
+-constexpr uint32_t kSelRemotePeerGetState = 57, kSelFvGetSize = 78, kSelFvOwnersExist = 84, kSelFvGetBlobState = 85;
++constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvNewAccessToken = 74, kSelFvVerifyUser = 75, kSelFvNewVerifier = 76;
++constexpr uint32_t kSelRemotePeerGetState = 57, kSelFvRewrapVerifier = 77, kSelFvGetSize = 78, kSelFvOwnersExist = 84, kSelFvGetBlobState = 85;
+ constexpr uint32_t kSelChangeSecretEpilogue = 88, kSelSeSupportInRm = 94, kSelChangeSecretEpilogueIos = 105, kSelSeSupportInRmIsSet = 107;
+ constexpr uint32_t kSelMementoGetState = 139, kSelGetInternalState = 142, kSelCacheFlow = 160;
++#ifndef NATIVE_AKS_USE_SECURETOKEN
+ constexpr uint64_t kFvOpDeleteVerifier = 11, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17, kFvOpLockVolumeBag = 25, kFvOpSidpStatus = 26;
+ constexpr uint32_t kVerifierMagic = 0x56465855u;     // 'UXFV' little-endian
+ constexpr uint32_t kAccessTokenMagic = 0x54415855u;  // 'UXAT' little-endian
+ constexpr size_t kVerifierPayloadBytes = 4u + 32u + 32u;  // magic(4) + id(32) + mac(32)
+-constexpr size_t kMaxPasscodeBytes = 256, kMaxPackedVerifyBytes = 528, kMaxFvDerInBytes = 512;
++constexpr size_t kMaxFvDerInBytes = 512;
++#endif
++constexpr size_t kMaxPasscodeBytes = 256, kMaxPackedVerifyBytes = 528;
+ constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
+ constexpr uint64_t kUnlockedSinceBoot = 4;
+ constexpr uint32_t kStateFlags = 4;
+@@ -1073,8 +1080,119 @@ extern "C" size_t native_aks_encode_config(uint8_t *out, size_t capacity, const
+     return w.ok ? w.n : 0;
+ }
+ 
++#ifdef NATIVE_AKS_USE_SECURETOKEN
++extern "C" IOReturn native_aks_lock_volume_bag_from_securetoken(void) {
++    if (!keybagModeEnabled()) return kIOReturnSuccess;
++    KeybagLockGuard guard;
++    if (gKeybag.isInitialized() && !gKeybag.isCorrupted() && gKeybag.hasPasscode()) {
++        const IOReturn rc = static_cast<IOReturn>(gKeybag.lock());
++        if (rc == kIOReturnSuccess) {
++            bio_unlock_clear();
++            __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
++        }
++        return rc;
++    }
++    return kIOReturnSuccess;
++}
++
++extern "C" __attribute__((noinline)) void native_aks_sync_passcode_from_securetoken(
++    const uint8_t *oldPass, size_t oldLen, const uint8_t *newPass, size_t newLen) {
++    using unixnu::aks_keybag::KdfParams;
++    using unixnu::aks_keybag::KeybagEngine;
++    using unixnu::aks_keybag::PreparedKey;
++    using unixnu::aks_keybag::kKdfArgon2id;
++    using unixnu::aks_keybag::kMaxEntries;
++    using unixnu::aks_keybag::kSaltBytes;
++
++    if (!keybagModeEnabled()) return;
++    if (!oldPass || !oldLen || oldLen > kMaxPasscodeBytes ||
++        !newPass || !newLen || newLen > kMaxPasscodeBytes) return;
++    if (oldLen == newLen && memcmp(oldPass, newPass, oldLen) == 0) return;
++
++    struct SyncScratch {
++        KeybagEngine::PasscodeEntryMeta metas[kMaxEntries];
++        PreparedKey oldPreps[kMaxEntries];
++        PreparedKey newPrep;
++        uint8_t newSalt[kSaltBytes];
++    };
++    auto *sc = static_cast<SyncScratch *>(native_aks_keybag_alloc_scratch(sizeof(SyncScratch)));
++    if (!sc) return;
++    memset(sc, 0, sizeof(*sc));
++    auto releaseScratch = [&]() {
++        unixnu::aks_crypto::wipeMemory(sc, sizeof(*sc));
++        native_aks_keybag_free_scratch(sc, sizeof(*sc));
++    };
++
++    size_t metaCount = 0;
++    {
++        KeybagLockGuard guard;
++        if (!gKeybag.isInitialized() || gKeybag.isCorrupted() || !gKeybag.hasPasscode()) {
++            releaseScratch();
++            return;
++        }
++        metaCount = gKeybag.snapshotPasscodeEntries(sc->metas, kMaxEntries);
++    }
++    if (!metaCount) {
++        releaseScratch();
++        return;
++    }
++
++    auto cb = makeKeybagCallbacks();
++    size_t oldPrepCount = 0;
++    for (size_t i = 0; i < metaCount; ++i) {
++        const auto &m = sc->metas[i];
++        bool dup = false;
++        for (size_t j = 0; j < oldPrepCount; ++j) {
++            if (sc->oldPreps[j].kdfId == m.kdf.id &&
++                memcmp(sc->oldPreps[j].salt, m.salt, kSaltBytes) == 0) {
++                dup = true;
++                break;
++            }
++        }
++        if (dup) continue;
++        if (KeybagEngine::derivePasscodeKey(cb, oldPass, oldLen, m.salt, m.kdf, sc->oldPreps[oldPrepCount])) {
++            ++oldPrepCount;
++        }
++    }
++    if (!oldPrepCount) {
++        releaseScratch();
++        return;
++    }
++
++    if (!cb.randomBytes || !cb.randomBytes(cb.ctx, sc->newSalt, kSaltBytes)) {
++        releaseScratch();
++        return;
++    }
++    KdfParams newKdf;
++    newKdf.id = kKdfArgon2id;
++    if (!KeybagEngine::derivePasscodeKey(cb, newPass, newLen, sc->newSalt, newKdf, sc->newPrep)) {
++        releaseScratch();
++        return;
++    }
++
++    {
++        KeybagLockGuard guard;
++        (void)gKeybag.stageSecureTokenPasscodeSync(sc->oldPreps, oldPrepCount, sc->newPrep, cb);
++    }
++    releaseScratch();
++}
++
++static __attribute__((noinline)) IOReturn secureTokenMethodCall(
++    uint32_t selector, IOExternalMethodArguments *args, uint32_t caps) {
++    return unixnu::aks_securetoken::call(selector, args, caps);
++}
++#if defined(NATIVE_AKS_HOST_TEST)
++extern "C" __attribute__((weak)) uint32_t native_aks_test_securetoken_caps(void) { return 0u; }
++#endif
++#endif
++
+ class AppleKeyStoreUserClient final : public IOUserClient {
+     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
++#ifdef NATIVE_AKS_USE_SECURETOKEN
++    uint32_t secureTokenCaps_ = 0;
++public:
++    void setSecureTokenCaps(uint32_t caps) { secureTokenCaps_ = caps; }
++#endif
+ public:
+     IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+@@ -1409,6 +1527,17 @@ public:
+             break;
+         }
+         case kSelRefKey: rc = refKeyCall(args); break;
++#ifdef NATIVE_AKS_USE_SECURETOKEN
++        case kSelFvNewAccessToken:
++        case kSelFvVerifyUser:
++        case kSelFvNewVerifier:
++        case kSelFvRewrapVerifier:
++        case kSelFvGetSize:
++        case kSelFvOwnersExist:
++        case kSelFvGetBlobState:
++            rc = secureTokenMethodCall(selector, args, secureTokenCaps_);
++            break;
++#else
+         case kSelFvNewAccessToken: {
+             if (!keybagModeEnabled()) break;
+             if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0) {
+@@ -1604,6 +1733,7 @@ public:
+             rc = writeOutput(args, der, n);
+             break;
+         }
++#endif
+         case kSelRemotePeerGetState:
+             // _aks_remote_peer_get_state (0x39, sharingd Apple Watch Auto Unlock / AirDrop):
+             // report no remote peer cleanly instead of unsupported/error spam.
+@@ -1685,6 +1815,11 @@ class AppleKeyStore final : public IOService {
+         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
+             client->release(); return kIOReturnError;
+         }
++#if defined(NATIVE_AKS_USE_SECURETOKEN) && defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++        client->setSecureTokenCaps(unixnu::aks_securetoken::capabilities(task, security));
++#elif defined(NATIVE_AKS_USE_SECURETOKEN) && defined(NATIVE_AKS_HOST_TEST)
++        client->setSecureTokenCaps(native_aks_test_securetoken_caps());
++#endif
+         if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+         native_aks_opened();
+         *out = client;
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index b1b16f0..74692f1 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -1265,6 +1265,126 @@ public:
+         return kStatusSuccess;
+     }
+ 
++    struct PasscodeEntryMeta {
++        uint32_t uid = 0;
++        bool isPending = false;
++        uint8_t salt[kSaltBytes] = {};
++        KdfParams kdf = {};
++    };
++
++    size_t snapshotPasscodeEntries(PasscodeEntryMeta *out, size_t cap) const {
++        if (!out || !cap || !initialized_ || corrupted_ || !hasPasscode_) return 0;
++        size_t n = 0;
++        for (const PasscodeEntry &e : slot_.entries) {
++            if (!(e.flags & kEntryUsed) || n >= cap) continue;
++            out[n].uid = e.uid;
++            out[n].isPending = (e.flags & kEntryPending) != 0u;
++            memcpy(out[n].salt, e.salt, kSaltBytes);
++            out[n].kdf = e.kdf;
++            ++n;
++        }
++        return n;
++    }
++
++    // Stages `newKey` as a pending passcode on every user/device entry whose active (or existing pending)
++    // wrapping opens cleanly with one of `oldKeys[0..oldCount-1]`. Never records failed attempts or triggers
++    // backoff on non-matching entries. Clears keepsVersion1_ and persists both dual slots so cold reboot
++    // never rolls back to a stale v1 slot holding only the old passcode.
++    int32_t stageSecureTokenPasscodeSync(const PreparedKey *oldKeys, size_t oldCount,
++                                         const PreparedKey &newKey, const KeybagCallbacks &cb) {
++        if (!initialized_ || corrupted_) return kStatusNotPermitted;
++        if (!hasPasscode_) return kStatusNotFound;
++        if (!oldKeys || !oldCount || !newKey.valid || !cb.deviceKey || !cb.writeSlot) return kStatusBadArgument;
++
++        ScopedSlotImage next(cb);
++        if (!next.valid()) return kStatusNoMemory;
++        *next = slot_;
++
++        uint32_t uids[kMaxEntries] = {};
++        size_t uidCount = 0;
++        for (const PasscodeEntry &e : slot_.entries) {
++            if (!(e.flags & kEntryUsed) || (e.flags & kEntryPending)) continue;
++            bool seen = false;
++            for (size_t j = 0; j < uidCount; ++j) {
++                if (uids[j] == e.uid) { seen = true; break; }
++            }
++            if (!seen && uidCount < kMaxEntries) uids[uidCount++] = e.uid;
++        }
++
++        bool anyMatched = false;
++        uint8_t master[kKeyBytes];
++        uint8_t compositeKek[kKeyBytes];
++
++        for (size_t u = 0; u < uidCount; ++u) {
++            const uint32_t uid = uids[u];
++            const PasscodeEntry *active = slot_.find(uid, false);
++            const PasscodeEntry *pending = slot_.find(uid, true);
++            bool matchedActive = false;
++            bool matchedPending = false;
++
++            auto tryOpenEntry = [&](const PasscodeEntry *entry) -> bool {
++                if (!entry) return false;
++                for (size_t k = 0; k < oldCount; ++k) {
++                    const PreparedKey &okKey = oldKeys[k];
++                    if (!okKey.valid || okKey.kdfId != entry->kdf.id ||
++                        !aks_crypto::ctEqual(okKey.salt, entry->salt, kSaltBytes)) continue;
++                    if (!deriveCompositeKek(cb, okKey.kek, compositeKek)) continue;
++                    const bool ok = aks_crypto::aes256KeyUnwrap(compositeKek, entry->wrappedMaster,
++                                                                kWrappedKeyBytes, master);
++                    aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
++                    if (ok) return true;
++                }
++                return false;
++            };
++
++            if (tryOpenEntry(pending)) {
++                matchedPending = true;
++            } else if (tryOpenEntry(active)) {
++                matchedActive = true;
++            }
++            if (!matchedActive && !matchedPending) continue;
++
++            PasscodeEntry *staged = nullptr;
++            if (matchedPending) {
++                // Overwrite the existing pending entry in-place while preserving dstActive untouched.
++                // On multi-user systems where multiple users shared an initial passcode, dropping
++                // dstActive here would lock out other users who did not change their password.
++                // settleLocked() retires dstActive only for the specific UID that later unlocks with newKey.
++                staged = next->find(uid, true);
++            } else {
++                SlotImage::drop(next->find(uid, true));
++                staged = next->add(uid, true);
++            }
++            if (!staged) {
++                // Table full: never clobber an active entry on a multi-user table.
++                aks_crypto::wipeMemory(master, sizeof master);
++                continue;
++            }
++            if (!wrapMaster(cb, newKey, master, *staged)) {
++                aks_crypto::wipeMemory(master, sizeof master);
++                return kStatusError;
++            }
++            anyMatched = true;
++            aks_crypto::wipeMemory(master, sizeof master);
++        }
++
++        aks_crypto::wipeMemory(master, sizeof master);
++        aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
++        if (!anyMatched) return kStatusNotFound;
++
++        // Clear keepsVersion1_ before each write so both dual slots carry the updated v2 image
++        // and neither slot retains a stale v1 oldPass-only image across cold reboot.
++        const bool prevKeepsV1 = keepsVersion1_;
++        keepsVersion1_ = false;
++        if (!storeLocked(cb, *next)) {
++            keepsVersion1_ = prevKeepsV1;
++            return kStatusError;
++        }
++        keepsVersion1_ = false;
++        (void)storeLocked(cb, *next);
++        return kStatusSuccess;
++    }
++
+     // Wraps a keychain item key under the requested protection class using RFC 3394 AES-256 Key Wrap.
+     // NEVER returns kStatusBlocked (0xe007c008).
+     int32_t wrapKey(uint32_t rawClass, const uint8_t *plain, size_t plainLen,
+diff --git a/NativeKeyStoreSecureToken.h b/NativeKeyStoreSecureToken.h
+new file mode 100644
+index 0000000..c1c465b
+--- /dev/null
++++ b/NativeKeyStoreSecureToken.h
+@@ -0,0 +1,1138 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Software SecureToken (selectors 74..78, 84, 85) for AppleKeyStoreState.
++//
++// Compatible with macOS 27.3 opendirectoryd / sysadminctl / LocalAuthentication:
++//   - Fixed 128-byte "EFV1" (verifier / KEK) and "EFT1" (unbound or bound access token / VEK) blobs
++//   - PBKDF2-HMAC-SHA512 password key derivation with off-stack scratch allocation (all frames < 1024 B)
++//   - Encrypt-then-MAC inner HMAC-SHA256 + outer device HMAC-SHA256 derived from native_aks_device_id()
++//   - Selector 75 ACM credential injection (credType 1 passphrase + credType 10 FileVault/SecureToken)
++//   - Selector 77 post-rewrap keybag passcode synchronization hook
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include "NativeKeyStoreCrypto.h"
++
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/crypto/sha2.h>
++#include <sys/random.h>
++#else
++#include <stdlib.h>
++#endif
++
++extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
++extern "C" void *native_aks_keybag_alloc_scratch(size_t bytes);
++extern "C" void native_aks_keybag_free_scratch(void *ptr, size_t bytes);
++extern "C" int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len);
++extern "C" void native_aks_sync_passcode_from_securetoken(const uint8_t *oldPass, size_t oldLen,
++                                                          const uint8_t *newPass, size_t newLen);
++extern "C" IOReturn native_aks_lock_volume_bag_from_securetoken(void);
++#if defined(NATIVE_AKS_HOST_TEST)
++extern "C" __attribute__((weak)) IOReturn native_aks_test_acm_add_cred(
++    const uint8_t handle[16], const uint8_t userUuid[16], const uint8_t tokenUuid[16],
++    const uint8_t *volumeUuid, size_t volumeUuidLen) {
++    (void)handle; (void)userUuid; (void)tokenUuid; (void)volumeUuid; (void)volumeUuidLen;
++    return kIOReturnSuccess;
++}
++#endif
++
++namespace unixnu::aks_securetoken {
++
++constexpr uint32_t kSelFvNewVek = 74;
++constexpr uint32_t kSelFvVerify = 75;
++constexpr uint32_t kSelFvNewKek = 76;
++constexpr uint32_t kSelFvRewrap = 77;
++constexpr uint32_t kSelFvGetSize = 78;
++constexpr uint32_t kSelFvSetProtection = 84;
++constexpr uint32_t kSelFvGetBlobState = 85;
++
++constexpr uint32_t kCapFileVault = 1u << 0;     // com.apple.keystore.filevault
++constexpr uint32_t kCapDomainSelect = 1u << 1;  // root + com.apple.keystore.domain.select
++
++namespace detail {
++
++constexpr size_t kMaxSecretBytes = 1024;
++constexpr size_t kFvDerCopyLimit = 16384;
++constexpr size_t kSha256Bytes = 32;
++constexpr size_t kSha512BlockBytes = 128;
++constexpr size_t kSha512DigestBytes = 64;
++constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
++constexpr IOReturn kAksAuthError = static_cast<IOReturn>(0xe00002ce);
++constexpr IOReturn kOwnershipUnsupported = static_cast<IOReturn>(0xe00002e6);
++
++constexpr uint32_t kFvTypeAccessToken = 1;
++constexpr uint32_t kFvTypeVerifier = 2;
++constexpr uint32_t kFvOpBindAccessToken = 3;
++constexpr uint32_t kFvOpDeleteVerifier = 11;
++constexpr uint32_t kFvOpGrantOwnership = 16;
++constexpr uint32_t kFvOpOwnersExist = 17;
++constexpr uint32_t kFvOpLockVolumeBag = 25;
++constexpr uint32_t kFvOpSidpStatus = 26;
++
++constexpr uint32_t kFvFlagUnbound = 1u << 27;
++constexpr uint32_t kFvStateOwner = 1u << 12;
++constexpr uint32_t kFvVerifyOptConsoleDomain = 1u << 1;
++constexpr uint32_t kFvBlobVersion = 1;
++
++constexpr size_t kFvUuidBytes = 16;
++constexpr size_t kFvSaltBytes = 16;
++constexpr size_t kFvSrBytes = 8;
++constexpr size_t kFvKeyBytes = 32;
++constexpr size_t kFvMacBytes = 16;
++constexpr size_t kFvIdOff = 16;
++constexpr size_t kFvKidOff = 32;
++constexpr size_t kFvSaltOff = 48;
++constexpr size_t kFvWrappedOff = 64;
++constexpr size_t kFvInnerTagOff = 96;
++constexpr size_t kFvDevTagOff = 112;
++constexpr size_t kFvBlobBytes = 128;
++constexpr size_t kFvParamsBytes = 24;
++constexpr uint32_t kFvPbkdf2Iterations = 100000u;
++
++constexpr size_t kAcmHandleBytes = 16;
++constexpr uint32_t kAcmMagicDrcs = 0x53435244u;
++constexpr uint8_t kAcmCmdAddCredential = 5;
++constexpr uint8_t kAcmProtoVersion = 2;
++constexpr uint32_t kAcmCredTypePassphrase = 1;
++constexpr uint32_t kAcmCredTypeFileVault = 10;
++constexpr uint32_t kAcmCredVersion = 1;
++constexpr uint32_t kAcmCredDefaultTag = 0xffffffffu;
++constexpr uint32_t kAcmPasscodeDataBytes = 28;
++constexpr uint32_t kAcmPasscodeFlagValidated = 1u << 1;
++constexpr size_t kAcmPasscodeUuidOff = 12;
++constexpr uint32_t kAcmFvDataBytes = 52;
++constexpr size_t kAcmFvUserUuidOff = 4;
++constexpr size_t kAcmFvTokenUuidOff = 20;
++constexpr size_t kAcmFvKekGroupUuidOff = 36;
++constexpr uint32_t kAcmFvFlags = (1u << 4) | (1u << 3);
++constexpr uint32_t kAcmScopeContext = 1;
++constexpr int32_t kAcmPrivilegedKernelPid = -2;
++constexpr size_t kAcmCredFrameBytes = 60;
++
++inline void *allocScratch(size_t bytes) {
++    return native_aks_keybag_alloc_scratch(bytes);
++}
++
++inline void freeScratch(void *p, size_t bytes) {
++    if (!p) return;
++    aks_crypto::wipeMemory(p, bytes);
++    native_aks_keybag_free_scratch(p, bytes);
++}
++
++inline bool isAllZero(const uint8_t *p, size_t n) {
++    uint8_t acc = 0;
++    for (size_t i = 0; i < n; ++i) acc |= p[i];
++    return acc == 0;
++}
++
++inline bool randomBytes(uint8_t *dst, size_t len) {
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++    read_random(dst, static_cast<unsigned int>(len));
++    return true;
++#else
++    static volatile uint64_t ctr = 1;
++    uint8_t id[32] = {};
++    const size_t n = native_aks_device_id(id, sizeof id);
++    static const char dom[] = "UXFV-HOST-RNG";
++    for (size_t off = 0; off < len; off += 32) {
++        const uint64_t seq = __atomic_fetch_add(&ctr, 1u, __ATOMIC_RELAXED);
++        uint8_t seqLe[8];
++        aks_crypto::storeLe64(seqLe, seq);
++        uint8_t digest[32];
++        aks_crypto::Sha256 h;
++        h.update(dom, sizeof(dom) - 1);
++        if (n && n <= sizeof(id)) h.update(id, n);
++        h.update(seqLe, sizeof seqLe);
++        h.final(digest);
++        const size_t take = (len - off < 32) ? (len - off) : 32;
++        memcpy(dst + off, digest, take);
++    }
++    aks_crypto::wipeMemory(id, sizeof id);
++    return true;
++#endif
++}
++
++// Re-derived on every call so an early caller before Data volume identity readiness never poisons later calls.
++inline bool fvDeviceKey(uint8_t key[kSha256Bytes]) {
++    static const char kDomain[] = "UniXNU AppleKeyStore SecureToken v1";
++    uint8_t id[32];
++    memset(id, 0, sizeof id);
++    const size_t n = native_aks_device_id(id, sizeof id);
++    if (n < 8u || n > sizeof(id) || isAllZero(id, n)) {
++        aks_crypto::wipeMemory(id, sizeof id);
++        return false;
++    }
++    aks_crypto::Sha256 h;
++    h.update(kDomain, sizeof(kDomain) - 1);
++    h.update(id, n);
++    h.final(key);
++    aks_crypto::wipeMemory(id, sizeof id);
++    return true;
++}
++
++#if !(defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST))
++// Freestanding pure-integer SHA-512 (FIPS 180-4) for NATIVE_AKS_HOST_TEST.
++// Message schedule w[80] lives inside the struct (allocated on scratch) so block() stays < 128 B stack.
++struct Sha512Ctx {
++    uint64_t h[8];
++    uint8_t buf[kSha512BlockBytes];
++    uint64_t totalLow;
++    uint64_t totalHigh;
++    size_t fill;
++    uint64_t w[80];
++};
++
++inline void sha512Block(Sha512Ctx &c, const uint8_t *p) {
++    static const uint64_t k[80] = {
++        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
++        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
++        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
++        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
++        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
++        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
++        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
++        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
++        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
++        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
++        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
++        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
++        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
++        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
++        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
++        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
++        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
++        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
++        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
++        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
++    };
++    for (unsigned i = 0; i < 16; ++i) c.w[i] = aks_crypto::loadBe64(p + i * 8);
++    for (unsigned i = 16; i < 80; ++i) {
++        const uint64_t s0 = aks_crypto::rotr64(c.w[i - 15], 1) ^ aks_crypto::rotr64(c.w[i - 15], 8) ^ (c.w[i - 15] >> 7);
++        const uint64_t s1 = aks_crypto::rotr64(c.w[i - 2], 19) ^ aks_crypto::rotr64(c.w[i - 2], 61) ^ (c.w[i - 2] >> 6);
++        c.w[i] = c.w[i - 16] + s0 + c.w[i - 7] + s1;
++    }
++    uint64_t a = c.h[0], b = c.h[1], cc = c.h[2], d = c.h[3];
++    uint64_t e = c.h[4], f = c.h[5], g = c.h[6], hh = c.h[7];
++    for (unsigned i = 0; i < 80; ++i) {
++        const uint64_t S1 = aks_crypto::rotr64(e, 14) ^ aks_crypto::rotr64(e, 18) ^ aks_crypto::rotr64(e, 41);
++        const uint64_t ch = (e & f) ^ (~e & g);
++        const uint64_t t1 = hh + S1 + ch + k[i] + c.w[i];
++        const uint64_t S0 = aks_crypto::rotr64(a, 28) ^ aks_crypto::rotr64(a, 34) ^ aks_crypto::rotr64(a, 39);
++        const uint64_t maj = (a & b) ^ (a & cc) ^ (b & cc);
++        const uint64_t t2 = S0 + maj;
++        hh = g; g = f; f = e; e = d + t1;
++        d = cc; cc = b; b = a; a = t1 + t2;
++    }
++    c.h[0] += a; c.h[1] += b; c.h[2] += cc; c.h[3] += d;
++    c.h[4] += e; c.h[5] += f; c.h[6] += g; c.h[7] += hh;
++}
++
++inline void sha512Init(Sha512Ctx &c) {
++    c.h[0] = 0x6a09e667f3bcc908ULL; c.h[1] = 0xbb67ae8584caa73bULL;
++    c.h[2] = 0x3c6ef372fe94f82bULL; c.h[3] = 0xa54ff53a5f1d36f1ULL;
++    c.h[4] = 0x510e527fade682d1ULL; c.h[5] = 0x9b05688c2b3e6c1fULL;
++    c.h[6] = 0x1f83d9abfb41bd6bULL; c.h[7] = 0x5be0cd19137e2179ULL;
++    c.totalLow = 0;
++    c.totalHigh = 0;
++    c.fill = 0;
++}
++
++inline void sha512Update(Sha512Ctx &c, const void *data, size_t len) {
++    const uint8_t *p = static_cast<const uint8_t *>(data);
++    while (len > 0) {
++        const uint64_t add = static_cast<uint64_t>(len);
++        if (c.fill == 0 && len >= kSha512BlockBytes) {
++            sha512Block(c, p);
++            p += kSha512BlockBytes;
++            len -= kSha512BlockBytes;
++            const uint64_t prev = c.totalLow;
++            c.totalLow += kSha512BlockBytes;
++            if (c.totalLow < prev) ++c.totalHigh;
++        } else {
++            const size_t space = kSha512BlockBytes - c.fill;
++            const size_t take = len < space ? len : space;
++            memcpy(c.buf + c.fill, p, take);
++            c.fill += take;
++            p += take;
++            len -= take;
++            const uint64_t prev = c.totalLow;
++            c.totalLow += take;
++            if (c.totalLow < prev) ++c.totalHigh;
++            if (c.fill == kSha512BlockBytes) {
++                sha512Block(c, c.buf);
++                c.fill = 0;
++            }
++        }
++        (void)add;
++    }
++}
++
++inline void sha512Final(uint8_t out[kSha512DigestBytes], Sha512Ctx &c) {
++    const uint64_t bitHigh = (c.totalHigh << 3) | (c.totalLow >> 61);
++    const uint64_t bitLow = c.totalLow << 3;
++    const uint8_t one = 0x80u, zero = 0u;
++    sha512Update(c, &one, 1);
++    while (c.fill != 112) sha512Update(c, &zero, 1);
++    uint8_t lenBytes[16];
++    aks_crypto::storeBe64(lenBytes, bitHigh);
++    aks_crypto::storeBe64(lenBytes + 8, bitLow);
++    sha512Update(c, lenBytes, 16);
++    for (unsigned i = 0; i < 8; ++i) aks_crypto::storeBe64(out + i * 8, c.h[i]);
++}
++#else
++using Sha512Ctx = SHA512_CTX;
++inline void sha512Init(Sha512Ctx &c) { SHA512_Init(&c); }
++inline void sha512Update(Sha512Ctx &c, const void *data, size_t len) { SHA512_Update(&c, data, len); }
++inline void sha512Final(uint8_t out[kSha512DigestBytes], Sha512Ctx &c) { SHA512_Final(out, &c); }
++#endif
++
++struct Pbkdf2Sha512Scratch {
++    uint8_t key[kSha512BlockBytes];
++    uint8_t pad[kSha512BlockBytes];
++    uint8_t u[kSha512DigestBytes];
++    uint8_t t[kSha512DigestBytes];
++    Sha512Ctx inner;
++    Sha512Ctx outer;
++    Sha512Ctx ctx;
++};
++
++// Off-stack PBKDF2-HMAC-SHA512 (RFC 8018 5.2). Never puts SHA512_CTX or 128B blocks on the kernel stack.
++static __attribute__((noinline)) bool pbkdf2Sha512(const uint8_t *password, size_t len,
++                                                   const uint8_t *salt, size_t saltLen,
++                                                   uint32_t iterations, uint8_t *out, size_t outLen) {
++    if (!out || !outLen || iterations == 0) return false;
++    auto *sc = static_cast<Pbkdf2Sha512Scratch *>(allocScratch(sizeof(Pbkdf2Sha512Scratch)));
++    if (!sc) return false;
++    memset(sc, 0, sizeof(*sc));
++
++    if (len > kSha512BlockBytes) {
++        sha512Init(sc->ctx);
++        sha512Update(sc->ctx, password, len);
++        sha512Final(sc->key, sc->ctx);
++    } else if (len) {
++        memcpy(sc->key, password, len);
++    }
++    for (size_t i = 0; i < kSha512BlockBytes; ++i) sc->pad[i] = static_cast<uint8_t>(sc->key[i] ^ 0x36u);
++    sha512Init(sc->inner);
++    sha512Update(sc->inner, sc->pad, kSha512BlockBytes);
++
++    for (size_t i = 0; i < kSha512BlockBytes; ++i) sc->pad[i] = static_cast<uint8_t>(sc->key[i] ^ 0x5cu);
++    sha512Init(sc->outer);
++    sha512Update(sc->outer, sc->pad, kSha512BlockBytes);
++
++    uint32_t block = 1;
++    for (size_t off = 0; off < outLen; off += kSha512DigestBytes, ++block) {
++        uint8_t index[4];
++        aks_crypto::storeBe32(index, block);
++        sc->ctx = sc->inner;
++        if (saltLen) sha512Update(sc->ctx, salt, saltLen);
++        sha512Update(sc->ctx, index, sizeof index);
++        sha512Final(sc->u, sc->ctx);
++        sc->ctx = sc->outer;
++        sha512Update(sc->ctx, sc->u, kSha512DigestBytes);
++        sha512Final(sc->u, sc->ctx);
++        memcpy(sc->t, sc->u, kSha512DigestBytes);
++        for (uint32_t round = 1; round < iterations; ++round) {
++            sc->ctx = sc->inner;
++            sha512Update(sc->ctx, sc->u, kSha512DigestBytes);
++            sha512Final(sc->u, sc->ctx);
++            sc->ctx = sc->outer;
++            sha512Update(sc->ctx, sc->u, kSha512DigestBytes);
++            sha512Final(sc->u, sc->ctx);
++            for (size_t i = 0; i < kSha512DigestBytes; ++i) sc->t[i] ^= sc->u[i];
++        }
++        const size_t take = (outLen - off < kSha512DigestBytes) ? (outLen - off) : kSha512DigestBytes;
++        memcpy(out + off, sc->t, take);
++    }
++
++    freeScratch(sc, sizeof(Pbkdf2Sha512Scratch));
++    return true;
++}
++
++struct ByteSpan {
++    const uint8_t *data;
++    size_t len;
++};
++
++static __attribute__((noinline)) void hmacSha256Spans(const uint8_t *key, size_t keyLen,
++                                                      const ByteSpan *chunks, size_t count,
++                                                      uint8_t out[kSha256Bytes]) {
++    uint8_t k[64] = {}, pad[64], inner[kSha256Bytes];
++    if (keyLen > sizeof(k)) {
++        aks_crypto::sha256(key, keyLen, k);
++    } else if (keyLen) {
++        memcpy(k, key, keyLen);
++    }
++    for (size_t i = 0; i < 64; ++i) pad[i] = static_cast<uint8_t>(k[i] ^ 0x36u);
++    {
++        aks_crypto::Sha256 h;
++        h.update(pad, 64);
++        for (size_t i = 0; i < count; ++i) {
++            if (chunks[i].len) h.update(chunks[i].data, chunks[i].len);
++        }
++        h.final(inner);
++    }
++    for (size_t i = 0; i < 64; ++i) pad[i] = static_cast<uint8_t>(k[i] ^ 0x5cu);
++    {
++        aks_crypto::Sha256 h;
++        h.update(pad, 64);
++        h.update(inner, kSha256Bytes);
++        h.final(out);
++    }
++    aks_crypto::wipeMemory(k, sizeof k);
++    aks_crypto::wipeMemory(pad, sizeof pad);
++    aks_crypto::wipeMemory(inner, sizeof inner);
++}
++
++inline IOReturn readInput(IOExternalMethodArguments *args, uint8_t *buf, size_t cap, size_t &outLen) {
++    if (args->structureInputDescriptor) {
++        const size_t n = args->structureInputDescriptor->getLength();
++        if (!n || n > cap) return kIOReturnBadArgument;
++        const IOReturn rc = args->structureInputDescriptor->prepare();
++        if (rc != kIOReturnSuccess) return rc;
++        const size_t got = args->structureInputDescriptor->readBytes(0, buf, n);
++        args->structureInputDescriptor->complete();
++        if (got != n) return kIOReturnVMError;
++        outLen = n;
++        return kIOReturnSuccess;
++    }
++    const size_t n = args->structureInputSize;
++    if (!args->structureInput || !n || n > cap) return kIOReturnBadArgument;
++    memcpy(buf, args->structureInput, n);
++    outLen = n;
++    return kIOReturnSuccess;
++}
++
++inline IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
++    if (args->structureOutputDescriptor) {
++        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
++        if (n) {
++            const IOReturn rc = args->structureOutputDescriptor->prepare();
++            if (rc != kIOReturnSuccess) return rc;
++            const size_t written = args->structureOutputDescriptor->writeBytes(0, data, n);
++            args->structureOutputDescriptor->complete();
++            if (written != n) return kIOReturnVMError;
++        }
++        args->structureOutputDescriptorSize = static_cast<uint32_t>(n);
++        return kIOReturnSuccess;
++    }
++    if (n && (!args->structureOutput || n > args->structureOutputSize)) return kIOReturnNoSpace;
++    if (n) memcpy(args->structureOutput, data, n);
++    args->structureOutputSize = static_cast<uint32_t>(n);
++    return kIOReturnSuccess;
++}
++
++struct DerWriter {
++    uint8_t *p;
++    size_t cap, n = 0;
++    bool ok = true;
++    void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
++    void putBytes(const uint8_t *s, size_t l) { for (size_t i = 0; i < l; ++i) put(s[i]); }
++    static size_t lenWidth(size_t l) { return l < 0x80 ? 1 : l < 0x100 ? 2 : 3; }
++    void len(size_t l) {
++        if (l < 0x80) {
++            put(static_cast<uint8_t>(l));
++        } else if (l < 0x100) {
++            put(0x81);
++            put(static_cast<uint8_t>(l));
++        } else if (l < 0x10000) {
++            put(0x82);
++            put(static_cast<uint8_t>(l >> 8));
++            put(static_cast<uint8_t>(l));
++        } else {
++            ok = false;
++        }
++    }
++};
++
++inline size_t derIntegerContent(int64_t v, uint8_t out[9]) {
++    const uint64_t u = static_cast<uint64_t>(v);
++    uint8_t raw[8];
++    for (int i = 0; i < 8; ++i) raw[i] = static_cast<uint8_t>(u >> (56 - 8 * i));
++    size_t start = 0;
++    if (v >= 0) {
++        while (start < 7 && raw[start] == 0) ++start;
++        size_t n = 0;
++        if (raw[start] & 0x80) out[n++] = 0;
++        while (start < 8) out[n++] = raw[start++];
++        return n;
++    }
++    while (start < 7 && raw[start] == 0xff && (raw[start + 1] & 0x80)) ++start;
++    size_t n = 0;
++    while (start < 8) out[n++] = raw[start++];
++    return n;
++}
++
++struct DerEntry {
++    const char *key;
++    int64_t value = 0;
++    const uint8_t *bytes = nullptr;
++    size_t len = 0;
++};
++
++template <size_t N>
++inline size_t encodeDerDict(const DerEntry (&entries)[N], uint8_t *out, size_t capacity) {
++    size_t total = 0;
++    for (const DerEntry &e : entries) {
++        uint8_t c[9];
++        const size_t kl = strlen(e.key);
++        const size_t vl = e.bytes ? e.len : derIntegerContent(e.value, c);
++        const size_t body = (1 + DerWriter::lenWidth(kl) + kl) + (1 + DerWriter::lenWidth(vl) + vl);
++        total += 1 + DerWriter::lenWidth(body) + body;
++    }
++    DerWriter w{out, capacity};
++    w.put(0x31);
++    w.len(total);
++    for (const DerEntry &e : entries) {
++        uint8_t c[9];
++        const size_t kl = strlen(e.key);
++        const size_t vl = e.bytes ? e.len : derIntegerContent(e.value, c);
++        const size_t body = (1 + DerWriter::lenWidth(kl) + kl) + (1 + DerWriter::lenWidth(vl) + vl);
++        w.put(0x30);
++        w.len(body);
++        w.put(0x0c);
++        w.len(kl);
++        w.putBytes(reinterpret_cast<const uint8_t *>(e.key), kl);
++        w.put(e.bytes ? 0x04 : 0x02);
++        w.len(vl);
++        w.putBytes(e.bytes ? e.bytes : c, vl);
++    }
++    return w.ok ? w.n : 0;
++}
++
++inline bool derHeader(const uint8_t *p, size_t end, size_t &at, uint8_t &tag, size_t &len) {
++    if (end - at < 2) return false;
++    tag = p[at++];
++    const uint8_t first = p[at++];
++    if (first < 0x80) {
++        len = first;
++    } else if (first == 0x81 && end - at >= 1) {
++        len = p[at++];
++        if (len < 0x80) return false;
++    } else if (first == 0x82 && end - at >= 2) {
++        len = (static_cast<size_t>(p[at]) << 8) | p[at + 1];
++        at += 2;
++        if (len < 0x100) return false;
++    } else {
++        return false;
++    }
++    return len <= end - at;
++}
++
++struct DerSlice {
++    const uint8_t *data = nullptr;
++    size_t len = 0;
++};
++
++inline bool parseDerOctetSeq(const uint8_t *p, size_t n, DerSlice *items, size_t count) {
++    size_t at = 0, seqLen = 0;
++    uint8_t tag = 0;
++    if (!p || !derHeader(p, n, at, tag, seqLen) || tag != 0x30 || at + seqLen != n) return false;
++    for (size_t i = 0; i < count; ++i) {
++        size_t len = 0;
++        if (!derHeader(p, n, at, tag, len) || tag != 0x04) return false;
++        items[i] = DerSlice{p + at, len};
++        at += len;
++    }
++    return at == n;
++}
++
++inline bool validFvParams(const DerSlice &params) {
++    return params.len <= kFvParamsBytes;
++}
++
++inline size_t encodeDerOctetSeq1(const uint8_t *item, size_t itemLen, uint8_t *out, size_t cap) {
++    const size_t inner = 1 + DerWriter::lenWidth(itemLen) + itemLen;
++    DerWriter w{out, cap};
++    w.put(0x30);
++    w.len(inner);
++    w.put(0x04);
++    w.len(itemLen);
++    w.putBytes(item, itemLen);
++    return w.ok ? w.n : 0;
++}
++
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++struct __attribute__((packed)) AcmCommandContextV3 {
++    int32_t callerPid;
++    uint64_t task;
++    uint8_t cmdId;
++    uint8_t reserved[19];
++};
++static_assert(sizeof(AcmCommandContextV3) == 32, "AcmCommandContextV3 size");
++
++inline uint8_t *acmCredentialFrame(uint8_t *cmd, const uint8_t handle[kAcmHandleBytes],
++                                   uint32_t type, uint32_t dataBytes) {
++    aks_crypto::storeLe32(cmd, kAcmMagicDrcs);
++    cmd[4] = kAcmCmdAddCredential;
++    cmd[7] = kAcmProtoVersion;
++    memcpy(cmd + 8, handle, kAcmHandleBytes);
++    aks_crypto::storeLe32(cmd + 24, type);
++    aks_crypto::storeLe32(cmd + 28, kAcmCredVersion);
++    aks_crypto::storeLe32(cmd + 36, kAcmCredDefaultTag);
++    aks_crypto::storeLe32(cmd + 52, dataBytes);
++    aks_crypto::storeLe32(cmd + 56 + dataBytes, kAcmScopeContext);
++    return cmd + 56;
++}
++
++inline IOReturn acmSendAddCredential(IOService *acm, uint8_t *cmd, size_t cmdLen) {
++    IOMemoryDescriptor *inDesc = IOMemoryDescriptor::withAddress(cmd, cmdLen, kIODirectionOut);
++    if (!inDesc) return kIOReturnNoMemory;
++    uint32_t outLen = 0;
++    AcmCommandContextV3 ctx{};
++    ctx.callerPid = kAcmPrivilegedKernelPid;
++    ctx.task = 0;
++    ctx.cmdId = kAcmCmdAddCredential;
++    const IOReturn rc = acm->callPlatformFunction("performCommandV3", true, inDesc, nullptr, &outLen, &ctx);
++    inDesc->release();
++    return rc == kIOReturnSuccess ? kIOReturnSuccess : kAksError;
++}
++
++static __attribute__((noinline)) IOReturn acmAddVerifiedCredentials(
++    const uint8_t handle[kAcmHandleBytes], const uint8_t userUuid[kFvUuidBytes],
++    const uint8_t tokenUuid[kFvUuidBytes], const uint8_t *volumeUuid, size_t volumeUuidLen) {
++    OSDictionary *matching = IOService::serviceMatching("AppleCredentialManager");
++    if (!matching) return kIOReturnNoMemory;
++    OSIterator *it = IOService::getMatchingServices(matching);
++    matching->release();
++    if (!it) return kAksError;
++    IOService *acm = OSDynamicCast(IOService, it->getNextObject());
++    if (acm) acm->retain();
++    it->release();
++    if (!acm) return kAksError;
++
++    uint8_t cmd[kAcmCredFrameBytes + kAcmFvDataBytes]{};
++    uint8_t *data = acmCredentialFrame(cmd, handle, kAcmCredTypePassphrase, kAcmPasscodeDataBytes);
++    aks_crypto::storeLe32(data, kAcmPasscodeFlagValidated);
++    memcpy(data + kAcmPasscodeUuidOff, userUuid, kFvUuidBytes);
++    IOReturn rc = acmSendAddCredential(acm, cmd, kAcmCredFrameBytes + kAcmPasscodeDataBytes);
++
++    if (rc == kIOReturnSuccess) {
++        aks_crypto::wipeMemory(cmd, sizeof cmd);
++        data = acmCredentialFrame(cmd, handle, kAcmCredTypeFileVault, kAcmFvDataBytes);
++        aks_crypto::storeLe32(data, kAcmFvFlags);
++        memcpy(data + kAcmFvUserUuidOff, userUuid, kFvUuidBytes);
++        memcpy(data + kAcmFvTokenUuidOff, tokenUuid, kFvUuidBytes);
++        if (volumeUuid && volumeUuidLen) {
++            memcpy(data + kAcmFvKekGroupUuidOff, volumeUuid,
++                   volumeUuidLen < kFvUuidBytes ? volumeUuidLen : kFvUuidBytes);
++        }
++        rc = acmSendAddCredential(acm, cmd, kAcmCredFrameBytes + kAcmFvDataBytes);
++    }
++
++    acm->release();
++    aks_crypto::wipeMemory(cmd, sizeof cmd);
++    return rc;
++}
++#else
++inline IOReturn acmAddVerifiedCredentials(
++    const uint8_t handle[kAcmHandleBytes], const uint8_t userUuid[kFvUuidBytes],
++    const uint8_t tokenUuid[kFvUuidBytes], const uint8_t *volumeUuid, size_t volumeUuidLen) {
++    return native_aks_test_acm_add_cred(handle, userUuid, tokenUuid, volumeUuid, volumeUuidLen);
++}
++#endif
++
++inline void fvXorKey(const uint8_t key[kSha256Bytes], const uint8_t salt[kFvSaltBytes],
++                     const uint8_t in[kFvKeyBytes], uint8_t out[kFvKeyBytes]) {
++    static const uint8_t kDomain[] = "FV-XOR";
++    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {salt, kFvSaltBytes}};
++    uint8_t mask[kSha256Bytes];
++    hmacSha256Spans(key, kSha256Bytes, chunks, 2, mask);
++    for (size_t i = 0; i < kFvKeyBytes; ++i) out[i] = static_cast<uint8_t>(in[i] ^ mask[i]);
++    aks_crypto::wipeMemory(mask, sizeof mask);
++}
++
++inline void fvDeviceMac(const uint8_t devKey[kSha256Bytes], const uint8_t blob[kFvDevTagOff],
++                        uint8_t tagOut[kFvMacBytes]) {
++    static const uint8_t kDomain[] = "FV-DMAC";
++    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {blob, kFvDevTagOff}};
++    uint8_t digest[kSha256Bytes];
++    hmacSha256Spans(devKey, kSha256Bytes, chunks, 2, digest);
++    memcpy(tagOut, digest, kFvMacBytes);
++    aks_crypto::wipeMemory(digest, sizeof digest);
++}
++
++inline bool fvDerivePasswordKey(const uint8_t devKey[kSha256Bytes], const uint8_t uuid[kFvUuidBytes],
++                                const uint8_t salt[kFvSaltBytes], const uint8_t *passcode, size_t pwLen,
++                                uint8_t outKey[kSha256Bytes]) {
++    static const uint8_t kDomain[] = "FV-SALT";
++    const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {uuid, kFvUuidBytes}, {salt, kFvSaltBytes}};
++    uint8_t salted[kSha256Bytes];
++    hmacSha256Spans(devKey, kSha256Bytes, chunks, 3, salted);
++    const bool ok = pbkdf2Sha512(passcode, pwLen, salted, sizeof salted, kFvPbkdf2Iterations, outKey, kSha256Bytes);
++    aks_crypto::wipeMemory(salted, sizeof salted);
++    return ok;
++}
++
++inline void fvDeriveTokenKey(const uint8_t devKey[kSha256Bytes], const uint8_t *kek,
++                             const uint8_t uuid[kFvUuidBytes], const uint8_t kid[kFvUuidBytes],
++                             uint8_t outKey[kSha256Bytes]) {
++    if (kek) {
++        static const uint8_t kDomain[] = "FV-BIND";
++        const ByteSpan chunks[] = {
++            {kDomain, sizeof(kDomain) - 1}, {kek, kFvKeyBytes}, {uuid, kFvUuidBytes}, {kid, kFvUuidBytes}};
++        hmacSha256Spans(devKey, kSha256Bytes, chunks, 4, outKey);
++    } else {
++        static const uint8_t kDomain[] = "FV-UNBD";
++        const ByteSpan chunks[] = {{kDomain, sizeof(kDomain) - 1}, {uuid, kFvUuidBytes}, {kid, kFvUuidBytes}};
++        hmacSha256Spans(devKey, kSha256Bytes, chunks, 3, outKey);
++    }
++}
++
++inline void fvInnerMac(const uint8_t key[kSha256Bytes], const char *domain,
++                       const uint8_t blob[kFvInnerTagOff], uint8_t tagOut[kFvMacBytes]) {
++    const ByteSpan chunks[] = {{reinterpret_cast<const uint8_t *>(domain), strlen(domain)}, {blob, kFvInnerTagOff}};
++    uint8_t digest[kSha256Bytes];
++    hmacSha256Spans(key, kSha256Bytes, chunks, 2, digest);
++    memcpy(tagOut, digest, kFvMacBytes);
++    aks_crypto::wipeMemory(digest, sizeof digest);
++}
++
++inline bool fvValidateBlob(const uint8_t devKey[kSha256Bytes], const uint8_t *blob, size_t len, uint32_t expectedType) {
++    if (!blob || len != kFvBlobBytes) return false;
++    const uint32_t type = aks_crypto::loadLe32(blob + 4);
++    const uint32_t flags = aks_crypto::loadLe32(blob + 8);
++    const uint32_t version = aks_crypto::loadLe32(blob + 12);
++    if (version != kFvBlobVersion || (expectedType && type != expectedType)) return false;
++    if (type == kFvTypeVerifier) {
++        if (memcmp(blob, "EFV1", 4) != 0 || flags != 0) return false;
++    } else if (type == kFvTypeAccessToken) {
++        if (memcmp(blob, "EFT1", 4) != 0 || (flags != 0 && flags != kFvFlagUnbound)) return false;
++    } else {
++        return false;
++    }
++    uint8_t expected[kFvMacBytes];
++    fvDeviceMac(devKey, blob, expected);
++    const bool ok = aks_crypto::ctEqual(expected, blob + kFvDevTagOff, kFvMacBytes);
++    aks_crypto::wipeMemory(expected, sizeof expected);
++    return ok;
++}
++
++inline bool fvEncodeVerifier(const uint8_t devKey[kSha256Bytes], const uint8_t uuid[kFvUuidBytes],
++                             const uint8_t kid[kFvUuidBytes], const uint8_t *passcode, size_t pwLen,
++                             const uint8_t kek[kFvKeyBytes], uint8_t out[kFvBlobBytes]) {
++    memcpy(out, "EFV1", 4);
++    aks_crypto::storeLe32(out + 4, kFvTypeVerifier);
++    aks_crypto::storeLe32(out + 8, 0);
++    aks_crypto::storeLe32(out + 12, kFvBlobVersion);
++    memcpy(out + kFvIdOff, uuid, kFvUuidBytes);
++    memcpy(out + kFvKidOff, kid, kFvUuidBytes);
++    if (!randomBytes(out + kFvSaltOff, kFvSaltBytes)) return false;
++    uint8_t pwKey[kSha256Bytes];
++    if (!fvDerivePasswordKey(devKey, uuid, out + kFvSaltOff, passcode, pwLen, pwKey)) {
++        aks_crypto::wipeMemory(pwKey, sizeof pwKey);
++        return false;
++    }
++    fvXorKey(pwKey, out + kFvSaltOff, kek, out + kFvWrappedOff);
++    fvInnerMac(pwKey, "FV-VTAG", out, out + kFvInnerTagOff);
++    aks_crypto::wipeMemory(pwKey, sizeof pwKey);
++    fvDeviceMac(devKey, out, out + kFvDevTagOff);
++    return true;
++}
++
++inline IOReturn fvUnwrapVerifier(const uint8_t devKey[kSha256Bytes], const uint8_t *blob, size_t len,
++                                 const uint8_t *passcode, size_t pwLen, uint8_t kekOut[kFvKeyBytes]) {
++    if (!fvValidateBlob(devKey, blob, len, kFvTypeVerifier)) return kAksError;
++    uint8_t pwKey[kSha256Bytes], tag[kFvMacBytes];
++    if (!fvDerivePasswordKey(devKey, blob + kFvIdOff, blob + kFvSaltOff, passcode, pwLen, pwKey)) {
++        aks_crypto::wipeMemory(pwKey, sizeof pwKey);
++        return kIOReturnNoMemory;
++    }
++    fvInnerMac(pwKey, "FV-VTAG", blob, tag);
++    const bool ok = aks_crypto::ctEqual(tag, blob + kFvInnerTagOff, kFvMacBytes);
++    if (ok) fvXorKey(pwKey, blob + kFvSaltOff, blob + kFvWrappedOff, kekOut);
++    aks_crypto::wipeMemory(pwKey, sizeof pwKey);
++    aks_crypto::wipeMemory(tag, sizeof tag);
++    return ok ? kIOReturnSuccess : kAksAuthError;
++}
++
++inline bool fvEncodeAccessToken(const uint8_t devKey[kSha256Bytes], const uint8_t uuid[kFvUuidBytes],
++                                const uint8_t kid[kFvUuidBytes], const uint8_t *kek,
++                                const uint8_t vek[kFvKeyBytes], uint8_t out[kFvBlobBytes]) {
++    memcpy(out, "EFT1", 4);
++    aks_crypto::storeLe32(out + 4, kFvTypeAccessToken);
++    aks_crypto::storeLe32(out + 8, kek ? 0 : kFvFlagUnbound);
++    aks_crypto::storeLe32(out + 12, kFvBlobVersion);
++    memcpy(out + kFvIdOff, uuid, kFvUuidBytes);
++    memcpy(out + kFvKidOff, kid, kFvUuidBytes);
++    if (!randomBytes(out + kFvSaltOff, kFvSaltBytes)) return false;
++    uint8_t bindKey[kSha256Bytes];
++    fvDeriveTokenKey(devKey, kek, uuid, kid, bindKey);
++    fvXorKey(bindKey, out + kFvSaltOff, vek, out + kFvWrappedOff);
++    fvInnerMac(bindKey, kek ? "FV-BTAG" : "FV-UTAG", out, out + kFvInnerTagOff);
++    aks_crypto::wipeMemory(bindKey, sizeof bindKey);
++    fvDeviceMac(devKey, out, out + kFvDevTagOff);
++    return true;
++}
++
++inline IOReturn fvUnwrapAccessToken(const uint8_t devKey[kSha256Bytes], const uint8_t *blob, size_t len,
++                                    const uint8_t *kek, uint8_t *vekOut) {
++    if (!fvValidateBlob(devKey, blob, len, kFvTypeAccessToken)) return kAksError;
++    const uint32_t wantFlags = kek ? 0 : kFvFlagUnbound;
++    const IOReturn mismatchErr = kek ? kAksAuthError : kAksError;
++    if (aks_crypto::loadLe32(blob + 8) != wantFlags) return mismatchErr;
++    uint8_t tokKey[kSha256Bytes], tag[kFvMacBytes];
++    fvDeriveTokenKey(devKey, kek, blob + kFvIdOff, blob + kFvKidOff, tokKey);
++    fvInnerMac(tokKey, kek ? "FV-BTAG" : "FV-UTAG", blob, tag);
++    const bool ok = aks_crypto::ctEqual(tag, blob + kFvInnerTagOff, kFvMacBytes);
++    if (ok && vekOut) fvXorKey(tokKey, blob + kFvSaltOff, blob + kFvWrappedOff, vekOut);
++    aks_crypto::wipeMemory(tokKey, sizeof tokKey);
++    aks_crypto::wipeMemory(tag, sizeof tag);
++    return ok ? kIOReturnSuccess : mismatchErr;
++}
++
++inline IOReturn fvBindAccessToken(const uint8_t devKey[kSha256Bytes], const uint8_t *unboundBlob, size_t len,
++                                  const uint8_t kek[kFvKeyBytes], uint8_t boundOut[kFvBlobBytes]) {
++    uint8_t vek[kFvKeyBytes];
++    IOReturn rc = fvUnwrapAccessToken(devKey, unboundBlob, len, nullptr, vek);
++    if (rc == kIOReturnSuccess &&
++        !fvEncodeAccessToken(devKey, unboundBlob + kFvIdOff, unboundBlob + kFvKidOff, kek, vek, boundOut)) {
++        rc = kAksError;
++    }
++    aks_crypto::wipeMemory(vek, sizeof vek);
++    return rc;
++}
++
++inline size_t encodeFvBlobState(const uint8_t blob[kFvBlobBytes], uint8_t *out, size_t cap) {
++    const uint32_t type = aks_crypto::loadLe32(blob + 4);
++    const uint32_t flags = aks_crypto::loadLe32(blob + 8) | (type == kFvTypeVerifier ? kFvStateOwner : 0u);
++    const DerEntry entries[] = {
++        {"kt", static_cast<int64_t>(type)},
++        {"kid", 0, blob + kFvKidOff, kFvUuidBytes},
++        {"id", 0, blob + kFvIdOff, kFvUuidBytes},
++        {"f", static_cast<int64_t>(flags)},
++        {"kv", static_cast<int64_t>(aks_crypto::loadLe32(blob + 12))},
++        {"sr", 0, blob + kFvSaltOff, kFvSrBytes},
++        {"sfa", 0}, {"sfao", 0}, {"mua", 0}, {"sb", 0}, {"sbo", 0}, {"vgsg", 0},
++    };
++    return encodeDerDict(entries, out, cap);
++}
++
++struct FvDerBuf {
++    uint8_t *data = nullptr;
++    size_t len = 0;
++
++    FvDerBuf() = default;
++    FvDerBuf(const FvDerBuf &) = delete;
++    FvDerBuf &operator=(const FvDerBuf &) = delete;
++    ~FvDerBuf() { reset(); }
++
++    void reset() {
++        if (data) {
++            freeScratch(data, len);
++            data = nullptr;
++            len = 0;
++        }
++    }
++
++    IOReturn alloc(size_t n) {
++        if (!n || n > kFvDerCopyLimit) return kIOReturnBadArgument;
++        reset();
++        data = static_cast<uint8_t *>(allocScratch(n));
++        if (!data) return kIOReturnNoMemory;
++        len = n;
++        return kIOReturnSuccess;
++    }
++
++    IOReturn copyinFrom(uint64_t addr, uint64_t ulen) {
++        if (!addr || !ulen || ulen > kFvDerCopyLimit) return kIOReturnBadArgument;
++        const IOReturn arc = alloc(static_cast<size_t>(ulen));
++        if (arc != kIOReturnSuccess) return arc;
++        if (native_aks_keybag_copyin(addr, data, len) != 0) return kIOReturnBadArgument;
++        return kIOReturnSuccess;
++    }
++
++    IOReturn readFromArgs(IOExternalMethodArguments *args, size_t maxBytes = kFvDerCopyLimit) {
++        const size_t n = args->structureInputDescriptor ? args->structureInputDescriptor->getLength()
++                                                        : args->structureInputSize;
++        if (!n || n > maxBytes) return kIOReturnBadArgument;
++        const IOReturn arc = alloc(n);
++        if (arc != kIOReturnSuccess) return arc;
++        size_t got = 0;
++        const IOReturn rc = readInput(args, data, len, got);
++        if (rc != kIOReturnSuccess || got != len) return rc != kIOReturnSuccess ? rc : kIOReturnBadArgument;
++        return kIOReturnSuccess;
++    }
++};
++
++inline IOReturn writeFvBlobOut(IOExternalMethodArguments *args, const uint8_t blob[kFvBlobBytes]) {
++    uint8_t der[kFvBlobBytes + 16];
++    const size_t n = encodeDerOctetSeq1(blob, kFvBlobBytes, der, sizeof der);
++    const IOReturn rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;
++    aks_crypto::wipeMemory(der, sizeof der);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvGetSize(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 1 || !args->scalarOutput) {
++        return kIOReturnBadArgument;
++    }
++    uint8_t inBuf[64];
++    size_t inLen = 0;
++    const IOReturn rc = readInput(args, inBuf, sizeof inBuf, inLen);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[1];
++    if (!parseDerOctetSeq(inBuf, inLen, items, 1) || !validFvParams(items[0])) return kIOReturnBadArgument;
++    const uint64_t type = args->scalarInput[0];
++    if (type != kFvTypeAccessToken && type != kFvTypeVerifier) return kIOReturnBadArgument;
++    args->scalarOutput[0] = kFvBlobBytes;
++    return kIOReturnSuccess;
++}
++
++static __attribute__((noinline)) IOReturn fvNewKek(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0 ||
++        (args->scalarInput[0] >> 32) != 0) {
++        return kIOReturnBadArgument;
++    }
++    FvDerBuf der;
++    IOReturn rc = der.copyinFrom(args->scalarInput[1], args->scalarInput[2]);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[3];
++    uint8_t dev[kSha256Bytes], kek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
++    if (!parseDerOctetSeq(der.data, der.len, items, 3) || !validFvParams(items[0]) ||
++        items[1].len > kMaxSecretBytes || items[2].len != kFvUuidBytes) {
++        rc = kIOReturnBadArgument;
++    } else if (!fvDeviceKey(dev) || !randomBytes(kek, sizeof kek) || !randomBytes(kid, sizeof kid)) {
++        rc = kAksError;
++    } else if (!fvEncodeVerifier(dev, items[2].data, kid, items[1].data, items[1].len, kek, blob)) {
++        rc = kIOReturnNoMemory;
++    } else {
++        rc = writeFvBlobOut(args, blob);
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(kek, sizeof kek);
++    aks_crypto::wipeMemory(kid, sizeof kid);
++    aks_crypto::wipeMemory(blob, sizeof blob);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvNewVek(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0) {
++        return kIOReturnBadArgument;
++    }
++    FvDerBuf der;
++    IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[4];
++    uint8_t dev[kSha256Bytes], kek[kFvKeyBytes], vek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
++    if (!parseDerOctetSeq(der.data, der.len, items, 4) || !validFvParams(items[0]) ||
++        items[1].len > kMaxSecretBytes || items[3].len != kFvUuidBytes ||
++        (items[2].len == 0 && items[1].len != 0)) {
++        rc = kIOReturnBadArgument;
++    } else if (!fvDeviceKey(dev)) {
++        rc = kAksError;
++    } else {
++        const uint8_t *bindKek = nullptr;
++        rc = kIOReturnSuccess;
++        if (items[2].len != 0) {
++            rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
++            bindKek = kek;
++        }
++        if (rc == kIOReturnSuccess) {
++            if (!randomBytes(vek, sizeof vek) || !randomBytes(kid, sizeof kid) ||
++                !fvEncodeAccessToken(dev, items[3].data, kid, bindKek, vek, blob)) {
++                rc = kAksError;
++            } else {
++                rc = writeFvBlobOut(args, blob);
++            }
++        }
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(kek, sizeof kek);
++    aks_crypto::wipeMemory(vek, sizeof vek);
++    aks_crypto::wipeMemory(kid, sizeof kid);
++    aks_crypto::wipeMemory(blob, sizeof blob);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvRewrap(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0) {
++        return kIOReturnBadArgument;
++    }
++    FvDerBuf der;
++    IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[5];
++    uint8_t dev[kSha256Bytes], kek[kFvKeyBytes], kid[kFvUuidBytes], blob[kFvBlobBytes];
++    if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0]) ||
++        items[1].len > kMaxSecretBytes || items[3].len != kFvUuidBytes || items[4].len > kMaxSecretBytes) {
++        rc = kIOReturnBadArgument;
++    } else if (!fvDeviceKey(dev)) {
++        rc = kAksError;
++    } else {
++        rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
++        if (rc == kIOReturnSuccess) {
++            if (!randomBytes(kid, sizeof kid)) {
++                rc = kAksError;
++            } else if (!fvEncodeVerifier(dev, items[3].data, kid, items[4].data, items[4].len, kek, blob)) {
++                rc = kIOReturnNoMemory;
++            } else {
++                rc = writeFvBlobOut(args, blob);
++                if (rc == kIOReturnSuccess) {
++                    native_aks_sync_passcode_from_securetoken(
++                        items[1].data, items[1].len, items[4].data, items[4].len);
++                }
++            }
++        }
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(kek, sizeof kek);
++    aks_crypto::wipeMemory(kid, sizeof kid);
++    aks_crypto::wipeMemory(blob, sizeof blob);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvVerify(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0 ||
++        (args->scalarInput[2] >> 32) != 0) {
++        return kIOReturnBadArgument;
++    }
++    if ((args->scalarInput[2] & kFvVerifyOptConsoleDomain) != 0 && !(caps & kCapDomainSelect)) {
++        return kIOReturnNotPermitted;
++    }
++    FvDerBuf der;
++    IOReturn rc = der.copyinFrom(args->scalarInput[0], args->scalarInput[1]);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[5];
++    uint8_t dev[kSha256Bytes], kek[kFvKeyBytes];
++    static const uint8_t kEmptySeq[2] = {0x30, 0x00};
++    const size_t outCap = args->structureOutputDescriptor
++                              ? args->structureOutputDescriptor->getLength()
++                              : (args->structureOutput ? args->structureOutputSize : 0);
++    if (!parseDerOctetSeq(der.data, der.len, items, 5) || !validFvParams(items[0]) ||
++        items[1].len > kMaxSecretBytes || (items[4].len != 0 && items[4].len != kAcmHandleBytes)) {
++        rc = kIOReturnBadArgument;
++    } else if (outCap < sizeof(kEmptySeq)) {
++        rc = kIOReturnNoSpace;
++    } else if (!fvDeviceKey(dev)) {
++        rc = kAksError;
++    } else {
++        rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
++        if (rc == kIOReturnSuccess) {
++            rc = fvUnwrapAccessToken(dev, items[3].data, items[3].len, kek, nullptr);
++        }
++        if (rc == kIOReturnSuccess && items[4].len == kAcmHandleBytes) {
++            rc = acmAddVerifiedCredentials(items[4].data, items[2].data + kFvIdOff,
++                                           items[3].data + kFvIdOff, items[0].data, items[0].len);
++        }
++        if (rc == kIOReturnSuccess) {
++            rc = writeOutput(args, kEmptySeq, sizeof kEmptySeq);
++        }
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(kek, sizeof kek);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvSetProtection(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 4 || !args->scalarInput || args->scalarOutputCount != 0 ||
++        (args->scalarInput[0] >> 32) != 0 || (args->scalarInput[1] >> 32) != 0) {
++        return kIOReturnBadArgument;
++    }
++    const uint64_t op = args->scalarInput[0];
++    const uint64_t flags = args->scalarInput[1];
++
++    if (op == kFvOpDeleteVerifier) return kIOReturnSuccess;
++    if (op == kFvOpGrantOwnership || op == kFvOpOwnersExist) return kOwnershipUnsupported;
++    if (op == kFvOpLockVolumeBag) return native_aks_lock_volume_bag_from_securetoken();
++    if (op == kFvOpSidpStatus) {
++        static const uint8_t kSidpDer[9] = {0x30, 0x07, 0x04, 0x05, 0x30, 0x03, 0x04, 0x01, 0x00};
++        if ((args->structureOutput && args->structureOutputSize >= sizeof kSidpDer) ||
++            args->structureOutputDescriptor) {
++            return writeOutput(args, kSidpDer, sizeof kSidpDer);
++        }
++        return kIOReturnSuccess;
++    }
++    if (op != kFvOpBindAccessToken) return kIOReturnNotPermitted;
++
++    FvDerBuf der;
++    IOReturn rc = der.copyinFrom(args->scalarInput[2], args->scalarInput[3]);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[4];
++    uint8_t dev[kSha256Bytes], kek[kFvKeyBytes], bound[kFvBlobBytes];
++    if (!parseDerOctetSeq(der.data, der.len, items, 4) || !validFvParams(items[0]) ||
++        flags != 0 || items[1].len > kMaxSecretBytes) {
++        rc = kIOReturnBadArgument;
++    } else if (!fvDeviceKey(dev)) {
++        rc = kAksError;
++    } else {
++        rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
++        if (rc == kIOReturnSuccess) {
++            rc = fvBindAccessToken(dev, items[3].data, items[3].len, kek, bound);
++        }
++        if (rc == kIOReturnSuccess) {
++            rc = writeFvBlobOut(args, bound);
++        }
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(kek, sizeof kek);
++    aks_crypto::wipeMemory(bound, sizeof bound);
++    return rc;
++}
++
++static __attribute__((noinline)) IOReturn fvGetBlobState(IOExternalMethodArguments *args, uint32_t caps) {
++    if (!(caps & kCapFileVault)) return kIOReturnNotPermitted;
++    if (args->scalarInputCount != 0 || args->scalarOutputCount != 0) return kIOReturnBadArgument;
++    FvDerBuf inDer;
++    IOReturn rc = inDer.readFromArgs(args);
++    if (rc != kIOReturnSuccess) return rc;
++    DerSlice items[2];
++    uint8_t dev[kSha256Bytes], outDer[256];
++    if (!parseDerOctetSeq(inDer.data, inDer.len, items, 2) || !validFvParams(items[0])) {
++        rc = kIOReturnBadArgument;
++    } else if (!fvDeviceKey(dev) || !fvValidateBlob(dev, items[1].data, items[1].len, 0)) {
++        rc = kAksError;
++    } else {
++        const size_t n = encodeFvBlobState(items[1].data, outDer, sizeof outDer);
++        rc = n ? writeOutput(args, outDer, n) : kIOReturnNoSpace;
++    }
++    aks_crypto::wipeMemory(dev, sizeof dev);
++    aks_crypto::wipeMemory(outDer, sizeof outDer);
++    return rc;
++}
++
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++inline bool hasEntitlement(task_t task, const char *name) {
++    OSObject *value = task ? IOUserClient::copyClientEntitlement(task, name) : nullptr;
++    const bool ok = value == kOSBooleanTrue;
++    if (value) value->release();
++    return ok;
++}
++#endif
++
++}  // namespace detail
++
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++inline uint32_t capabilities(task_t task, void *security) {
++    if (!detail::hasEntitlement(task, "com.apple.keystore.filevault")) return 0u;
++    const bool root = IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
++    return kCapFileVault | (root && detail::hasEntitlement(task, "com.apple.keystore.domain.select") ? kCapDomainSelect : 0u);
++}
++#endif
++
++static __attribute__((noinline)) IOReturn call(uint32_t selector, IOExternalMethodArguments *args, uint32_t caps) {
++    switch (selector) {
++    case kSelFvNewVek: return detail::fvNewVek(args, caps);
++    case kSelFvVerify: return detail::fvVerify(args, caps);
++    case kSelFvNewKek: return detail::fvNewKek(args, caps);
++    case kSelFvRewrap: return detail::fvRewrap(args, caps);
++    case kSelFvGetSize: return detail::fvGetSize(args, caps);
++    case kSelFvSetProtection: return detail::fvSetProtection(args, caps);
++    case kSelFvGetBlobState: return detail::fvGetBlobState(args, caps);
++    default: return detail::kAksError;
++    }
++}
++
++}  // namespace unixnu::aks_securetoken

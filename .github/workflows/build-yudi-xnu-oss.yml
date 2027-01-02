@@ -309,6 +309,15 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          AKS_SHA="25b0619fcd700be9e3d0289c7a6b7404a6f69df5"
+          if [ -e drivers/AppleKeyStoreState/.git ]; then
+            git -C drivers/AppleKeyStoreState reset --hard HEAD >/dev/null 2>&1 || true
+            git -C drivers/AppleKeyStoreState clean -fdx >/dev/null 2>&1 || true
+            if ! git -C drivers/AppleKeyStoreState cat-file -e "${AKS_SHA}^{commit}" 2>/dev/null; then
+              git -C drivers/AppleKeyStoreState fetch --depth=1 origin "$AKS_SHA" || git -C drivers/AppleKeyStoreState fetch origin main
+            fi
+            git -C drivers/AppleKeyStoreState checkout --force "$AKS_SHA"
+          fi
           python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
           ./unixnu defconfig "$YUDI_DEFCONFIG" -D ../yudi-device --os macos-27
 
