@@ -32,10 +32,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves cpio kmod zstd zlib1g-dev \
-            build-essential clang lld ninja-build device-tree-compiler \
+            build-essential clang lld llvm ninja-build device-tree-compiler \
             python3 python3-cryptography python3-pip \
             busybox-static dosfstools mtools wpasupplicant openssl \
             util-linux udev liblzfse1 linux-firmware wireless-regdb curl unzip xz-utils
+          for tool in clang ld.lld llvm-objcopy dtc ninja mformat mcopy zstd cpio depmod modprobe gh; do
+            command -v "$tool" >/dev/null || { echo "ERROR: missing required build tool: $tool" >&2; exit 1; }
+          done
 
       - name: Restore cached ARM64 yudi installer kernel (if installer/kernel unchanged)
         id: kernel-cache

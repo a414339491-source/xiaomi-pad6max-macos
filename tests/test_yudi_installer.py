@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -572,6 +574,48 @@ exec "{modprobe_ok}" -C "$CFG" -d "$ROOT" -S "$KREL" --show-depends "$MOD"
 
         by_name = {s["name"]: s["run"] for s in steps}
 
+        tools_run = by_name["Install native ARM64 kernel, UI, and initramfs build tools"]
+        apt_lines = tools_run.splitlines()
+        apt_start = next(
+            idx for idx, ln in enumerate(apt_lines) if "apt-get install" in ln
+        )
+        apt_cmd_parts: list[str] = []
+        for ln in apt_lines[apt_start:]:
+            self.assertIsNone(
+                re.search(r"\\\s+$", ln),
+                msg=f"Trailing whitespace after backslash continuation: {ln!r}",
+            )
+            continued = ln.endswith("\\")
+            apt_cmd_parts.append(ln[:-1] if continued else ln)
+            if not continued:
+                break
+        apt_tokens = " ".join(apt_cmd_parts).split()
+        install_idx = apt_tokens.index("install")
+        apt_packages = {tok for tok in apt_tokens[install_idx + 1 :] if not tok.startswith("-")}
+        required_apt = {
+            "clang",
+            "lld",
+            "llvm",
+            "cpio",
+            "kmod",
+            "zstd",
+            "mtools",
+            "device-tree-compiler",
+            "ninja-build",
+        }
+        self.assertTrue(
+            required_apt.issubset(apt_packages),
+            msg=f"Missing required apt packages: {sorted(required_apt - apt_packages)}",
+        )
+        self.assertIn('command -v "$tool"', tools_run)
+        tool_loop_match = re.search(r"for\s+tool\s+in\s+([^;]+);", tools_run)
+        self.assertIsNotNone(tool_loop_match, msg="Missing tool presence check loop in Step 2")
+        checked_tools = set(tool_loop_match.group(1).split())
+        self.assertTrue(
+            {"clang", "ld.lld", "llvm-objcopy"}.issubset(checked_tools),
+            msg=f"Tool check loop missing required LLVM tools: {checked_tools}",
+        )
+
         compile_run = by_name["Compile ARM64 Linux kernel, sm8475-xiaomi-yudi.dtb, ath11k_pci & yudi_nt36532 modules"]
         idx_olddef = compile_run.index("make ARCH=arm64 olddefconfig")
         idx_kcfg = compile_run.index("check-kconfig --config /tmp/linux/.config")
@@ -599,6 +643,121 @@ exec "{modprobe_ok}" -C "$CFG" -d "$ROOT" -S "$KREL" --show-depends "$MOD"
             initramfs_run,
         )
         self.assertIn("exit 1", initramfs_run)
+
+    def test_start_stage_linux_ci_clang_lld_objcopy_fallback_path(self) -> None:
+        clang_bin = shutil.which("clang")
+        if not clang_bin:
+            self.skipTest("host clang not available")
+        probe = subprocess.run(
+            [clang_bin, "--target=aarch64-none-elf", "-x", "c", "-c", "-", "-o", os.devnull],
+            input="void _yudi_probe(void) {}\n",
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest(f"host clang lacks aarch64-none-elf target: {probe.stderr.strip()}")
+
+        script = REPO / "scripts/build_yudi_start_stage.sh"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            shim_bin = tdp / "bin"
+            shim_bin.mkdir()
+
+            lld_shim = shim_bin / "ld.lld"
+            lld_shim.write_text(
+                f"""#!{sys.executable} -B
+import struct, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+out = None
+objs = []
+i = 0
+while i < len(args):
+    if args[i] == "-o" and i + 1 < len(args):
+        out = Path(args[i + 1])
+        i += 2
+        continue
+    if args[i].endswith(".o"):
+        objs.append(Path(args[i]))
+    i += 1
+
+names = {{p.name for p in objs}}
+if not {{"head.o", "start.o"}}.issubset(names):
+    raise SystemExit(f"ld.lld shim missing expected objects: {{sorted(names)}}")
+for obj in objs:
+    data = obj.read_bytes()
+    if len(data) < 64 or data[:4] != b"\\x7fELF":
+        raise SystemExit(f"ld.lld shim expected ELF object: {{obj}}")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 183:
+        raise SystemExit(f"ld.lld shim expected EM_AARCH64 (183), got {{e_machine}} for {{obj}}")
+if out is None:
+    raise SystemExit("ld.lld shim missing -o")
+out.write_bytes(b"\\x7fELF" + b"\\x00" * 60)
+""",
+                encoding="utf-8",
+            )
+            lld_shim.chmod(lld_shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            objcopy_shim = shim_bin / "llvm-objcopy"
+            objcopy_shim.write_text(
+                f"""#!{sys.executable} -B
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "-O" not in args or args[args.index("-O") + 1] != "binary":
+    raise SystemExit(f"llvm-objcopy shim expected '-O binary', got {{args}}")
+out = Path(args[-1])
+buf = bytearray(4096)
+buf[56:60] = b"ARM\\x64"
+out.write_bytes(bytes(buf))
+""",
+                encoding="utf-8",
+            )
+            objcopy_shim.chmod(objcopy_shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            base_env = dict(os.environ)
+            base_env["ZIG"] = "/nonexistent"
+            base_env["CLANG"] = clang_bin
+            base_env.pop("LLD", None)
+            base_env.pop("OBJCOPY", None)
+            base_env["PATH"] = f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+            # 1. Positive: ZIG absent -> clang + ld.lld + llvm-objcopy fallback succeeds
+            out_ok = tdp / "out_ok" / "start.bin"
+            res_ok = subprocess.run(
+                ["sh", str(script), str(out_ok)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=f"stderr={res_ok.stderr}\nstdout={res_ok.stdout}")
+            self.assertIn(r"ARM\x64 magic verified", res_ok.stdout)
+            self.assertTrue(out_ok.is_file())
+
+            # 2. Negative (Run 53273935482 regression): llvm-objcopy absent -> exit 127 & no output
+            objcopy_shim.unlink()
+            neg_env = dict(base_env)
+            neg_env["PATH"] = f"{shim_bin}:/usr/bin:/bin"
+            if shutil.which("llvm-objcopy", path="/usr/bin:/bin"):
+                neg_env["OBJCOPY"] = "/nonexistent"
+            elif any(
+                Path(p).is_file()
+                for p in ("/opt/homebrew/opt/llvm/bin/llvm-objcopy", "/usr/local/opt/llvm/bin/llvm-objcopy")
+            ):
+                neg_env["OBJCOPY"] = "llvm-objcopy"
+            out_neg = tdp / "out_neg" / "start.bin"
+            res_neg = subprocess.run(
+                ["sh", str(script), str(out_neg)],
+                env=neg_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_neg.returncode, 127, msg=f"stderr={res_neg.stderr}\nstdout={res_neg.stdout}")
+            self.assertIn("clang + ld.lld + llvm-objcopy", res_neg.stderr)
+            self.assertFalse(out_neg.exists())
 
 
 if __name__ == "__main__":
