@@ -72,6 +72,7 @@ jobs:
           make ARCH=arm64 defconfig
           ./scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/installer/kernel/yudi_installer.config"
           make ARCH=arm64 olddefconfig
+          python3 "$GITHUB_WORKSPACE/installer/kernel/verify_yudi_installer_kernel.py" check-kconfig --config /tmp/linux/.config
           make ARCH=arm64 -j"$(nproc)" Image qcom/sm8475-xiaomi-yudi.dtb modules
           # Hard CI gate: verify every critical SM8475 driver is built into Image!
           python3 - <<'PY'
@@ -100,8 +101,8 @@ jobs:
           assert not missing, f"CRITICAL SM8475 drivers missing from Image: {missing}"
           print(f"Kernel binary gate PASS: all {len(required)} required SM8475 drivers verified in Image ({len(img)} B)")
           PY
-          mkdir -p /tmp/out/kernel-cache/modules
-          make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
+          rm -rf /tmp/kernel-cache-stage /tmp/out/kernel-cache && mkdir -p /tmp/kernel-cache-stage/modules
+          make ARCH=arm64 INSTALL_MOD_PATH=/tmp/kernel-cache-stage/modules INSTALL_MOD_STRIP=1 modules_install
           # Build out-of-tree linux-apfs-rw (apfs.ko) against this exact kernel for on-tablet APFS Data seeding
           git clone https://github.com/linux-apfs/linux-apfs-rw.git /tmp/linux-apfs-rw
           cd /tmp/linux-apfs-rw
@@ -110,10 +111,13 @@ jobs:
           git apply "$GITHUB_WORKSPACE/installer/apfs-patches/linux-apfs-rw-archive-flags.patch"
           printf '#define GIT_COMMIT "03187127"\n' > version.h
           make -C /tmp/linux M=/tmp/linux-apfs-rw ARCH=arm64 -j"$(nproc)" modules
-          make -C /tmp/linux M=/tmp/linux-apfs-rw ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
+          make -C /tmp/linux M=/tmp/linux-apfs-rw ARCH=arm64 INSTALL_MOD_PATH=/tmp/kernel-cache-stage/modules INSTALL_MOD_STRIP=1 modules_install
           cd /tmp/linux
-          cp arch/arm64/boot/Image /tmp/out/kernel-cache/Image
-          cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb
+          cp arch/arm64/boot/Image /tmp/kernel-cache-stage/Image
+          cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/kernel-cache-stage/sm8475-xiaomi-yudi.dtb
+          test -s /tmp/kernel-cache-stage/Image && test -s /tmp/kernel-cache-stage/sm8475-xiaomi-yudi.dtb
+          python3 "$GITHUB_WORKSPACE/installer/kernel/verify_yudi_installer_kernel.py" check-modules --mod-root /tmp/kernel-cache-stage/modules
+          mkdir -p /tmp/out && mv /tmp/kernel-cache-stage /tmp/out/kernel-cache
 
       - name: Stage kernel outputs from build or cache
         run: |
@@ -121,8 +125,9 @@ jobs:
           cp -a /tmp/out/kernel-cache/Image /tmp/out/Image
           cp -a /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb /tmp/out/sm8475-xiaomi-yudi.dtb
           cp -a /tmp/out/kernel-cache/modules /tmp/out/modules
+          python3 "$GITHUB_WORKSPACE/installer/kernel/verify_yudi_installer_kernel.py" check-modules --mod-root /tmp/out/modules
           ls -lh /tmp/out/Image /tmp/out/sm8475-xiaomi-yudi.dtb
-          find /tmp/out/modules -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*"
+          find /tmp/out/modules \( -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*" -o -name "qcom_battmgr.ko*" -o -name "ucsi_glink.ko*" -o -name "pmic_glink.ko*" -o -name "apfs.ko*" \)
 
       - name: Compile native ARM64 LVGL 9.6.1 yudi-installer-ui & run headless 2880x1800 smoke test
         run: |
@@ -288,6 +293,7 @@ jobs:
           cp -a /tmp/out/modules/lib/modules "$ROOT/lib/"
           KREL=$(ls "$ROOT/lib/modules" | head -n 1)
           depmod -b "$ROOT" "$KREL"
+          rm -rf /tmp/empty-modprobe.d && mkdir -p /tmp/empty-modprobe.d
           python3 - "$ROOT" "$KREL" <<'PY'
           import pathlib, subprocess, sys
           root = pathlib.Path(sys.argv[1])
@@ -296,7 +302,7 @@ jobs:
           keep = set()
           for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "apfs", "qcom_q6v5_pas", "qcom_sysmon", "qcom_battmgr", "ucsi_glink"):
               out = subprocess.check_output(
-                  ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mod],
+                  ["modprobe", "-C", "/tmp/empty-modprobe.d", "-d", str(root), "-S", krel, "--show-depends", mod],
                   text=True,
               )
               for line in out.splitlines():
@@ -314,7 +320,7 @@ jobs:
               if "pwrctrl" in str(ko):
                   mname = ko.name.split(".")[0]
                   out = subprocess.check_output(
-                      ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mname],
+                      ["modprobe", "-C", "/tmp/empty-modprobe.d", "-d", str(root), "-S", krel, "--show-depends", mname],
                       text=True,
                   )
                   for line in out.splitlines():
@@ -330,13 +336,18 @@ jobs:
           PY
           depmod -b "$ROOT" "$KREL"
           # Hard CI gate: verify zero missing dependencies for Wi-Fi, Touch, Battery, and APFS!
-          modprobe -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
-          modprobe -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
-          modprobe -d "$ROOT" -S "$KREL" --show-depends apfs
-          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_q6v5_pas
-          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_sysmon
-          modprobe -d "$ROOT" -S "$KREL" --show-depends qcom_battmgr
-          modprobe -d "$ROOT" -S "$KREL" --show-depends ucsi_glink
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends apfs
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_q6v5_pas
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_sysmon
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends pmic_glink
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_battmgr
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends ucsi_glink
+          if find "$ROOT/lib/modules/$KREL" \( -name "drm.ko*" -o -name "simpledrm.ko*" -o -name "ofdrm.ko*" -o -name "efidrm.ko*" -o -name "msm.ko*" \) | grep -q .; then
+            echo "ERROR: Forbidden DRM display module in initramfs" >&2
+            exit 1
+          fi
           du -sh "$ROOT/lib/modules/$KREL"
 
           # Standard redistributable linux-firmware WCN6855 hw2.0/hw2.1 Wi-Fi + regulatory.db (decompressed)
