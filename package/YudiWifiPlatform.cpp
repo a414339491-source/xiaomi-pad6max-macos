@@ -752,15 +752,43 @@ int fwGet(const char *path, const uint8_t **data, size_t *size) {
     char rel[80];
     uint8_t *buf = nullptr;
     size_t len = 0;
-    snprintf(rel, sizeof(rel), "image/qca6490/%s", name);
-    int rc = yudi_modem_read_file(rel, &buf, &len);
-    if (rc != 0) {
-        snprintf(rel, sizeof(rel), "image/%s", name);
+    int rc = -2;
+    const bool isBdf = strncmp(name, "bdwlan", 6) == 0;
+    if (isBdf) {
+        // Match installer/backend/init: prefer Xiaomi Pad 6 Max 14 (m80)'s own 5 GHz RF BDF (bd_m80.elf),
+        // which lifts 5 GHz RSSI by ~+40 dB over generic board data. PongAth11k.c overrides its all-zero
+        // MAC using wlan_mac.bin before WMI vdev creation.
+        static const char *const kBdfOrder[] = {
+            "image/qca6490/bd_m80.elf",
+            "image/bd_m80.elf",
+            nullptr,
+            nullptr,
+            "image/qca6490/bdwlang.elf",
+            "image/qca6490/bdwlan.elf",
+        };
+        for (unsigned i = 0; i < sizeof(kBdfOrder) / sizeof(kBdfOrder[0]); ++i) {
+            if (kBdfOrder[i]) {
+                strlcpy(rel, kBdfOrder[i], sizeof(rel));
+            } else if (i == 2u) {
+                snprintf(rel, sizeof(rel), "image/qca6490/%s", name);
+            } else {
+                snprintf(rel, sizeof(rel), "image/%s", name);
+            }
+            rc = yudi_modem_read_file(rel, &buf, &len);
+            if (rc == 0 && buf && len) break;
+        }
+        if (rc == 0 && buf && len) {
+            char line[160];
+            snprintf(line, sizeof(line), "wifi: BDF request %s -> loaded %s (%zu B)", name, rel, len);
+            logMsg(6, line);
+        }
+    } else {
+        snprintf(rel, sizeof(rel), "image/qca6490/%s", name);
         rc = yudi_modem_read_file(rel, &buf, &len);
-    }
-    // Fallback: yudi modem_a ships image/qca6490/bdwlan.elf when exact bdwlan.eXX is absent.
-    if (rc != 0 && strncmp(name, "bdwlan", 6) == 0 && strcmp(name, "bdwlan.elf") != 0) {
-        rc = yudi_modem_read_file("image/qca6490/bdwlan.elf", &buf, &len);
+        if (rc != 0) {
+            snprintf(rel, sizeof(rel), "image/%s", name);
+            rc = yudi_modem_read_file(rel, &buf, &len);
+        }
     }
     if (rc != 0 || !buf || !len) return -2;
 

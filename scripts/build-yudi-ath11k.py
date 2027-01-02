@@ -939,6 +939,68 @@ def patch_ath11k_mac(mac_source: str) -> str:
         'mac.c ath11k_mac_get_arvif awdl_dp ar->arvifs fallback',
     )
 
+    # 5e. Fix 5 GHz MHI_CB_EE_RDDM (reason=4) crash & auth timeout on 2.4 -> 5 GHz switch:
+    #     Linux v7.0 ath11k caches ar->hw_rate_code (1 Mbps CCK on 2.4 GHz) in
+    #     ath11k_recalculate_mgmt_rate() and never clears it on vdev_stop/disassoc.
+    #     ath11k_mac_start_vdev_delay() then sends WMI_VDEV_PARAM_MGMT_RATE = CCK 1 Mbps
+    #     immediately after starting a 5 GHz vdev, causing APs to ignore Auth and WCN6855
+    #     firmware to assert (MHI reason=4) on WMI_MGMT_TX_SEND_CMDID retry.
+    mac_source = _replace_once(
+        mac_source,
+        '\tsband = ar->hw->wiphy->bands[def->chan->band];\n'
+        '\tbasic_rate_idx = ffs(vif->bss_conf.basic_rates) - 1;\n'
+        '\tbitrate = sband->bitrates[basic_rate_idx].bitrate;\n'
+        '\n'
+        '\thw_rate_code = ath11k_mac_get_rate_hw_value(bitrate);',
+        '\tsband = ar->hw->wiphy->bands[def->chan->band];\n'
+        '\tif (!vif->bss_conf.basic_rates)\n'
+        '\t\treturn;\n'
+        '\tbasic_rate_idx = ffs(vif->bss_conf.basic_rates) - 1;\n'
+        '\tbitrate = sband->bitrates[basic_rate_idx].bitrate;\n'
+        '\tif (def->chan->band != NL80211_BAND_2GHZ && ath11k_mac_bitrate_is_cck(bitrate))\n'
+        '\t\treturn;\n'
+        '\n'
+        '\thw_rate_code = ath11k_mac_get_rate_hw_value(bitrate);',
+        'mac.c ath11k_recalculate_mgmt_rate band/basic_rates guard',
+    )
+    mac_source = _replace_once(
+        mac_source,
+        '\tmemset(&arvif->rekey_data, 0, sizeof(arvif->rekey_data));\n'
+        '\n'
+        '\tcancel_delayed_work_sync(&arvif->connection_loss_work);',
+        '\tmemset(&arvif->rekey_data, 0, sizeof(arvif->rekey_data));\n'
+        '\tar->hw_rate_code = 0;\n'
+        '\n'
+        '\tcancel_delayed_work_sync(&arvif->connection_loss_work);',
+        'mac.c ath11k_bss_disassoc clear hw_rate_code',
+    )
+    mac_source = _replace_once(
+        mac_source,
+        '\tar->num_started_vdevs--;\n'
+        '\tath11k_dbg(ar->ab, ATH11K_DBG_MAC, "vdev %pM stopped, vdev_id %d\\n",',
+        '\tar->num_started_vdevs--;\n'
+        '\tar->hw_rate_code = 0;\n'
+        '\tath11k_dbg(ar->ab, ATH11K_DBG_MAC, "vdev %pM stopped, vdev_id %d\\n",',
+        'mac.c ath11k_mac_vdev_stop clear hw_rate_code',
+    )
+    mac_source = _replace_once(
+        mac_source,
+        '\tif (ar->hw_rate_code > 0) {\n'
+        '\t\tu32 vdev_param = WMI_VDEV_PARAM_MGMT_RATE;\n'
+        '\n'
+        '\t\tret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, vdev_param,\n'
+        '\t\t\t\t\t\t    ar->hw_rate_code);',
+        '\tif (ar->hw_rate_code > 0 &&\n'
+        '\t    !(arvif->chanctx.def.chan &&\n'
+        '\t      arvif->chanctx.def.chan->band != NL80211_BAND_2GHZ &&\n'
+        '\t      (((ar->hw_rate_code >> ATH11K_RC_PREAMBLE_OFFSET) & 0x7) == WMI_RATE_PREAMBLE_CCK))) {\n'
+        '\t\tu32 vdev_param = WMI_VDEV_PARAM_MGMT_RATE;\n'
+        '\n'
+        '\t\tret = ath11k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id, vdev_param,\n'
+        '\t\t\t\t\t\t    ar->hw_rate_code);',
+        'mac.c ath11k_mac_start_vdev_delay guard CCK on 5GHz',
+    )
+
     # 6. Helper accessors + WCN6855 HWDP VHT80 backend for YudiAwdlRadio.c
     mac_source += r"""
 extern struct ieee80211_hw *nw_wifi_hw(void);
@@ -3793,9 +3855,13 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     )
     assert bss_decl_old in sta, 'nw_sta.c missing g_bss static declaration'
     sta = sta.replace(bss_decl_old, bss_decl_new, 1)
+    note_bss_len_old = '  const u8 *ie = skb->data + hdr; unsigned len = skb->len - hdr; if (len > IE_MAX) len = IE_MAX;'
+    note_bss_len_new = '  const u8 *ie = skb->data + hdr; unsigned len = skb->len - hdr; if (len > 2048u) len = 2048u;'
+    assert note_bss_len_old in sta, 'nw_sta.c missing note_bss ie len clamp'
+    sta = sta.replace(note_bss_len_old, note_bss_len_new, 1)
     note_bss_old = '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n  lock();'
     note_bss_new = (
-        '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n'
+        '  b.seen = lx_now_ms(); yudi_copy_bss_ies(b.ie, IE_MAX, ie, (u16)len, &b.ie_len);\n'
         '  if (!yudi_bss_table_ensure()) return;\n'
         '  lock();'
     )
@@ -4249,14 +4315,23 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         'static void yudi_copy_bss_ies(u8 *dst, u16 cap, const u8 *src, u16 slen, u16 *out_len) {\n'
         '    if (slen <= cap) { memcpy(dst, src, slen); *out_len = slen; return; }\n'
         '    u16 d = 0;\n'
+        '    /* Pass 1: preserve critical standard IEs (SSID/Rates/TIM/Country/RSN/HT/VHT) + WPA/WMM (00:50:f2). */\n'
         '    for (u16 o = 0; o + 2u <= slen; ) {\n'
         '        u16 tlen = (u16)(2u + src[o + 1u]);\n'
         '        if (o + tlen > slen) break;\n'
-        '        int keep = (src[o] != 221u) ||\n'
-        '                   (tlen >= 6u && src[o + 2u] == 0x00u && src[o + 3u] == 0x50u && src[o + 4u] == 0xf2u);\n'
+        '        int keep = (src[o] != 221u && src[o] != 255u) ||\n'
+        '                   (src[o] == 221u && tlen >= 6u && src[o + 2u] == 0x00u && src[o + 3u] == 0x50u && src[o + 4u] == 0xf2u);\n'
         '        if (keep && d + tlen <= cap) { memcpy(dst + d, src + o, tlen); d += tlen; }\n'
         '        o += tlen;\n'
         '    }\n'
+        '    /* Pass 2: Extension IEs (255, e.g. HE Cap/Op) if space remains. */\n'
+        '    for (u16 o = 0; o + 2u <= slen; ) {\n'
+        '        u16 tlen = (u16)(2u + src[o + 1u]);\n'
+        '        if (o + tlen > slen) break;\n'
+        '        if (src[o] == 255u && d + tlen <= cap) { memcpy(dst + d, src + o, tlen); d += tlen; }\n'
+        '        o += tlen;\n'
+        '    }\n'
+        '    /* Pass 3: other vendor IEs (221). */\n'
         '    for (u16 o = 0; o + 2u <= slen; ) {\n'
         '        u16 tlen = (u16)(2u + src[o + 1u]);\n'
         '        if (o + tlen > slen) break;\n'
@@ -4268,13 +4343,370 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '    *out_len = d;\n'
         '}\n'
     )
+    note_bss_fn = 'static void note_bss(struct sk_buff *skb) {'
+    assert note_bss_fn in sta, 'nw_sta.c missing note_bss definition anchor'
+    sta = sta.replace(note_bss_fn, ie_packer + note_bss_fn, 1)
     old_bss_copy = 'o->ie_len = b->ie_len; memcpy(o->ie, b->ie, b->ie_len);'
     new_bss_copy = 'yudi_copy_bss_ies(o->ie, (u16)sizeof(o->ie), b->ie, b->ie_len, &o->ie_len);'
     assert old_bss_copy in sta, 'nw_sta.c missing nw_wifi_bss_get ie copy'
     sta = sta.replace(old_bss_copy, new_bss_copy, 1)
+    # 5 GHz width safety: avoid invalid 80P80 chanctx (center_freq2 is always 0) and rebuild
+    # AssocReq HT/VHT capability IEs whenever add_chanctx falls back from 40/80/160 MHz to 20 MHz.
+    vht_80p80_old = 'if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80P80; } }'
+    vht_80p80_new = 'if (width == 3 && vht[4] < 200) return NL80211_CHAN_WIDTH_80; } }'
+    assert vht_80p80_old in sta, 'nw_sta.c missing ap_width 80P80 anchor'
+    sta = sta.replace(vht_80p80_old, vht_80p80_new, 1)
+    fb_width_old = 'g_width = NL80211_CHAN_WIDTH_20; g_center_freq1 = C.ap.freq; continue; }'
+    fb_width_new = 'g_width = NL80211_CHAN_WIDTH_20; g_center_freq1 = C.ap.freq; build_cap_ies(g_cap_band); continue; }'
+    assert fb_width_old in sta, 'nw_sta.c missing bring_up_channel fallback anchor'
+    sta = sta.replace(fb_width_old, fb_width_new, 1)
+    # Log the exact reason if rsn_check() rejects a 5 GHz AP (missing RSN, cipher/AKM, or PMF required).
+    rsn_miss_old = '  if (!e) return -1;'
+    rsn_miss_new = '  if (!e) { lx_log(4, "wifi: rsn_check missing RSN IE"); return -1; }'
+    rsn_akm_old = '  if (!ccmp || !psk) return -2;\n  if (caps & 0x0040) return -2;'
+    rsn_akm_new = (
+        '  if (!ccmp || !psk) { lx_log(4, "wifi: rsn_check unsupported ccmp=%d psk=%d caps=0x%04x", ccmp, psk, caps); return -2; }\n'
+        '  if (caps & 0x0040) { lx_log(4, "wifi: rsn_check PMF required caps=0x%04x", caps); return -2; }'
+    )
+    assert rsn_miss_old in sta and rsn_akm_old in sta, 'nw_sta.c missing rsn_check anchors'
+    sta = sta.replace(rsn_miss_old, rsn_miss_new, 1).replace(rsn_akm_old, rsn_akm_new, 1)
+
+    # --- WPA3-SAE (Group 19 NIST P-256, H&P + H2E) + PMF (802.11w) + EAPOL Key Desc v3 ---
+    sta = '#include "YudiWpa3Sae.h"\n' + sta
+    c_fields_old = '  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at;'
+    c_fields_new = (
+        '  u8 gtk[32]; int gtk_len, gtk_idx; int m4_done; u64 m4_at;\n'
+        '  /* WPA3-SAE / PMF state (C.sae heap-allocated only during AUTH to keep .bss tiny) */\n'
+        '  struct yudi_sae_ctx *sae; u8 use_sae, use_h2e, use_mfp, use_sha256, sae_step, key_ver, akm, grp_cipher, rsn_ie_len;\n'
+        '  u8 sae_pass[65]; u8 sae_pass_len; u8 rsn_ie[40]; u8 pmkid[16]; u8 has_pmkid;'
+    )
+    assert c_fields_old in sta, 'nw_sta.c missing C struct fields anchor'
+    sta = sta.replace(c_fields_old, c_fields_new, 1)
+
+    # Parse RSN IE for PSK(2), PSK-SHA256(6), SAE(8), MFPR(0x0040), MFPC(0x0080)
+    rsn_helper = (
+        'struct yudi_rsn_info { int ccmp, psk, psk_sha256, sae, h2e; u8 grp_cipher; u16 caps; };\n'
+        'static int yudi_parse_rsn(const u8 *e, const u8 *rsnxe, struct yudi_rsn_info *ri) {\n'
+        '  memset(ri, 0, sizeof *ri);\n'
+        '  ri->grp_cipher = 4;\n'
+        '  if (!e) { lx_log(4, "wifi: rsn_check missing RSN IE"); return -1; }\n'
+        '  const u8 *p = e + 2, *end = e + 2 + e[1];\n'
+        '  if (end - p < 2) return -1; p += 2;\n'
+        '  if (end - p < 4) return -1;\n'
+        '  if (!memcmp(p, OUI_RSN, 3)) ri->grp_cipher = p[3];\n'
+        '  p += 4;\n'
+        '  if (end - p < 2) return -1; unsigned n = p[0] | (p[1] << 8); p += 2;\n'
+        '  for (unsigned i = 0; i < n; i++) {\n'
+        '    if (end - p < 4) return -1;\n'
+        '    if (!memcmp(p, OUI_RSN, 3) && p[3] == 4) ri->ccmp = 1;\n'
+        '    p += 4;\n'
+        '  }\n'
+        '  if (end - p < 2) return -1; n = p[0] | (p[1] << 8); p += 2;\n'
+        '  for (unsigned i = 0; i < n; i++) {\n'
+        '    if (end - p < 4) return -1;\n'
+        '    if (!memcmp(p, OUI_RSN, 3)) {\n'
+        '      if (p[3] == 2) ri->psk = 1;\n'
+        '      else if (p[3] == 6) ri->psk_sha256 = 1;\n'
+        '      else if (p[3] == 8) ri->sae = 1;\n'
+        '    }\n'
+        '    p += 4;\n'
+        '  }\n'
+        '  ri->caps = (end - p >= 2) ? (u16)(p[0] | (p[1] << 8)) : 0;\n'
+        '  if (rsnxe && rsnxe[1] >= 1 && (rsnxe[2] & 0x20u)) ri->h2e = 1;\n'
+        '  if (!ri->ccmp || (!ri->psk && !ri->psk_sha256 && !ri->sae)) {\n'
+        '    lx_log(4, "wifi: rsn_check unsupported ccmp=%d psk=%d psk256=%d sae=%d caps=0x%04x",\n'
+        '           ri->ccmp, ri->psk, ri->psk_sha256, ri->sae, ri->caps);\n'
+        '    return -2;\n'
+        '  }\n'
+        '  return 0;\n'
+        '}\n'
+        'static void yudi_build_rsn_ie(void) {\n'
+        '  u8 *r = C.rsn_ie; unsigned o = 0;\n'
+        '  r[o++] = WLAN_EID_RSN; r[o++] = 0;\n'
+        '  r[o++] = 1; r[o++] = 0;\n'
+        '  r[o++] = 0x00; r[o++] = 0x0f; r[o++] = 0xac; r[o++] = C.grp_cipher ? C.grp_cipher : 4;\n'
+        '  r[o++] = 1; r[o++] = 0;\n'
+        '  r[o++] = 0x00; r[o++] = 0x0f; r[o++] = 0xac; r[o++] = 4;\n'
+        '  r[o++] = 1; r[o++] = 0;\n'
+        '  r[o++] = 0x00; r[o++] = 0x0f; r[o++] = 0xac; r[o++] = C.akm ? C.akm : 2;\n'
+        '  u16 caps = C.use_mfp ? 0x00c0u : 0x0000u;\n'
+        '  r[o++] = (u8)(caps & 0xffu); r[o++] = (u8)(caps >> 8);\n'
+        '  if (C.use_mfp) {\n'
+        '    /* PMKID count = 0, Group Management Cipher Suite = BIP-CMAC-128 (00:0f:ac:06) */\n'
+        '    r[o++] = 0; r[o++] = 0;\n'
+        '    r[o++] = 0x00; r[o++] = 0x0f; r[o++] = 0xac; r[o++] = 6;\n'
+        '  }\n'
+        '  r[1] = (u8)(o - 2u);\n'
+        '  C.rsn_ie_len = (u8)o;\n'
+        '}\n'
+        'static void yudi_sae_free(void) {\n'
+        '  if (C.sae) { yudi_memzero(C.sae, sizeof(*C.sae)); lx_free(C.sae); C.sae = 0; }\n'
+        '  yudi_memzero(C.sae_pass, sizeof(C.sae_pass)); C.sae_pass_len = 0;\n'
+        '}\n'
+    )
+    sta = sta.replace('static int rsn_check(const u8 *e) {', rsn_helper + 'static int rsn_check(const u8 *e) {', 1)
+
+    # Update send_auth() to emit SAE Commit/Confirm when C.use_sae is active
+    send_auth_old = (
+        'static void send_auth(void) {\n'
+        '  struct sk_buff *skb = new_frame(8); if (!skb) return;\n'
+        '  mgmt_header(skb, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);\n'
+        '  u8 *b = skb_put_zero(skb, 6); b[0] = 0; b[1] = 0; b[2] = 1; b[3] = 0; b[4] = 0; b[5] = 0;      /* open system, sequence 1, status 0 */\n'
+        '  tx_frame(skb); }'
+    )
+    send_auth_new = (
+        'static void send_auth(void) {\n'
+        '  if (C.use_sae && C.sae) {\n'
+        '    u8 body[YUDI_SAE_COMMIT_MAX]; size_t blen = 0; u16 st = 0; u16 seq = 1;\n'
+        '    if (C.sae_step == 0) {\n'
+        '      if (yudi_sae_write_commit(C.sae, body, sizeof body, &blen, &st)) return;\n'
+        '      seq = 1;\n'
+        '    } else {\n'
+        '      if (yudi_sae_write_confirm(C.sae, body, sizeof body, &blen)) return;\n'
+        '      seq = 2; st = 0;\n'
+        '    }\n'
+        '    struct sk_buff *skb = new_frame(6 + blen); if (!skb) return;\n'
+        '    mgmt_header(skb, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);\n'
+        '    u8 *b = skb_put(skb, 6);\n'
+        '    b[0] = 3; b[1] = 0; b[2] = (u8)seq; b[3] = 0; b[4] = (u8)(st & 0xffu); b[5] = (u8)(st >> 8);\n'
+        '    skb_put_data(skb, body, blen);\n'
+        '    tx_frame(skb);\n'
+        '    lx_log(6, "wifi: sae auth seq=%u status=%u h2e=%u len=%u", seq, st, C.use_h2e, (unsigned)blen);\n'
+        '    return;\n'
+        '  }\n'
+        '  struct sk_buff *skb = new_frame(8); if (!skb) return;\n'
+        '  mgmt_header(skb, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);\n'
+        '  u8 *b = skb_put_zero(skb, 6); b[0] = 0; b[1] = 0; b[2] = 1; b[3] = 0; b[4] = 0; b[5] = 0;      /* open system, sequence 1, status 0 */\n'
+        '  tx_frame(skb); }'
+    )
+    assert send_auth_old in sta, 'nw_sta.c missing send_auth anchor'
+    sta = sta.replace(send_auth_old, send_auth_new, 1)
+
+    # Update send_assoc() to use dynamic RSN IE + optional RSNXE (H2E)
+    assoc_rsn_old = (
+        '  if (C.secure) {   /* RSN: version 1, group CCMP, pairwise CCMP, key management PSK, no capabilities */\n'
+        '    static const u8 rsn[] = { WLAN_EID_RSN, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0 };\n'
+        '    skb_put_data(skb, rsn, sizeof rsn); }'
+    )
+    assoc_rsn_new = (
+        '  if (C.secure) {\n'
+        '    if (!C.rsn_ie_len) yudi_build_rsn_ie();\n'
+        '    skb_put_data(skb, C.rsn_ie, C.rsn_ie_len);\n'
+        '    if (C.use_sae && C.use_h2e) {\n'
+        '      static const u8 rsnxe[] = { 244, 1, 0x20 };\n'
+        '      skb_put_data(skb, rsnxe, sizeof rsnxe);\n'
+        '    }\n'
+        '  }'
+    )
+    assert assoc_rsn_old in sta, 'nw_sta.c missing send_assoc RSN anchor'
+    sta = sta.replace(assoc_rsn_old, assoc_rsn_new, 1)
+
+    # Support KDF-SHA256-384 PTK + AES-CMAC-128 MIC (EAPOL key desc v0 for SAE, v3 for PSK-SHA256)
+    derive_ptk_old = '  nw_prf(C.pmk, 32, "Pairwise key expansion", data, 76, C.ptk, 384); C.ptk_ready = 1; }'
+    derive_ptk_new = (
+        '  if (C.use_sha256) yudi_kdf_sha256(C.pmk, 32, "Pairwise key expansion", data, 76, C.ptk, 384);\n'
+        '  else nw_prf(C.pmk, 32, "Pairwise key expansion", data, 76, C.ptk, 384);\n'
+        '  C.ptk_ready = 1; }'
+    )
+    assert derive_ptk_old in sta, 'nw_sta.c missing derive_ptk anchor'
+    sta = sta.replace(derive_ptk_old, derive_ptk_new, 1)
+
+    sign_old = '  u8 h[20]; memset(k->mic, 0, 16); nw_hmac_sha1(C.ptk, 16, (const u8 *)k, total, h); memcpy(k->mic, h, 16); }'
+    sign_new = (
+        '  memset(k->mic, 0, 16);\n'
+        '  if (C.use_sha256) { yudi_aes_cmac_128(C.ptk, (const u8 *)k, total, k->mic); }\n'
+        '  else { u8 h[20]; nw_hmac_sha1(C.ptk, 16, (const u8 *)k, total, h); memcpy(k->mic, h, 16); } }'
+    )
+    assert sign_old in sta, 'nw_sta.c missing sign anchor'
+    sta = sta.replace(sign_old, sign_new, 1)
+
+    eapol_ver_old = '  if ((info & 7) != 2) { lx_log(4, "wifi: key descriptor version %u not handled", info & 7); return; }'
+    eapol_ver_new = (
+        '  unsigned kver = info & 7;\n'
+        '  if (kver != 2 && kver != 3 && !(kver == 0 && C.use_sae)) { lx_log(4, "wifi: key descriptor version %u not handled", kver); return; }\n'
+        '  C.key_ver = (u8)kver;\n'
+        '  if (kver == 0 || kver == 3) C.use_sha256 = 1;'
+    )
+    assert eapol_ver_old in sta, 'nw_sta.c missing handle_eapol version check anchor'
+    sta = sta.replace(eapol_ver_old, eapol_ver_new, 1)
+
+    eapol_m2_old = (
+        '    static const u8 rsn[] = { WLAN_EID_RSN, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0 };\n'
+        '    unsigned body = sizeof *o - 4 + sizeof rsn; o->len[0] = body >> 8; o->len[1] = body; o->info[0] = 0x01; o->info[1] = 0x0a; o->keylen[0] = 0;\n'
+        '    memcpy(o->replay, k->replay, 8); memcpy(o->nonce, C.snonce, 32); o->datalen[0] = 0; o->datalen[1] = sizeof rsn; memcpy(o->data, rsn, sizeof rsn);\n'
+        '    sign(o, sizeof *o + sizeof rsn); send_eapol(o, sizeof *o + sizeof rsn);'
+    )
+    eapol_m2_new = (
+        '    if (!C.rsn_ie_len) yudi_build_rsn_ie();\n'
+        '    u8 kdata[48]; unsigned rlen = C.rsn_ie_len;\n'
+        '    memcpy(kdata, C.rsn_ie, rlen);\n'
+        '    if (C.use_sae && C.use_h2e) { kdata[rlen++] = 244; kdata[rlen++] = 1; kdata[rlen++] = 0x20; }\n'
+        '    unsigned body = sizeof *o - 4 + rlen; o->len[0] = body >> 8; o->len[1] = body;\n'
+        '    o->info[0] = 0x01; o->info[1] = (u8)(0x08u | (C.key_ver & 7u)); o->keylen[0] = 0;\n'
+        '    memcpy(o->replay, k->replay, 8); memcpy(o->nonce, C.snonce, 32); o->datalen[0] = 0; o->datalen[1] = (u8)rlen; memcpy(o->data, kdata, rlen);\n'
+        '    sign(o, sizeof *o + rlen); send_eapol(o, sizeof *o + rlen);'
+    )
+    assert eapol_m2_old in sta, 'nw_sta.c missing handle_eapol M2 anchor'
+    sta = sta.replace(eapol_m2_old, eapol_m2_new, 1)
+
+    eapol_mic_old = '  memcpy(buf, p, total); struct eapol_key *c = (void *)buf; u8 want[16], h[20]; memset(c->mic, 0, 16); nw_hmac_sha1(C.ptk, 16, buf, total, h); memcpy(want, h, 16);'
+    eapol_mic_new = (
+        '  memcpy(buf, p, total); struct eapol_key *c = (void *)buf; u8 want[16]; memset(c->mic, 0, 16);\n'
+        '  if (C.use_sha256) { yudi_aes_cmac_128(C.ptk, buf, total, want); }\n'
+        '  else { u8 h[20]; nw_hmac_sha1(C.ptk, 16, buf, total, h); memcpy(want, h, 16); }'
+    )
+    assert eapol_mic_old in sta, 'nw_sta.c missing handle_eapol MIC verify anchor'
+    sta = sta.replace(eapol_mic_old, eapol_mic_new, 1)
+
+    eapol_m4_old = '    o->info[0] = 0x03; o->info[1] = 0x0a; memcpy(o->replay, k->replay, 8); sign(o, sizeof *o);'
+    eapol_m4_new = '    o->info[0] = 0x03; o->info[1] = (u8)(0x08u | (C.key_ver & 7u)); memcpy(o->replay, k->replay, 8); sign(o, sizeof *o);'
+    assert eapol_m4_old in sta, 'nw_sta.c missing handle_eapol M4 info anchor'
+    sta = sta.replace(eapol_m4_old, eapol_m4_new, 1)
+
+    eapol_gtk_old = '    o->info[0] = 0x03; o->info[1] = 0x02; memcpy(o->replay, k->replay, 8); sign(o, sizeof *o);'
+    eapol_gtk_new = '    o->info[0] = 0x03; o->info[1] = (u8)(C.key_ver & 7u); memcpy(o->replay, k->replay, 8); sign(o, sizeof *o);'
+    assert eapol_gtk_old in sta, 'nw_sta.c missing handle_eapol GTK info anchor'
+    sta = sta.replace(eapol_gtk_old, eapol_gtk_new, 1)
+
+    # Handle SAE auth_alg=3 Commit/Confirm in on_mgmt()
+    on_mgmt_auth_old = (
+        '  if (C.state == NW_STA_AUTH && ieee80211_is_auth(m->frame_control) && skb->len >= 30) {\n'
+        '    u16 status = le16_to_cpu(m->u.auth.status_code), seq = le16_to_cpu(m->u.auth.auth_transaction);\n'
+        '    if (seq != 2) return;\n'
+        '    if (status) { lx_log(4, "wifi: authentication refused: %u", status); connect_done(NW_RES_REJECTED); return; }\n'
+        '    if (set_sta_state(IEEE80211_STA_AUTH)) { connect_done(NW_RES_FAILED); return; }\n'
+        '    C.state = NW_STA_ASSOC; C.tries = 0; C.started = lx_now_ms(); send_assoc(); return; }'
+    )
+    on_mgmt_auth_new = (
+        '  if (C.state == NW_STA_AUTH && ieee80211_is_auth(m->frame_control) && skb->len >= 30) {\n'
+        '    u16 alg = le16_to_cpu(m->u.auth.auth_alg);\n'
+        '    u16 status = le16_to_cpu(m->u.auth.status_code), seq = le16_to_cpu(m->u.auth.auth_transaction);\n'
+        '    if (C.use_sae && C.sae) {\n'
+        '      if (alg != 3) { lx_log(4, "wifi: sae expected alg 3 got %u", alg); return; }\n'
+        '      const u8 *body = skb->data + 30; size_t blen = skb->len - 30;\n'
+        '      if (seq == 1) {\n'
+        '        if (C.sae_step >= 1) { send_auth(); return; }\n'
+        '        int rc = yudi_sae_process_commit(C.sae, status, body, blen);\n'
+        '        if (rc == 1) {\n'
+        '          lx_log(6, "wifi: sae anti-clogging token received (%u B), resending commit", C.sae->token_len);\n'
+        '          C.sae_step = 0; C.tries = 0; send_auth(); return;\n'
+        '        }\n'
+        '        if (rc == 2) {\n'
+        '          lx_log(6, "wifi: sae AP requested H2E (status 126), retrying with H2E");\n'
+        '          C.use_h2e = 1; C.sae_step = 0; C.tries = 0;\n'
+        '          if (yudi_sae_prepare(C.sae, g_vif->addr, C.ap.bssid, C.ssid, C.ssid_len, C.sae_pass, C.sae_pass_len, 1, PongWifiRandom)) {\n'
+        '            lx_log(4, "wifi: sae H2E prepare failed"); connect_done(NW_RES_FAILED); return;\n'
+        '          }\n'
+        '          send_auth(); return;\n'
+        '        }\n'
+        '        if (rc < 0) {\n'
+        '          lx_log(4, "wifi: sae commit rejected (status=%u len=%u)", status, (unsigned)blen);\n'
+        '          connect_done(NW_RES_REJECTED); return;\n'
+        '        }\n'
+        '        memcpy(C.pmk, C.sae->pmk, 32); memcpy(C.pmkid, C.sae->pmkid, 16); C.has_pmkid = 1;\n'
+        '        C.sae_step = 1; C.tries = 0; C.last_tx = lx_now_ms(); send_auth(); return;\n'
+        '      }\n'
+        '      if (seq == 2) {\n'
+        '        if (C.sae_step != 1) return;\n'
+        '        if (yudi_sae_process_confirm(C.sae, status, body, blen)) {\n'
+        '          lx_log(4, "wifi: sae confirm failed (status=%u, wrong password?)", status);\n'
+        '          connect_done(NW_RES_BAD_KEY); return;\n'
+        '        }\n'
+        '        lx_log(6, "wifi: sae accepted (h2e=%u, mfp=%u)", C.use_h2e, C.use_mfp);\n'
+        '        yudi_sae_free();\n'
+        '        if (C.sta) C.sta->mfp = C.use_mfp ? true : false;\n'
+        '        if (set_sta_state(IEEE80211_STA_AUTH)) { connect_done(NW_RES_FAILED); return; }\n'
+        '        C.state = NW_STA_ASSOC; C.tries = 0; C.started = lx_now_ms(); send_assoc(); return;\n'
+        '      }\n'
+        '      return;\n'
+        '    }\n'
+        '    if (seq != 2) return;\n'
+        '    if (status) { lx_log(4, "wifi: authentication refused: %u", status); connect_done(NW_RES_REJECTED); return; }\n'
+        '    if (set_sta_state(IEEE80211_STA_AUTH)) { connect_done(NW_RES_FAILED); return; }\n'
+        '    C.state = NW_STA_ASSOC; C.tries = 0; C.started = lx_now_ms(); send_assoc(); return; }'
+    )
+    assert on_mgmt_auth_old in sta, 'nw_sta.c missing on_mgmt auth anchor'
+    sta = sta.replace(on_mgmt_auth_old, on_mgmt_auth_new, 1)
+
+    # Select WPA2-PSK vs PSK-SHA256 vs WPA3-SAE in start_connect()
+    start_sec_old = (
+        '  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); C.secure = g_req.has_pass;\n'
+        '  if (C.secure) {\n'
+        '    if (rsn_check(rsn)) { lx_log(4, "wifi: network security not supported"); connect_done(NW_RES_UNSUPPORTED); return; }\n'
+        '    if (g_req.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = g_req.pass + 2 * i; int hi = (s[0] <= \'9\' ? s[0] - \'0\' : (s[0] | 32) - \'a\' + 10), lo = (s[1] <= \'9\' ? s[1] - \'0\' : (s[1] | 32) - \'a\' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }\n'
+        '    else nw_pbkdf2_sha1(g_req.pass, g_req.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);\n'
+        '  } else if (rsn) { lx_log(4, "wifi: network needs a passphrase"); connect_done(NW_RES_BAD_KEY); return; }'
+    )
+    start_sec_new = (
+        '  const u8 *rsn = find_rsn(C.ap.ie, C.ap.ie_len); const u8 *rsnxe = find_ie(C.ap.ie, C.ap.ie_len, 244);\n'
+        '  C.secure = g_req.has_pass;\n'
+        '  yudi_sae_free(); C.use_sae = 0; C.use_h2e = 0; C.use_mfp = 0; C.use_sha256 = 0; C.sae_step = 0; C.key_ver = 2; C.akm = 2; C.grp_cipher = 4; C.rsn_ie_len = 0; C.has_pmkid = 0;\n'
+        '  if (C.secure) {\n'
+        '    struct yudi_rsn_info ri;\n'
+        '    if (yudi_parse_rsn(rsn, rsnxe, &ri)) { lx_log(4, "wifi: network security not supported"); connect_done(NW_RES_UNSUPPORTED); return; }\n'
+        '    C.grp_cipher = ri.grp_cipher ? ri.grp_cipher : 4;\n'
+        '    int mfpr = !!(ri.caps & 0x0040u);\n'
+        '    if (ri.sae && g_req.pass_len != 64 && (!ri.psk || mfpr)) {\n'
+        '      C.use_sae = 1; C.use_mfp = 1; C.use_sha256 = 1; C.key_ver = 0; C.akm = 8; C.use_h2e = (u8)ri.h2e;\n'
+        '      C.sae = lx_plat->alloc(sizeof(*C.sae));\n'
+        '      if (!C.sae) { connect_done(NW_RES_FAILED); return; }\n'
+        '      memset(C.sae, 0, sizeof(*C.sae));\n'
+        '      C.sae_pass_len = (u8)g_req.pass_len;\n'
+        '      memcpy(C.sae_pass, g_req.pass, g_req.pass_len);\n'
+        '      if (yudi_sae_prepare(C.sae, g_vif->addr, C.ap.bssid, C.ssid, C.ssid_len, C.sae_pass, C.sae_pass_len, C.use_h2e, PongWifiRandom)) {\n'
+        '        lx_log(4, "wifi: sae prepare failed"); yudi_sae_free(); connect_done(NW_RES_FAILED); return;\n'
+        '      }\n'
+        '    } else if (ri.psk && !mfpr) {\n'
+        '      C.use_sae = 0; C.use_mfp = 0; C.use_sha256 = 0; C.key_ver = 2; C.akm = 2;\n'
+        '    } else if (ri.psk_sha256) {\n'
+        '      C.use_sae = 0; C.use_mfp = 1; C.use_sha256 = 1; C.key_ver = 3; C.akm = 6;\n'
+        '    } else if (ri.psk) {\n'
+        '      C.use_sae = 0; C.use_mfp = 1; C.use_sha256 = 0; C.key_ver = 2; C.akm = 2;\n'
+        '    } else {\n'
+        '      lx_log(4, "wifi: sae requires passphrase (got len=%d) caps=0x%04x", g_req.pass_len, ri.caps);\n'
+        '      connect_done(NW_RES_UNSUPPORTED); return;\n'
+        '    }\n'
+        '    yudi_build_rsn_ie();\n'
+        '    lx_log(6, "wifi: rsn_select akm=%u sae=%u h2e=%u mfp=%u kver=%u ap_caps=0x%04x",\n'
+        '           C.akm, C.use_sae, C.use_h2e, C.use_mfp, C.key_ver, ri.caps);\n'
+        '    if (!C.use_sae) {\n'
+        '      if (g_req.pass_len == 64) { for (int i = 0; i < 32; i++) { unsigned v; const char *s = g_req.pass + 2 * i; int hi = (s[0] <= \'9\' ? s[0] - \'0\' : (s[0] | 32) - \'a\' + 10), lo = (s[1] <= \'9\' ? s[1] - \'0\' : (s[1] | 32) - \'a\' + 10); v = hi << 4 | lo; C.pmk[i] = v; } }\n'
+        '      else nw_pbkdf2_sha1(g_req.pass, g_req.pass_len, C.ssid, C.ssid_len, 4096, C.pmk, 32);\n'
+        '    }\n'
+        '  } else if (rsn) { lx_log(4, "wifi: network needs a passphrase"); connect_done(NW_RES_BAD_KEY); return; }'
+    )
+    assert start_sec_old in sta, 'nw_sta.c missing start_connect security anchor'
+    sta = sta.replace(start_sec_old, start_sec_new, 1)
+
+    # Clear SAE state & basic_rates on teardown()
+    teardown_old = '  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;'
+    teardown_new = (
+        '  yudi_sae_free(); C.use_sae = 0; C.use_h2e = 0; C.use_mfp = 0; C.use_sha256 = 0; C.sae_step = 0; C.key_ver = 2; C.akm = 2; C.grp_cipher = 4; C.rsn_ie_len = 0; C.has_pmkid = 0;\n'
+        '  g_vif->bss_conf.basic_rates = 0;\n'
+        '  g_vif->bss_conf.bssid = g_no_bssid; C.ptk_ready = 0; C.hs_stage = 0; C.have_replay = 0; C.chanctx_up = 0;'
+    )
+    assert teardown_old in sta, 'nw_sta.c missing teardown reset anchor'
+    sta = sta.replace(teardown_old, teardown_new, 1)
+
+    # Set sta->mfp in add_station() too when PMF is active
+    add_sta_old = '  sta->wme = true;'
+    add_sta_new = '  sta->wme = true; sta->mfp = C.use_mfp ? true : false;'
+    assert add_sta_old in sta, 'nw_sta.c missing add_station wme anchor'
+    sta = sta.replace(add_sta_old, add_sta_new, 1)
+
+    # Reset timer base after SAE send_auth so slow H&P doesn't trigger premature retry
+    sae_timer_old = '  send_auth(); lx_queue_delayed(&g_timer, 100); }'
+    sae_timer_new = '  send_auth(); C.last_tx = lx_now_ms(); lx_queue_delayed(&g_timer, 100); }'
+    assert sae_timer_old in sta, 'nw_sta.c missing start_connect send_auth anchor'
+    sta = sta.replace(sae_timer_old, sae_timer_new, 1)
+
+    # Give SAE auth slightly longer per-step retry timeout (1000 ms vs 300 ms) so AP ECC doesn't race retries
+    auth_retry_old = 'case NW_STA_AUTH: if (now - C.last_tx >= STEP_TIMEOUT_MS) {'
+    auth_retry_new = 'case NW_STA_AUTH: if (now - C.last_tx >= (C.use_sae ? 1000u : STEP_TIMEOUT_MS)) {'
+    assert auth_retry_old in sta, 'nw_sta.c missing NW_STA_AUTH retry timeout anchor'
+    sta = sta.replace(auth_retry_old, auth_retry_new, 1)
     sta_helper = (
-        ie_packer
-        + 'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
+        'static inline void yudi_link_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, '
         'struct ieee80211_bss_conf *conf, u64 changed) {\n'
         '    if (g_ops->link_info_changed) g_ops->link_info_changed(hw, vif, conf, changed);\n'
         '    else if (g_ops->bss_info_changed) g_ops->bss_info_changed(hw, vif, conf, changed);\n'
@@ -4547,7 +4979,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
             else (out / 'lx_rt_yudi.c') if n == 'shim/src/lx_rt.c'
             else shared / n,
             out / f'shared_{Path(n).stem}.o',
-            [],
+            ['-I', str(ROOT / 'drivers/YudiAth11k')] if n == 'src/nw_sta.c' else [],
         )
         for n in common_sources
     ]
@@ -4555,6 +4987,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     jobs += [(linux / 'lib/rbtree.c', out / 'rbtree.o', [])]
     jobs += [(ROOT / 'drivers/YudiAth11k/PongAth11k.c', out / 'PongAth11k.o', ['-I', str(ROOT / 'package'), '-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/YudiWifiAbi.c', out / 'YudiWifiAbi.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/YudiWpa3Sae.c', out / 'YudiWpa3Sae.o',
+              ['-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/nw_p2p_awdl.c', out / 'nw_p2p_awdl.o',
               ['-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/nw_awdl_proto.c', out / 'nw_awdl_proto.o',

@@ -2398,9 +2398,10 @@ int yudi_modem_probe(char *out, size_t cap)
     if (rc) { fwModemUnlock(); snprintf(out, cap, "mount fail rc=%d", rc); return rc; }
     static const char *const kPaths[] = {
         "image/qca6490/amss20.bin", "image/qca6490/amss.bin", "image/qca6490/m3.bin",
-        "image/qca6490/regdb.bin", "image/qca6490/bdwlan.elf", "image/qca6490/board-2.bin",
+        "image/qca6490/regdb.bin", "image/qca6490/bd_m80.elf", "image/qca6490/bdwlang.elf",
+        "image/qca6490/bdwlan.elf", "image/qca6490/board-2.bin",
         "image/amss20.bin", "image/amss.bin", "image/m3.bin", "image/regdb.bin",
-        "image/bdwlan.elf", "image/wlanmdsp.mbn", "image/adsp.mdt", "image/cdsp.mdt",
+        "image/bd_m80.elf", "image/bdwlan.elf", "image/wlanmdsp.mbn", "image/adsp.mdt", "image/cdsp.mdt",
         "image/gfyudi.mdt"
     };
     size_t pos = 0;

@@ -433,6 +433,61 @@ int main(void) {{
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_macos_5ghz_bdf_ie_packing_width_and_channels(self) -> None:
+        wifi_plat = (ROOT / "package" / "YudiWifiPlatform.cpp").read_text(encoding="utf-8")
+        self.assertIn('"image/qca6490/bd_m80.elf"', wifi_plat)
+        self.assertIn('"image/qca6490/bdwlang.elf"', wifi_plat)
+        self.assertIn('"image/qca6490/bdwlan.elf"', wifi_plat)
+        self.assertLess(
+            wifi_plat.index('"image/qca6490/bd_m80.elf"'),
+            wifi_plat.index('"image/qca6490/bdwlan.elf"'),
+        )
+
+        ld27 = (ROOT / "scripts" / "build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertIn('"image/qca6490/bd_m80.elf"', ld27)
+
+        ath = (ROOT / "scripts" / "build-yudi-ath11k.py").read_text(encoding="utf-8")
+        for tok in (
+            "yudi_copy_bss_ies(b.ie, IE_MAX, ie, (u16)len, &b.ie_len);",
+            "if (len > 2048u) len = 2048u;",
+            "src[o] != 221u && src[o] != 255u",
+            "return NL80211_CHAN_WIDTH_80; } }",
+            "build_cap_ies(g_cap_band);",
+            "wifi: rsn_check PMF required",
+        ):
+            self.assertIn(tok, ath)
+
+        stage = (ROOT / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")
+        for freq in ("5260", "5320", "5500", "5720"):
+            self.assertIn(freq, stage)
+
+    def test_wpa3_sae_and_stale_mgmt_rate_fix(self) -> None:
+        ath = (ROOT / "scripts" / "build-yudi-ath11k.py").read_text(encoding="utf-8")
+        for tok in (
+            "ar->hw_rate_code = 0;",
+            "ath11k_mac_bitrate_is_cck(bitrate)",
+            "WMI_RATE_PREAMBLE_CCK",
+            "YudiWpa3Sae.c",
+            "yudi_parse_rsn",
+            "yudi_build_rsn_ie",
+            "yudi_sae_process_commit",
+            "yudi_sae_process_confirm",
+            "yudi_kdf_sha256",
+            "yudi_aes_cmac_128",
+            "C.use_sha256",
+            "kver == 0 && C.use_sae",
+            "g_vif->bss_conf.basic_rates = 0;",
+        ):
+            self.assertIn(tok, ath)
+
+        self.assertTrue((ROOT / "drivers" / "YudiAth11k" / "YudiWpa3Sae.h").is_file())
+        self.assertTrue((ROOT / "drivers" / "YudiAth11k" / "YudiWpa3Sae.c").is_file())
+        stage = (ROOT / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("join rejected unsupported key_cipher=%u key_length=%u", stage)
+        for cap in ("SHENG_WIFI_CAP_MFP_CAPABLE", "SHENG_WIFI_CAP_MFP_REQUIRED", "SHENG_WIFI_CAP_SAE", "SHENG_WIFI_CAP_SAE_SHA256"):
+            self.assertIn(cap, stage)
+
+
 
 if __name__ == "__main__":
     unittest.main()

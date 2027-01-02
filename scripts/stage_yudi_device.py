@@ -2140,7 +2140,43 @@ def stage_device(
     # 512/64 TX credits, and QCA6490 hardware RX IPv4 TCP/UDP checksum offload).
     for rel, old_s, new_s in (
         ("package/WifiAwdlCore.h", 'static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";', 'static const char kHwVer[] SHENG_AWDL_DC = "WCN6855";'),
+        (
+            "package/WifiScan.h",
+            '#define SHENG_WIFI_CAP_NAMED_SCAN 22u\n'
+            '#define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u\n\n'
+            'static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])\n'
+            '{\n'
+            '    static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT};',
+            '#define SHENG_WIFI_CAP_NAMED_SCAN 22u\n'
+            '#define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u\n'
+            '#define SHENG_WIFI_CAP_MFP_CAPABLE 48u\n'
+            '#define SHENG_WIFI_CAP_MFP_REQUIRED 49u\n'
+            '#define SHENG_WIFI_CAP_SAE 75u\n'
+            '#define SHENG_WIFI_CAP_SAE_SHA256 76u\n\n'
+            'static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])\n'
+            '{\n'
+            '    static const uint8_t has[] = {\n'
+            '        2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT,\n'
+            '        SHENG_WIFI_CAP_MFP_CAPABLE, SHENG_WIFI_CAP_MFP_REQUIRED,\n'
+            '        SHENG_WIFI_CAP_SAE, SHENG_WIFI_CAP_SAE_SHA256,\n'
+            '    };',
+        ),
+        (
+            "package/WifiNet.cpp",
+            'if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||\n'
+            '                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;',
+            'if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||\n'
+            '                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) {\n'
+            '        log(4, "wifi-net: join rejected unsupported key_cipher=%u key_length=%u", a.key_cipher, a.key_length);\n'
+            '        return EINVAL;\n'
+            '      }',
+        ),
         ("package/WifiNet.cpp", 'type == kDriverVersion ? "nativewifi 1" : "WCN7850";', 'type == kDriverVersion ? "nativewifi 1" : "WCN6855";'),
+        (
+            "package/WifiNet.cpp",
+            'static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };',
+            'static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720, 5745, 5765, 5785, 5805, 5825 };',
+        ),
         (
             "package/WifiNet.cpp",
             'enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };',
