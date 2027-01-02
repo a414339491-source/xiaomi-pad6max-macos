@@ -209,6 +209,9 @@ jobs:
           file /tmp/out/vroot_fast /tmp/out/mkapfs /tmp/out/reboot-bootloader
 
       - name: Assemble ARM64 initramfs & pack Android boot v2 yudi-installer.img
+        env:
+          PREBUILT_REL: ${{ inputs.prebuilt_release || 'v1.1.0' }}
+          PREBUILT_VER: ${{ inputs.prebuilt_version || 'v1.1.0' }}
         run: |
           ROOT=/tmp/initramfs
           rm -rf "$ROOT"
@@ -391,9 +394,11 @@ jobs:
 
           # Pure open-source prebuilts bundled locally inside /opt/yudi/prebuilts/ so mainland China
           # users without a GitHub proxy only need direct Apple CDN (updates.cdn-apple.com) — zero Apple/Xiaomi blobs!
-          PREBUILT_REL="${{ inputs.prebuilt_release || 'v1.1.0' }}"
-          PREBUILT_VER="${{ inputs.prebuilt_version || 'v1.1.0' }}"
-          PREBUILT_BASE="https://github.com/${{ github.repository }}/releases/download/${PREBUILT_REL}"
+          PREBUILT_REL="${PREBUILT_REL:-v1.1.0}"
+          PREBUILT_VER="${PREBUILT_VER:-v1.1.0}"
+          case "$PREBUILT_REL" in ""|"."|".."|*[!A-Za-z0-9._+-]*) echo "Invalid prebuilt_release: $PREBUILT_REL" >&2; exit 1 ;; esac
+          case "$PREBUILT_VER" in ""|"."|".."|*[!A-Za-z0-9._+-]*) echo "Invalid prebuilt_version: $PREBUILT_VER" >&2; exit 1 ;; esac
+          PREBUILT_BASE="https://github.com/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY unset}/releases/download/${PREBUILT_REL}"
           mkdir -p "$ROOT/opt/yudi/prebuilts"
           curl -fSL --retry 5 --retry-all-errors -o "$ROOT/opt/yudi/prebuilts/PREBUILT-SHA256SUMS" \
             "${PREBUILT_BASE}/PREBUILT-SHA256SUMS"
@@ -634,9 +639,11 @@ jobs:
       - name: Upload yudi-installer.img to ci-artifacts Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_SUFFIX: ${{ inputs.tag_suffix || 'installer-v1' }}
         run: |
-          SUFFIX="${{ inputs.tag_suffix || 'installer-v1' }}"
-          NAME="yudi-installer-${{ github.run_id }}-${SUFFIX}.img"
+          SUFFIX="${TAG_SUFFIX:-installer-v1}"
+          case "$SUFFIX" in ""|"."|".."|*[!A-Za-z0-9._+-]*) echo "Invalid tag_suffix: $SUFFIX" >&2; exit 1 ;; esac
+          NAME="yudi-installer-${GITHUB_RUN_ID:?GITHUB_RUN_ID unset}-${SUFFIX}.img"
           cp /tmp/out/yudi-installer.img "/tmp/out/${NAME}"
           gh release upload ci-artifacts "/tmp/out/${NAME}" --clobber
-          echo "UPLOADED: https://github.com/${{ github.repository }}/releases/download/ci-artifacts/${NAME}"
+          echo "UPLOADED: https://github.com/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY unset}/releases/download/ci-artifacts/${NAME}"
