@@ -130,7 +130,9 @@ jobs:
           cp -a /tmp/out/kernel-cache/modules /tmp/out/modules
           python3 "$GITHUB_WORKSPACE/installer/kernel/verify_yudi_installer_kernel.py" check-modules --mod-root /tmp/out/modules
           ls -lh /tmp/out/Image /tmp/out/sm8475-xiaomi-yudi.dtb
-          find /tmp/out/modules \( -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*" -o -name "qcom_battmgr.ko*" -o -name "ucsi_glink.ko*" -o -name "pmic_glink.ko*" -o -name "apfs.ko*" \)
+          find /tmp/out/modules \( -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*" -o -name "qcom_battmgr.ko*" -o -name "ucsi_glink.ko*" -o -name "pmic_glink.ko*" -o -name "apfs.ko*" -o -name "qcom_pd_mapper.ko*" -o -name "qrtr-smd.ko*" \)
+          test -n "$(find /tmp/out/modules -name 'qcom_pd_mapper.ko*' -print -quit)"
+          test -n "$(find /tmp/out/modules -name 'qrtr-smd.ko*' -print -quit)"
 
       - name: Compile native ARM64 LVGL 9.6.1 yudi-installer-ui & run headless 2880x1800 smoke test
         run: |
@@ -303,7 +305,7 @@ jobs:
           krel = sys.argv[2]
           mod_dir = root / "lib/modules" / krel
           keep = set()
-          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "apfs", "qcom_q6v5_pas", "qcom_sysmon", "qcom_battmgr", "ucsi_glink"):
+          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "qrtr-smd", "qcom_pd_mapper", "apfs", "qcom_q6v5_pas", "qcom_sysmon", "qcom_battmgr", "ucsi_glink"):
               out = subprocess.check_output(
                   ["modprobe", "-C", "/tmp/empty-modprobe.d", "-d", str(root), "-S", krel, "--show-depends", mod],
                   text=True,
@@ -342,6 +344,8 @@ jobs:
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends apfs
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qrtr-smd
+          modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_pd_mapper
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_q6v5_pas
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_sysmon
           modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends pmic_glink

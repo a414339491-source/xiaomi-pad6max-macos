@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALLER = REPO / "installer"
@@ -758,6 +759,336 @@ out.write_bytes(bytes(buf))
             self.assertEqual(res_neg.returncode, 127, msg=f"stderr={res_neg.stderr}\nstdout={res_neg.stdout}")
             self.assertIn("clang + ld.lld + llvm-objcopy", res_neg.stderr)
             self.assertFalse(out_neg.exists())
+
+    def test_yudi_setup_sysfs_eagain_fifo_end_to_end(self) -> None:
+        setup_src = (INSTALLER / "backend/yudi_setup.py").read_text(encoding="utf-8")
+        self.assertNotIn(".read_text(", setup_src)
+
+        if str(INSTALLER / "backend") not in sys.path:
+            sys.path.insert(0, str(INSTALLER / "backend"))
+        import yudi_setup  # noqa: E402
+
+        open_fds: list[int] = []
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            ps_dir = tdp / "power_supply"
+            bat_dir = ps_dir / "qcom-battmgr-bat"
+            usb_dir = ps_dir / "qcom-battmgr-usb"
+            udc_dir = tdp / "udc"
+            udc_dev = udc_dir / "a600000.usb"
+            part_dir = tdp / "by-partlabel"
+            for d in (bat_dir, usb_dir, udc_dev, part_dir):
+                d.mkdir(parents=True)
+
+            (bat_dir / "type").write_text("Battery\n", encoding="utf-8")
+            (usb_dir / "type").write_text("USB\n", encoding="utf-8")
+
+            fifo_paths = [
+                bat_dir / "capacity",
+                bat_dir / "status",
+                usb_dir / "online",
+                udc_dev / "state",
+                tdp / "meminfo",
+                tdp / "cmdline",
+                tdp / "sda_size",
+            ]
+            try:
+                for fp in fifo_paths:
+                    os.mkfifo(fp)
+                    open_fds.append(os.open(os.fspath(fp), os.O_RDWR | os.O_NONBLOCK))
+
+                with mock.patch.object(
+                    Path,
+                    "read_text",
+                    side_effect=AssertionError("Path.read_text must not be called in yudi_setup"),
+                ):
+                    batt = yudi_setup.read_battery_status(ps_dir=ps_dir, udc_dir=udc_dir)
+                    self.assertEqual(batt, {"battery": None, "charging": False})
+
+                    info = yudi_setup.read_device_info(
+                        meminfo_path=tdp / "meminfo",
+                        ps_dir=ps_dir,
+                        part_dir=part_dir,
+                        disk_path=tdp / "nonexistent_sda",
+                        udc_dir=udc_dir,
+                        cmdline_path=tdp / "cmdline",
+                        sda_size_path=tdp / "sda_size",
+                    )
+                    self.assertIsNone(info["battery"])
+                    self.assertFalse(info["charging"])
+
+                    sent: list[dict] = []
+                    with mock.patch.object(
+                        yudi_setup,
+                        "read_battery_status",
+                        side_effect=lambda: yudi_setup._read_sysfs_text(bat_dir / "capacity")
+                        and {"battery": 50, "charging": False}
+                        or {"battery": None, "charging": False},
+                    ):
+                        app = yudi_setup.InstallerApp(info=info, spawn_ui=False, send_cb=sent.append)
+                        app.start_initial_screen(async_scan=False)
+                    self.assertEqual(len(sent), 1)
+                    self.assertEqual(sent[0]["screen"], "welcome")
+                    self.assertIsNone(sent[0]["device"]["battery"])
+
+                    self.assertEqual(
+                        yudi_setup.check_battery_gate({"battery": None, "charging": False}),
+                        (True, ""),
+                    )
+
+                    # Multi-KiB /proc/cmdline (> 2 KiB) must not be truncated
+                    long_cmdline = tdp / "long_cmdline"
+                    long_cmdline.write_text(("pad_arg=12345678 " * 200) + "yudi.wish=update\n", encoding="utf-8")
+                    self.assertGreater(long_cmdline.stat().st_size, 2048)
+                    with mock.patch.dict(os.environ, {"INSTALLER_WISH": ""}):
+                        self.assertEqual(yudi_setup.detect_installer_wish(long_cmdline), "update")
+            finally:
+                for fd in open_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def test_late_battery_refresh_race_free(self) -> None:
+        if str(INSTALLER / "backend") not in sys.path:
+            sys.path.insert(0, str(INSTALLER / "backend"))
+        import yudi_setup  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            ps_dir = tdp / "power_supply"
+            bat_dir = ps_dir / "qcom-battmgr-bat"
+            udc_dir = tdp / "udc"
+            bat_dir.mkdir(parents=True)
+            udc_dir.mkdir(parents=True)
+            (bat_dir / "type").write_text("Battery\n", encoding="utf-8")
+            (bat_dir / "capacity").write_text("78\n", encoding="utf-8")
+            (bat_dir / "status").write_text("Charging\n", encoding="utf-8")
+
+            base_info = {
+                "model": "Xiaomi Pad 6 Max 14 (yudi / SM8475)",
+                "ram_gb": 12,
+                "disk_gb": 256,
+                "usable_gib": 220,
+                "slot": "a",
+                "layout": "android",
+                "battery": None,
+                "charging": False,
+                "systems": ["android"],
+                "installed": None,
+                "boot_kind": "android",
+                "default_system": "macos",
+                "presets": [
+                    {"id": "android", "android_gib": 140, "macos_gib": 80},
+                    {"id": "balanced", "android_gib": 96, "macos_gib": 124},
+                ],
+                "wish": None,
+                "foreign_parts": [],
+                "coexist_plan": {"possible": False},
+                "android_boot_source": "active_slot",
+                "cross_slot_warning": None,
+            }
+
+            sent: list[dict] = []
+            app = yudi_setup.InstallerApp(info=dict(base_info), spawn_ui=False, send_cb=sent.append)
+            app.cur_screen = "welcome"
+            ok = app._poll_late_battery(attempts=2, interval_s=0.0, ps_dir=ps_dir, udc_dir=udc_dir)
+            self.assertTrue(ok)
+            self.assertEqual(app.info["battery"], 78)
+            self.assertTrue(app.info["charging"])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["screen"], "welcome")
+            self.assertEqual(sent[0]["device"]["battery"], 78)
+
+            # User already navigated to layouts -> must NOT emit welcome or clobber cur_screen
+            sent.clear()
+            app.cur_screen = "layouts"
+            ok_nav = app._poll_late_battery(attempts=2, interval_s=0.0, ps_dir=ps_dir, udc_dir=udc_dir)
+            self.assertFalse(ok_nav)
+            self.assertEqual(sent, [])
+            self.assertEqual(app.cur_screen, "layouts")
+
+            # Active transaction -> must NOT emit welcome
+            sent.clear()
+            app.cur_screen = "welcome"
+            app._tx_active = True
+            ok_tx = app._poll_late_battery(attempts=2, interval_s=0.0, ps_dir=ps_dir, udc_dir=udc_dir)
+            self.assertFalse(ok_tx)
+            self.assertEqual(sent, [])
+
+    def test_handle_message_dispatch_intact_when_battery_none(self) -> None:
+        if str(INSTALLER / "backend") not in sys.path:
+            sys.path.insert(0, str(INSTALLER / "backend"))
+        import yudi_setup  # noqa: E402
+
+        base_info = {
+            "model": "Xiaomi Pad 6 Max 14 (yudi / SM8475)",
+            "ram_gb": 12,
+            "disk_gb": 256,
+            "usable_gib": 220,
+            "slot": "a",
+            "layout": "android",
+            "battery": None,
+            "charging": False,
+            "systems": ["android"],
+            "installed": None,
+            "boot_kind": "android",
+            "default_system": "macos",
+            "presets": [
+                {"id": "android", "android_gib": 140, "macos_gib": 80},
+                {"id": "balanced", "android_gib": 96, "macos_gib": 124},
+            ],
+            "wish": None,
+            "foreign_parts": [],
+            "coexist_plan": {"possible": False},
+            "android_boot_source": "active_slot",
+            "cross_slot_warning": None,
+        }
+
+        sent: list[dict] = []
+        spawned: list[str] = []
+
+        class _FakeThread:
+            def __init__(self, target=None, args=(), daemon=None, **kwargs):
+                self._target = target
+                self._args = args
+
+            def start(self) -> None:
+                name = getattr(self._target, "__name__", repr(self._target))
+                spawned.append(name)
+
+        app = yudi_setup.InstallerApp(info=dict(base_info), spawn_ui=False, send_cb=sent.append)
+        with mock.patch.object(yudi_setup.threading, "Thread", _FakeThread), \
+             mock.patch.object(yudi_setup, "read_battery_status", return_value={"battery": None, "charging": False}), \
+             mock.patch.object(yudi_setup, "haptics_pulse", return_value=False):
+            # 1. wifi_connect dispatches to run_connect_bg
+            app.handle_message({"action": "wifi_connect", "ssid": "TestNet", "psk": "12345678"}, async_scan=True)
+            self.assertEqual(spawned[-1], "run_connect_bg")
+
+            # 2. confirm sets _tx_active and dispatches to run_transaction_bg
+            app.handle_message({"action": "confirm"}, async_scan=True)
+            self.assertTrue(app._tx_active)
+            self.assertEqual(spawned[-1], "run_transaction_bg")
+
+            # 3. change_network during check phase cancels tx and requests wifi
+            app.handle_message({"action": "change_network"}, async_scan=True)
+            self.assertTrue(app._want_wifi_after_cancel)
+            self.assertTrue(app.cancel_evt.is_set())
+
+            # 4. change_network when idle navigates to wifi
+            app._tx_active = False
+            sent.clear()
+            app.handle_message({"action": "change_network"}, async_scan=True)
+            self.assertEqual(sent[-1]["screen"], "wifi")
+
+            # 5. back from confirm -> wifi -> layouts -> welcome
+            app.cur_screen = "confirm"
+            app.handle_message({"action": "back"}, async_scan=True)
+            self.assertEqual(sent[-1]["screen"], "wifi")
+            app.mode = "install"
+            app.handle_message({"action": "back"}, async_scan=True)
+            self.assertEqual(sent[-1]["screen"], "layouts")
+            app.handle_message({"action": "back"}, async_scan=True)
+            self.assertEqual(sent[-1]["screen"], "welcome")
+
+            # 6. retry navigates to welcome
+            sent.clear()
+            app.cur_screen = "error"
+            app.handle_message({"action": "retry"}, async_scan=True)
+            self.assertEqual(sent[-1]["screen"], "welcome")
+
+        self.assertNotIn("_late_batt", spawned)
+
+    def test_init_adsp_split_mdt_and_workflow_pd_mapper_closure(self) -> None:
+        init_path = INSTALLER / "backend/init"
+        subprocess.run(["sh", "-n", str(init_path)], check=True)
+        init_text = init_path.read_text(encoding="utf-8")
+
+        idx_symlink = init_text.index('ln -sf adsp.mdt "$YUDI_FW_DST/adsp.mbn"')
+        idx_qrtr_smd = init_text.index("modprobe qrtr-smd")
+        idx_pd_mapper = init_text.index("modprobe qcom_pd_mapper")
+        idx_q6v5_pas = init_text.index("modprobe qcom_q6v5_pas")
+        self.assertLess(idx_symlink, idx_q6v5_pas)
+        self.assertLess(idx_qrtr_smd, idx_q6v5_pas)
+        self.assertLess(idx_pd_mapper, idx_q6v5_pas)
+
+        # Execute ADSP symlink + offline remoteproc recovery logic under /bin/sh -eu
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            snippet = """set -eu
+if [ ! -f "$YUDI_FW_DST/adsp.mbn" ] && [ -f "$YUDI_FW_DST/adsp.mdt" ]; then
+    ln -sf adsp.mdt "$YUDI_FW_DST/adsp.mbn"
+fi
+for _rp in "$RP_ROOT"/remoteproc*; do
+    [ -d "$_rp" ] || continue
+    if [ "$(cat "$_rp/name" 2>/dev/null)" = "adsp" ] && [ "$(cat "$_rp/state" 2>/dev/null)" = "offline" ]; then
+        if [ -f "$YUDI_FW_DST/adsp.mdt" ]; then
+            echo "qcom/sm8475/Xiaomi/yudi/adsp.mdt" >"$_rp/firmware" 2>/dev/null || true
+        fi
+        echo start >"$_rp/state" 2>/dev/null || true
+    fi
+done
+"""
+            # (a) Split adsp.mdt without adsp.mbn + offline adsp remoteproc0
+            fw_a = tdp / "fw_a"
+            rp_a = tdp / "rp_a"
+            (fw_a).mkdir()
+            (rp_a / "remoteproc0").mkdir(parents=True)
+            (fw_a / "adsp.mdt").write_bytes(b"ELF_MDT")
+            (rp_a / "remoteproc0/name").write_text("adsp\n", encoding="utf-8")
+            (rp_a / "remoteproc0/state").write_text("offline\n", encoding="utf-8")
+            (rp_a / "remoteproc0/firmware").write_text("qcom/sm8475/Xiaomi/yudi/adsp.mbn\n", encoding="utf-8")
+            subprocess.run(
+                ["/bin/sh", "-eu", "-c", snippet],
+                env={**os.environ, "YUDI_FW_DST": str(fw_a), "RP_ROOT": str(rp_a)},
+                check=True,
+            )
+            self.assertTrue((fw_a / "adsp.mbn").is_symlink())
+            self.assertEqual(os.readlink(fw_a / "adsp.mbn"), "adsp.mdt")
+            self.assertEqual(
+                (rp_a / "remoteproc0/firmware").read_text(encoding="utf-8").strip(),
+                "qcom/sm8475/Xiaomi/yudi/adsp.mdt",
+            )
+            self.assertEqual((rp_a / "remoteproc0/state").read_text(encoding="utf-8").strip(), "start")
+
+            # (b) Real adsp.mbn + already-running adsp remoteproc0 + offline non-adsp remoteproc1 -> untouched
+            fw_b = tdp / "fw_b"
+            rp_b = tdp / "rp_b"
+            fw_b.mkdir()
+            (rp_b / "remoteproc0").mkdir(parents=True)
+            (rp_b / "remoteproc1").mkdir(parents=True)
+            (fw_b / "adsp.mbn").write_bytes(b"REAL_MBN")
+            (fw_b / "adsp.mdt").write_bytes(b"ELF_MDT")
+            (rp_b / "remoteproc0/name").write_text("adsp\n", encoding="utf-8")
+            (rp_b / "remoteproc0/state").write_text("running\n", encoding="utf-8")
+            (rp_b / "remoteproc0/firmware").write_text("orig.mbn\n", encoding="utf-8")
+            (rp_b / "remoteproc1/name").write_text("cdsp\n", encoding="utf-8")
+            (rp_b / "remoteproc1/state").write_text("offline\n", encoding="utf-8")
+            (rp_b / "remoteproc1/firmware").write_text("cdsp.mbn\n", encoding="utf-8")
+            subprocess.run(
+                ["/bin/sh", "-eu", "-c", snippet],
+                env={**os.environ, "YUDI_FW_DST": str(fw_b), "RP_ROOT": str(rp_b)},
+                check=True,
+            )
+            self.assertFalse((fw_b / "adsp.mbn").is_symlink())
+            self.assertEqual((fw_b / "adsp.mbn").read_bytes(), b"REAL_MBN")
+            self.assertEqual((rp_b / "remoteproc0/state").read_text(encoding="utf-8").strip(), "running")
+            self.assertEqual((rp_b / "remoteproc0/firmware").read_text(encoding="utf-8").strip(), "orig.mbn")
+            self.assertEqual((rp_b / "remoteproc1/state").read_text(encoding="utf-8").strip(), "offline")
+            self.assertEqual((rp_b / "remoteproc1/firmware").read_text(encoding="utf-8").strip(), "cdsp.mbn")
+
+        # Workflow closure & staging checks for qrtr-smd + qcom_pd_mapper
+        wf_text = (REPO / ".github/workflows/build-yudi-installer.yml").read_text(encoding="utf-8")
+        by_name = {s["name"]: s["run"] for s in _parse_workflow_steps(wf_text)}
+        stage_run = by_name["Stage kernel outputs from build or cache"]
+        self.assertIn("qcom_pd_mapper.ko*", stage_run)
+        self.assertIn("qrtr-smd.ko*", stage_run)
+
+        initramfs_run = by_name["Assemble ARM64 initramfs & pack Android boot v2 yudi-installer.img"]
+        self.assertIn('"qrtr-smd"', initramfs_run)
+        self.assertIn('"qcom_pd_mapper"', initramfs_run)
+        self.assertIn('modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qrtr-smd', initramfs_run)
+        self.assertIn('modprobe -C /tmp/empty-modprobe.d -d "$ROOT" -S "$KREL" --show-depends qcom_pd_mapper', initramfs_run)
 
 
 if __name__ == "__main__":

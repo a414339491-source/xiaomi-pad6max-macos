@@ -240,6 +240,9 @@ if [ -b /dev/disk/by-partlabel/persist ]; then
         umount -l /mnt/persist 2>/dev/null || true
     fi
 fi
+if [ ! -f "$YUDI_FW_DST/adsp.mbn" ] && [ -f "$YUDI_FW_DST/adsp.mdt" ]; then
+    ln -sf adsp.mdt "$YUDI_FW_DST/adsp.mbn"
+fi
 ls -lh /lib/firmware/qcom/sm8475/Xiaomi/yudi/ 2>/dev/null || true
 
 # 4. Load Wi-Fi crypto algorithms, PCIe WCN6855 pwrctrl, QRTR-MHI (QMI transport), Touch (yudi_nt36532), and Wi-Fi (ath11k_pci)
@@ -248,7 +251,18 @@ for _c in michael_mic ccm gcm cmac ctr aes_generic ghash_generic libarc4; do
 done
 modprobe pci-pwrctrl-pwrseq 2>&1 || true
 modprobe qrtr-mhi 2>&1 || true
+modprobe qrtr-smd 2>&1 || true
+modprobe qcom_pd_mapper 2>&1 || true
 modprobe qcom_q6v5_pas 2>&1 || true
+for _rp in /sys/class/remoteproc/remoteproc*; do
+    [ -d "$_rp" ] || continue
+    if [ "$(cat "$_rp/name" 2>/dev/null)" = "adsp" ] && [ "$(cat "$_rp/state" 2>/dev/null)" = "offline" ]; then
+        if [ -f "$YUDI_FW_DST/adsp.mdt" ]; then
+            echo "qcom/sm8475/Xiaomi/yudi/adsp.mdt" >"$_rp/firmware" 2>/dev/null || true
+        fi
+        echo start >"$_rp/state" 2>/dev/null || true
+    fi
+done
 modprobe qcom_battmgr 2>&1 || true
 modprobe ucsi_glink 2>&1 || true
 modprobe yudi_nt36532 2>&1 || true
@@ -268,7 +282,7 @@ ls -la /dev/input/ 2>/dev/null || true
 echo "Framebuffer:"
 ls -la /dev/fb* 2>/dev/null || true
 echo "Key dmesg lines:"
-dmesg | grep -iE "simple-framebuffer|fb0|ath11k|wcn6855|pcie|nt36532|spi|ufs|dwc3|eusb2|gadget|error|fail" | tail -n 60 || true
+dmesg | grep -iE "simple-framebuffer|fb0|ath11k|wcn6855|pcie|nt36532|spi|ufs|dwc3|eusb2|gadget|remoteproc|adsp|battmgr|pmic_glink|pd_mapper|ucsi|error|fail" | tail -n 60 || true
 
 # 5. Bring up USB-C Gadget ACM (/dev/ttyGS0) so PC can inspect logs & shell over USB-C
 mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
@@ -291,6 +305,14 @@ if [ -d /sys/kernel/config/usb_gadget ]; then
     [ -n "$UDC" ] && echo "$UDC" >"$G/UDC" 2>/dev/null || true
     echo "USB Gadget bound to UDC=$UDC"
 fi
+
+# Wait briefly (max 3s) for ADSP PMIC GLINK battery telemetry before launching UI
+for _b in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    for _cap in /sys/class/power_supply/*/capacity; do
+        [ -r "$_cap" ] && cat "$_cap" >/dev/null 2>&1 && break 2
+    done
+    sleep 0.25
+done
 
 # 6. Start the on-tablet LVGL Touch Installer backend
 if [ -f /opt/yudi/yudi_setup.py ]; then

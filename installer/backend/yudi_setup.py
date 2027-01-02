@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -45,10 +46,37 @@ MIN_BATTERY_PCT = 30
 SUPPORTED_MODES = ("install", "reinstall-macos", "update", "update-installer", "restore-android")
 
 
+def _read_sysfs_text(path: str | os.PathLike[str], max_bytes: int = 65536) -> str | None:
+    """Read sysfs/procfs text safely without Python buffered I/O EAGAIN TypeError."""
+    fd = -1
+    buf = bytearray()
+    try:
+        fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        while len(buf) < max_bytes:
+            chunk = os.read(fd, min(4096, max_bytes - len(buf)))
+            if not chunk:
+                break
+            if isinstance(chunk, (bytes, bytearray)):
+                buf.extend(chunk)
+    except OSError:
+        if not buf:
+            return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return bytes(buf).decode("utf-8", errors="ignore")
+
+
 def detect_ram_gib(meminfo_path: str | os.PathLike[str] = "/proc/meminfo") -> int:
     """Map Linux MemTotal back to Xiaomi Pad 6 Max 14 physical RAM SKU (8 / 12 / 16 GB)."""
     try:
-        for line in Path(meminfo_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        text = _read_sysfs_text(meminfo_path)
+        if text is None:
+            return 12
+        for line in text.splitlines():
             if line.startswith("MemTotal:"):
                 gib = int(line.split()[1]) / (1024.0 * 1024.0)
                 if gib <= 8.5:
@@ -75,30 +103,28 @@ def read_battery_status(
         for entry in sorted(ps_root.iterdir()):
             if not entry.is_dir():
                 continue
-            try:
-                ptype = (entry / "type").read_text(encoding="utf-8", errors="ignore").strip().lower()
-            except OSError:
+            raw_type = _read_sysfs_text(entry / "type")
+            if raw_type is None:
                 continue
+            ptype = raw_type.strip().lower()
             if ptype == "battery":
-                try:
-                    cap_txt = (entry / "capacity").read_text(encoding="utf-8", errors="ignore").strip()
-                    capacity = max(0, min(100, int(cap_txt)))
-                except (OSError, ValueError):
-                    pass
-                try:
-                    st = (entry / "status").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                raw_cap = _read_sysfs_text(entry / "capacity")
+                if raw_cap is not None:
+                    try:
+                        capacity = max(0, min(100, int(raw_cap.strip())))
+                    except ValueError:
+                        pass
+                raw_st = _read_sysfs_text(entry / "status")
+                if raw_st is not None:
+                    st = raw_st.strip().lower()
                     if st in ("charging", "full"):
                         charging = True
                     elif st in ("discharging", "not charging"):
                         charging = False
-                except OSError:
-                    pass
             elif ptype in ("usb", "mains"):
-                try:
-                    if (entry / "online").read_text(encoding="utf-8", errors="ignore").strip() == "1":
-                        usb_online = True
-                except OSError:
-                    pass
+                raw_online = _read_sysfs_text(entry / "online")
+                if raw_online is not None and raw_online.strip() == "1":
+                    usb_online = True
 
     if charging is None:
         if usb_online:
@@ -107,13 +133,10 @@ def read_battery_status(
             udc_root = Path(udc_dir)
             if udc_root.is_dir():
                 for udc in udc_root.iterdir():
-                    try:
-                        state = (udc / "state").read_text(encoding="utf-8", errors="ignore").strip().lower()
-                        if state == "configured":
-                            charging = True
-                            break
-                    except OSError:
-                        pass
+                    raw_state = _read_sysfs_text(udc / "state")
+                    if raw_state is not None and raw_state.strip().lower() == "configured":
+                        charging = True
+                        break
             if charging is None:
                 charging = False
 
@@ -155,13 +178,11 @@ def detect_installer_wish(cmdline_path: str | os.PathLike[str] = "/proc/cmdline"
     env_wish = (os.environ.get("INSTALLER_WISH") or "").strip()
     if env_wish:
         return env_wish
-    try:
-        text = Path(cmdline_path).read_text(encoding="utf-8", errors="ignore")
+    text = _read_sysfs_text(cmdline_path)
+    if text is not None:
         m = re.search(r"(?:^|\s)yudi\.wish=([A-Za-z0-9_-]+)", text)
         if m:
             return m.group(1)
-    except OSError:
-        pass
     return None
 
 
@@ -171,14 +192,19 @@ def read_device_info(
     ps_dir: str | os.PathLike[str] = "/sys/class/power_supply",
     part_dir: str | os.PathLike[str] = "/dev/disk/by-partlabel",
     disk_path: str | os.PathLike[str] = "/dev/sda",
+    udc_dir: str | os.PathLike[str] = "/sys/class/udc",
+    cmdline_path: str | os.PathLike[str] = "/proc/cmdline",
+    sda_size_path: str | os.PathLike[str] = "/sys/class/block/sda/size",
 ) -> dict:
     ram_gb = detect_ram_gib(meminfo_path)
 
     disk_gb = 256
     try:
-        sec = int(Path("/sys/class/block/sda/size").read_text().strip())
-        gb = round(sec * 512 / (1000 ** 3))
-        disk_gb = 1024 if gb > 700 else (512 if gb > 350 else 256)
+        raw_sec = _read_sysfs_text(sda_size_path)
+        if raw_sec is not None:
+            sec = int(raw_sec.strip())
+            gb = round(sec * 512 / (1000 ** 3))
+            disk_gb = 1024 if gb > 700 else (512 if gb > 350 else 256)
     except Exception:
         pass
 
@@ -244,7 +270,7 @@ def read_device_info(
             },
         }
 
-    batt = read_battery_status(ps_dir=ps_dir)
+    batt = read_battery_status(ps_dir=ps_dir, udc_dir=udc_dir)
     usable_gib = max(96, int(disk_gb * 0.86))
     foreign_parts: list[str] = []
     coexist_plan: dict = {"possible": False, "strategy": "insufficient_space", "macos_gib": 0, "android_gib": 0, "foreign_names": []}
@@ -276,7 +302,7 @@ def read_device_info(
         "boot_kind": boot_info.get("kind", "unknown"),
         "default_system": boot_info.get("default_system", "macos"),
         "presets": yudi_disk.partition_presets(usable_gib),
-        "wish": detect_installer_wish(),
+        "wish": detect_installer_wish(cmdline_path),
         "foreign_parts": foreign_parts,
         "coexist_plan": coexist_plan,
         "android_boot_source": android_boot_source,
@@ -307,6 +333,7 @@ class InstallerApp:
         self._tx_ever_wrote = False
         self._want_wifi_after_cancel = False
         self._gpt_damaged = False
+        self._update_check_result: dict | None = None
         self._send_cb = send_cb
         self.ui = None
 
@@ -323,15 +350,18 @@ class InstallerApp:
                 bufsize=1,
             )
 
+    def _send_locked(self, obj: dict) -> None:
+        if "screen" in obj:
+            self.cur_screen = obj["screen"]
+        if self._send_cb is not None:
+            self._send_cb(obj)
+        elif self.ui is not None and self.ui.stdin:
+            self.ui.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self.ui.stdin.flush()
+
     def send(self, obj: dict) -> None:
         with self.lock:
-            if "screen" in obj:
-                self.cur_screen = obj["screen"]
-            if self._send_cb is not None:
-                self._send_cb(obj)
-            elif self.ui is not None and self.ui.stdin:
-                self.ui.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                self.ui.stdin.flush()
+            self._send_locked(obj)
 
     def available_modes(self) -> list[str]:
         inst = self.info.get("installed")
@@ -341,9 +371,8 @@ class InstallerApp:
             return ["update", "install", "update-installer"]
         return ["install", "update-installer"]
 
-    def show_welcome(self, update_check: dict | None = None) -> None:
-        self.info.update(read_battery_status())
-        self.send({
+    def _build_welcome_payload(self, update_check: dict | None = None) -> dict:
+        return {
             "screen": "welcome",
             "device": {
                 "model": self.info["model"],
@@ -364,7 +393,41 @@ class InstallerApp:
             "wish": self.info.get("wish"),
             "change": None,
             "update_check": update_check,
-        })
+        }
+
+    def show_welcome(self, update_check: dict | None = None) -> None:
+        batt = read_battery_status()
+        with self.lock:
+            self._update_check_result = update_check
+            self.info.update(batt)
+            self._send_locked(self._build_welcome_payload(update_check=update_check))
+
+    def _refresh_welcome_if_active(self, batt: dict, update_check: dict | None = None) -> bool:
+        with self.lock:
+            if self.cur_screen != "welcome" or self._tx_active or self._gpt_damaged:
+                return False
+            self.info.update(batt)
+            uc = update_check if update_check is not None else self._update_check_result
+            self._send_locked(self._build_welcome_payload(update_check=uc))
+            return True
+
+    def _poll_late_battery(
+        self,
+        attempts: int = 8,
+        interval_s: float = 1.0,
+        ps_dir: str | os.PathLike[str] = "/sys/class/power_supply",
+        udc_dir: str | os.PathLike[str] = "/sys/class/udc",
+    ) -> bool:
+        for _ in range(attempts):
+            with self.lock:
+                if self.cur_screen != "welcome" or self._tx_active or self._gpt_damaged:
+                    return False
+            if interval_s > 0:
+                time.sleep(interval_s)
+            batt = read_battery_status(ps_dir=ps_dir, udc_dir=udc_dir)
+            if batt.get("battery") is not None:
+                return self._refresh_welcome_if_active(batt)
+        return False
 
     def scan_wifi(self) -> list[dict]:
         nets = []
@@ -900,9 +963,10 @@ class InstallerApp:
             with self.lock:
                 if self._tx_active:
                     return
-            if self.cur_screen == "confirm":
+                cur = self.cur_screen
+            if cur == "confirm":
                 self.show_wifi()
-            elif self.cur_screen == "wifi" and self.mode == "install":
+            elif cur == "wifi" and self.mode == "install":
                 self.show_layouts()
             else:
                 self.show_welcome()
@@ -951,6 +1015,13 @@ class InstallerApp:
                 threading.Thread(target=_scan_wish, daemon=True).start()
             return
         self.show_welcome()
+        if async_scan and self.info.get("battery") is None:
+            def _late_batt():
+                try:
+                    self._poll_late_battery()
+                except Exception:
+                    pass
+            threading.Thread(target=_late_batt, daemon=True).start()
 
     def loop(self) -> int:
         self.start_initial_screen()
