@@ -76,7 +76,7 @@ index a16dfe3..8e73f5e 100644
 +    };
 +    auto *sc = static_cast<SyncScratch *>(native_aks_keybag_alloc_scratch(sizeof(SyncScratch)));
 +    if (!sc) return;
-+    memset(sc, 0, sizeof(*sc));
++    memset(static_cast<void *>(sc), 0, sizeof(*sc));
 +    auto releaseScratch = [&]() {
 +        unixnu::aks_crypto::wipeMemory(sc, sizeof(*sc));
 +        native_aks_keybag_free_scratch(sc, sizeof(*sc));

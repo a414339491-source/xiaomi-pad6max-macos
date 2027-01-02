@@ -28,17 +28,17 @@ from yudi_lab import macos_preflight  # noqa: E402
 
 
 def _find_upstream_aks() -> Path:
-    env_dir = os.environ.get("AKS_UPSTREAM_DIR")
+    env_dir = os.environ.get("AKS_UPSTREAM_DIR", "").strip()
     if env_dir:
-        candidates = [Path(env_dir)]
+        candidates = [Path(env_dir).resolve()]
     else:
         candidates = [
-            REPO.parent / "UniXNU" / "drivers" / "AppleKeyStoreState",
-            REPO.parent / "AppleKeyStoreState",
-            REPO.parent / "upstream" / "UniXNU" / "drivers" / "AppleKeyStoreState",
-            REPO.parent / "upstream" / "AppleKeyStoreState",
-            Path("/tmp/aks-25b0619f-verify/drivers/AppleKeyStoreState"),
-            Path("/tmp/aks-25b0619f-verify"),
+            (REPO.parent / "UniXNU" / "drivers" / "AppleKeyStoreState").resolve(),
+            (REPO.parent / "AppleKeyStoreState").resolve(),
+            (REPO.parent / "upstream" / "UniXNU" / "drivers" / "AppleKeyStoreState").resolve(),
+            (REPO.parent / "upstream" / "AppleKeyStoreState").resolve(),
+            Path("/tmp/aks-25b0619f-verify/drivers/AppleKeyStoreState").resolve(),
+            Path("/tmp/aks-25b0619f-verify").resolve(),
         ]
     for c in candidates:
         if not ((c / "NativeKeyStoreEvents.cpp").is_file() and (c / "NativeKeyStoreKeybag.h").is_file()):
@@ -47,11 +47,16 @@ def _find_upstream_aks() -> Path:
             probe = subprocess.run(
                 ["git", "-C", str(c), "cat-file", "-e", f"{PATCH.AKS_PINNED_SHA}^{{commit}}"],
                 capture_output=True,
+                check=False,
             )
             if probe.returncode == 0:
                 return c
         elif (c / "NativeKeyStorePasscodePolicy.h").is_file() and (c / "NativeKeyStoreRefKey.h").is_file():
             return c
+    if env_dir:
+        raise unittest.SkipTest(
+            f"AppleKeyStoreState@25b0619f not found at AKS_UPSTREAM_DIR={candidates[0]}"
+        )
     raise unittest.SkipTest(
         "AppleKeyStoreState@25b0619f source directory not found (set AKS_UPSTREAM_DIR)."
     )
@@ -810,14 +815,18 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
                 ["git", "-C", str(src), "rev-parse", "--absolute-git-dir"],
                 text=True,
             ).strip()
-            aks.parent.mkdir(parents=True, exist_ok=True)
+            aks.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(aks), "init", "-q"], check=True)
             subprocess.run(
-                ["git", "clone", "--quiet", "--no-checkout", src_git_dir, str(aks)],
+                [
+                    "git", "-C", str(aks), "-c", "protocol.file.allow=always",
+                    "fetch", "--quiet", "--depth=1", src_git_dir, PATCH.AKS_PINNED_SHA,
+                ],
                 check=True,
                 capture_output=True,
             )
             subprocess.run(
-                ["git", "-C", str(aks), "checkout", "--quiet", "--force", PATCH.AKS_PINNED_SHA],
+                ["git", "-C", str(aks), "checkout", "--quiet", "--force", "--detach", PATCH.AKS_PINNED_SHA],
                 check=True,
                 capture_output=True,
             )
@@ -845,6 +854,8 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
             self.assertNotIn("outRaw[3584]", ev_txt)
             self.assertNotIn("oldBuf[kMaxPasscodeBytes]", ev_txt)
             self.assertNotIn("newBuf[kMaxPasscodeBytes]", ev_txt)
+            self.assertIn("memset(static_cast<void *>(sc), 0, sizeof(*sc));", ev_txt)
+            self.assertNotIn("\n    memset(sc, 0, sizeof(*sc));", ev_txt)
             # Only the single member `SlotImage slot_ = {};` is allowed as a raw SlotImage declaration
             raw_slot_decls = re.findall(r"^\s+SlotImage\s+\w+", kb_txt, re.MULTILINE)
             self.assertEqual(raw_slot_decls, ["    SlotImage slot_"], f"unexpected raw SlotImage decls: {raw_slot_decls}")
@@ -854,6 +865,55 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
             (inc / "IOKit").mkdir(parents=True)
             (inc / "IOKit" / "IOService.h").write_text(IOKIT_STUB_HEADER, encoding="utf-8")
             (inc / "IOKit" / "IOUserClient.h").write_text(IOUSERCLIENT_STUB_HEADER, encoding="utf-8")
+            memcall_guard = tdp / "memcall_guard.h"
+            memcall_guard.write_text(
+                "#pragma once\n"
+                "#include <stddef.h>\n"
+                "#include <string.h>\n"
+                "#include <type_traits>\n"
+                "namespace yudi_memcall_guard {\n"
+                "template <typename T>\n"
+                "static inline void *checked_memset(T *dst, int c, size_t n) {\n"
+                "    static_assert(std::is_void_v<T> || std::is_trivially_copyable_v<T>,\n"
+                "                  \"non-trivial type passed to memset (-Wnontrivial-memcall)\");\n"
+                "    return __builtin_memset(static_cast<void *>(dst), c, n);\n"
+                "}\n"
+                "template <typename D, typename S>\n"
+                "static inline void *checked_memcpy(D *dst, const S *src, size_t n) {\n"
+                "    static_assert((std::is_void_v<D> || std::is_trivially_copyable_v<D>) &&\n"
+                "                  (std::is_void_v<S> || std::is_trivially_copyable_v<S>),\n"
+                "                  \"non-trivial type passed to memcpy (-Wnontrivial-memcall)\");\n"
+                "    return __builtin_memcpy(static_cast<void *>(dst), static_cast<const void *>(src), n);\n"
+                "}\n"
+                "template <typename D, typename S>\n"
+                "static inline void *checked_memmove(D *dst, const S *src, size_t n) {\n"
+                "    static_assert((std::is_void_v<D> || std::is_trivially_copyable_v<D>) &&\n"
+                "                  (std::is_void_v<S> || std::is_trivially_copyable_v<S>),\n"
+                "                  \"non-trivial type passed to memmove (-Wnontrivial-memcall)\");\n"
+                "    return __builtin_memmove(static_cast<void *>(dst), static_cast<const void *>(src), n);\n"
+                "}\n"
+                "}  // namespace yudi_memcall_guard\n"
+                "#undef memset\n"
+                "#undef memcpy\n"
+                "#undef memmove\n"
+                "#define memset(dst, c, n) ::yudi_memcall_guard::checked_memset((dst), (c), (n))\n"
+                "#define memcpy(dst, src, n) ::yudi_memcall_guard::checked_memcpy((dst), (src), (n))\n"
+                "#define memmove(dst, src, n) ::yudi_memcall_guard::checked_memmove((dst), (src), (n))\n",
+                encoding="utf-8",
+            )
+            # Enforce Xcode 26 / Clang 17+ -Werror,-Wnontrivial-memcall across the full patched TU
+            subprocess.run(
+                [
+                    "xcrun", "clang++", "-std=c++17", "-target", "arm64e-apple-macos15",
+                    "-O2", "-fno-exceptions", "-fno-rtti", "-mgeneral-regs-only",
+                    "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                    "-DNATIVE_AKS_HOST_TEST=1", "-DNATIVE_AKS_SECURETOKEN=1", "-DXNU_TARGET_OS_OSX=1",
+                    "-include", str(memcall_guard),
+                    "-I", str(inc), "-I", str(aks),
+                    str(aks / "NativeKeyStoreEvents.cpp"),
+                ],
+                check=True,
+            )
             for target in ("arm64-apple-macos15", "arm64e-apple-macos15"):
                 for opt in ("-O2", "-Os", "-Oz"):
                     obj = tdp / f"NativeKeyStoreEvents_{target.split('-')[0]}_{opt[1:]}.o"
@@ -955,8 +1015,9 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
                         capture_output=True,
                     )
                     (aks / "NativeKeyStoreEvents.cpp").write_text("// dirty\n", encoding="utf-8")
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaises(RuntimeError) as cm:
                         PATCH.patch_apple_keystore_pr10(u)
+                    self.assertIn("refusing to reset dirty tree", str(cm.exception))
 
         # 5d. Workflow CI guards: build-yudi-macos-26C5035r.yml pins & patches before fetch; selfhosted sets AKS_UPSTREAM_DIR
         wf_macos = (REPO / ".github" / "workflows" / "build-yudi-macos-26C5035r.yml").read_text(encoding="utf-8")
@@ -1034,83 +1095,124 @@ class TestAksSecureTokenAndKeybag25b0619f(unittest.TestCase):
         rep_bad = macos_preflight.audit_macos_board(board_bad, defcfg_txt)
         self.assertTrue(any("no-effaceable-storage" in e for e in rep_bad["errors"]))
 
-    def test_6_git_submodule_relative_gitdir_and_shallow_depth1_staging(self) -> None:
+    def test_6_shallow_git_submodule_staging_and_offpin_recovery(self) -> None:
+        # Nonexistent AKS_UPSTREAM_DIR -> SkipTest
         with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": "/tmp/nonexistent-aks"}, clear=False):
             with self.assertRaises(unittest.SkipTest):
                 _find_upstream_aks()
 
-        try:
-            real_src = _find_upstream_aks()
-        except unittest.SkipTest:
-            real_src = None
+        # Unpinned directory inside a parent git superproject (upward-walk guard) -> SkipTest
+        with tempfile.TemporaryDirectory(prefix="yudi-aks-upwalk-", dir="/tmp") as up_td:
+            up_root = Path(up_td) / "super"
+            unpinned_aks = up_root / "drivers" / "AppleKeyStoreState"
+            unpinned_aks.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(up_root), "init", "-q", "-b", "main"], check=True)
+            (unpinned_aks / "NativeKeyStoreEvents.cpp").write_text("// stub\n", encoding="utf-8")
+            (unpinned_aks / "NativeKeyStoreKeybag.h").write_text("// stub\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": str(unpinned_aks)}, clear=False):
+                with self.assertRaises(unittest.SkipTest):
+                    _find_upstream_aks()
 
-        if real_src is None or not (real_src / ".git").exists():
-            self.skipTest("AppleKeyStoreState@25b0619f git repo not present for submodule/shallow test")
+        src = _find_upstream_aks()
+        if not (src / ".git").exists():
+            self.skipTest("git checkout required")
 
         with tempfile.TemporaryDirectory(prefix="yudi-aks-submod-", dir="/tmp") as td:
             tdp = Path(td)
-            real_git_dir = subprocess.check_output(
-                ["git", "-C", str(real_src), "rev-parse", "--absolute-git-dir"],
+            origin_git = tdp / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin_git)], check=True)
+            src_git_dir = subprocess.check_output(
+                ["git", "-C", str(src), "rev-parse", "--absolute-git-dir"],
                 text=True,
             ).strip()
-            # Create a --depth=1 shallow clone at AKS_PINNED_SHA inside a real git superproject
-            # with a relative-gitdir submodule (.git file pointing to ../../.git/modules/...)
-            shallow = tdp / "shallow_work"
             subprocess.run(
-                ["git", "clone", "--quiet", "--depth=1", f"file://{real_git_dir}", str(shallow)],
+                [
+                    "git", "-C", str(origin_git), "-c", "protocol.file.allow=always",
+                    "fetch", "--depth=1", src_git_dir, PATCH.AKS_PINNED_SHA,
+                ],
                 check=True,
                 capture_output=True,
             )
-            probe = subprocess.run(
-                ["git", "-C", str(shallow), "cat-file", "-e", f"{PATCH.AKS_PINNED_SHA}^{{commit}}"],
-                capture_output=True,
-            )
-            if probe.returncode != 0:
-                subprocess.run(
-                    ["git", "-C", str(shallow), "fetch", "--quiet", "--depth=1", "origin", PATCH.AKS_PINNED_SHA],
-                    check=True,
-                    capture_output=True,
-                )
-                subprocess.run(
-                    ["git", "-C", str(shallow), "checkout", "--quiet", "--force", PATCH.AKS_PINNED_SHA],
-                    check=True,
-                    capture_output=True,
-                )
-            super_root = tdp / "ci_ws" / "UniXNU"
-            super_root.mkdir(parents=True)
-            subprocess.run(["git", "init", "--quiet", str(super_root)], check=True, capture_output=True)
-            submod_git = super_root / ".git" / "modules" / "drivers" / "AppleKeyStoreState"
-            submod_git.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(shallow / ".git"), str(submod_git))
-            submod_dir = super_root / "drivers" / "AppleKeyStoreState"
-            submod_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(shallow), str(submod_dir))
-            (submod_dir / ".git").write_text(
-                "gitdir: ../../.git/modules/drivers/AppleKeyStoreState\n",
-                encoding="utf-8",
+            subprocess.run(
+                ["git", "-C", str(origin_git), "update-ref", "refs/heads/main", PATCH.AKS_PINNED_SHA],
+                check=True,
             )
 
-            with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": str(submod_dir)}, clear=False):
-                self.assertEqual(_find_upstream_aks(), submod_dir)
-                stage_td = tdp / "staged"
-                stage_td.mkdir()
-                u = self._stage_patched_aks(stage_td)
-                PATCH.patch_apple_keystore_pr10(u)
-                aks = u / "drivers" / "AppleKeyStoreState"
-                self.assertTrue((aks / "NativeKeyStoreSecureToken.h").is_file())
+            ws_unixnu = tdp / "ws" / "UniXNU"
+            ws_unixnu.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(ws_unixnu), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(ws_unixnu), "-c", "protocol.file.allow=always",
+                    "submodule", "add", "--depth=1", "-b", "main", f"file://{origin_git}", "drivers/AppleKeyStoreState",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            sub = ws_unixnu / "drivers" / "AppleKeyStoreState"
+            subprocess.run(
+                ["git", "-C", str(sub), "checkout", "--force", "--detach", PATCH.AKS_PINNED_SHA],
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue((sub / ".git").is_file(), "expected gitdir: file in submodule checkout")
+            depth_count = subprocess.check_output(
+                ["git", "-C", str(sub), "rev-list", "--count", "HEAD"],
+                text=True,
+            ).strip()
+            self.assertEqual(depth_count, "1", "expected parentless --depth=1 shallow submodule")
+            parent_chk = subprocess.run(
+                ["git", "-C", str(sub), "rev-parse", "--verify", "HEAD~1"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(parent_chk.returncode, 0, "expected parentless --depth=1 shallow submodule")
+
+            # Pollute submodule with untracked noise + tracked modification
+            (sub / "DIRTY_NOISE.txt").write_text("noise\n", encoding="utf-8")
+            ev_path = sub / "NativeKeyStoreEvents.cpp"
+            ev_path.write_text(ev_path.read_text(encoding="utf-8") + "\n// dirty comment\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"AKS_UPSTREAM_DIR": str(sub)}, clear=False):
+                self.assertEqual(_find_upstream_aks(), sub.resolve())
+                # 1. Clean isolated staging from dirty shallow gitdir: submodule
+                u = self._stage_patched_aks(tdp / "run1")
+                staged_aks = u / "drivers" / "AppleKeyStoreState"
+                self.assertTrue((staged_aks / ".git").is_dir())
+                self.assertFalse((staged_aks / "DIRTY_NOISE.txt").exists())
+                self.assertTrue((staged_aks / "NativeKeyStoreSecureToken.h").is_file())
+                head = subprocess.check_output(["git", "-C", str(staged_aks), "rev-parse", "HEAD"], text=True).strip()
+                self.assertEqual(head, PATCH.AKS_PINNED_SHA)
+
+                # 2. Clean off-pin recovery
+                subprocess.run(["git", "-C", str(staged_aks), "checkout", "--", "."], check=True)
+                subprocess.run(["git", "-C", str(staged_aks), "clean", "-fdx"], check=True, capture_output=True)
                 subprocess.run(
                     [
-                        "git", "-C", str(aks),
-                        "-c", "user.name=yudi-test",
-                        "-c", "user.email=test@yudi.local",
-                        "commit", "--quiet", "--allow-empty", "-m", "non-pinned-head",
+                        "git", "-C", str(staged_aks),
+                        "-c", "user.name=test", "-c", "user.email=test@yudi.local",
+                        "commit", "--allow-empty", "-q", "-m", "off-pin-clean",
                     ],
                     check=True,
-                    capture_output=True,
                 )
-                (aks / "NativeKeyStoreEvents.cpp").write_text("// dirty\n", encoding="utf-8")
-                with self.assertRaises(RuntimeError):
+                PATCH.patch_apple_keystore_pr10(u)
+                head2 = subprocess.check_output(["git", "-C", str(staged_aks), "rev-parse", "HEAD"], text=True).strip()
+                self.assertEqual(head2, PATCH.AKS_PINNED_SHA)
+                self.assertTrue((staged_aks / "NativeKeyStoreSecureToken.h").is_file())
+
+                # 3. Dirty off-pin fail-closed
+                subprocess.run(
+                    [
+                        "git", "-C", str(staged_aks),
+                        "-c", "user.name=test", "-c", "user.email=test@yudi.local",
+                        "commit", "--allow-empty", "-q", "-m", "off-pin-dirty",
+                    ],
+                    check=True,
+                )
+                (staged_aks / "NativeKeyStoreEvents.cpp").write_text("// dirty\n", encoding="utf-8")
+                with self.assertRaises(RuntimeError) as cm:
                     PATCH.patch_apple_keystore_pr10(u)
+                self.assertIn("refusing to reset dirty tree", str(cm.exception))
 
 
 if __name__ == "__main__":

@@ -1169,6 +1169,16 @@ probe_txt = probe_txt.replace(
 )
 require('native_legacy_display_static_init();' in probe_txt,
         'LegacyDisplayProbe.cpp missing native_legacy_display_static_init call')
+static_init_decl = 'extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");'
+require(static_init_decl in probe_txt,
+        'LegacyDisplayProbe.cpp missing native_legacy_display_static_init declaration')
+probe_txt = probe_txt.replace(
+    static_init_decl,
+    static_init_decl + '\n'
+    'extern "C" void sheng_ext_display_register(void);\n'
+    'extern "C" int sheng_ext_display_probe(void);',
+    1,
+)
 probe_txt = probe_txt.replace(
     'native_legacy_display_static_init();',
     'native_legacy_display_static_init();\n    sheng_ext_display_register();',
