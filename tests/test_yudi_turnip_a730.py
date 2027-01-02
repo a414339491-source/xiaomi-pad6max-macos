@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Unit + host C++ tests for TurnipMetal A730 (SM8475 / yudi) kernel & userspace port."""
+"""Unit + host C++ tests for TurnipMetal v1.3.0 A730 (SM8475 / yudi) kernel & userspace port."""
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,7 +13,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-REF_TURNIP = Path("/Users/apple/.gemini/antigravity/scratch/ref-turnipmetal")
+PINNED_TURNIP_SHA = "0ed185c6b13607e8f5697b3bb485465b33c7b031"
 sys.path.insert(0, str(REPO / "scripts"))
 
 import patch_turnipmetal_a730 as tm_patch  # noqa: E402
@@ -181,8 +184,125 @@ int main() {
 '''
 
 
+SURFACE_PIXELS_TEST_CPP = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "SurfacePixels.h"
+
+struct Mode {
+    uint64_t width;
+    uint64_t height;
+    bool fitsWithTightAlloc;
+};
+
+int main() {
+    // All 5 yudi 16:10 Retina HiDPI backing resolutions (2.0x of 1024x640..1920x1200)
+    const Mode modes[] = {
+        {2048, 1280, true},
+        {2560, 1600, true},
+        {2880, 1800, false},
+        {3360, 2100, false},
+        {3840, 2400, true},
+    };
+    const uint32_t compTypes[] = {SurfaceCompressionAgx, SurfaceCompressionUniversal};
+
+    for (uint32_t comp : compTypes) {
+        for (const Mode &m : modes) {
+            const uint64_t rowBytes = m.width * 4u;
+            const uint64_t flagsRow = surfaceAlign(surfaceAlign(m.width, 16) / 16, 64);
+            const uint64_t flags = surfaceAlign(flagsRow * surfaceAlign(surfaceAlign(m.height, 4) / 4, 16), 4096);
+            const uint64_t ubwcRow = surfaceAlign(rowBytes, 256);
+            const uint64_t tiles = surfaceAlign(ubwcRow * surfaceAlign(m.height, 16), 4096);
+            const uint64_t allocWithMeta = flags + tiles;
+
+            // Unpatched pixelsOf() passes IOSurfaceGetAllocSize(surface):
+            // 1) With standard compressed IOSurface allocation (flags + tiles), UBWC is enabled on all 5 modes.
+            SurfacePlane unpatchedFull = {
+                .offset = 0,
+                .width = m.width,
+                .height = m.height,
+                .bytesPerRow = rowBytes,
+                .bytesPerElement = 4,
+                .elementPixels = 1,
+                .compressionType = comp,
+                .planes = 1,
+                .surfaceBytes = allocWithMeta,
+            };
+            SurfacePixels gotUnpatchedFull = surfacePixels(unpatchedFull);
+            assert(gotUnpatchedFull.flagsBytesPerRow != 0);
+            assert(gotUnpatchedFull.flagsBytes == flags);
+            assert(gotUnpatchedFull.offset == flags);
+
+            // 2) Even with a tight +160 KiB metadata slack over linear size, 2048x1280 / 2560x1600 / 3840x2400
+            //    already have 256B-aligned rows & 16-aligned heights so unpatched pixelsOf enables 10-bit UBWC!
+            SurfacePlane unpatchedTight = unpatchedFull;
+            unpatchedTight.surfaceBytes = rowBytes * m.height + 163840u;
+            SurfacePixels gotUnpatchedTight = surfacePixels(unpatchedTight);
+            if (m.fitsWithTightAlloc) {
+                assert(gotUnpatchedTight.flagsBytesPerRow != 0);
+            }
+
+            // Patched pixelsOf() passes .surfaceBytes = 0:
+            // Guarantees linear scanout (flagsBytesPerRow == 0) and exact linear bytesPerRow on ALL 5 modes!
+            SurfacePlane patched = unpatchedFull;
+            patched.surfaceBytes = 0;
+            SurfacePixels gotPatched = surfacePixels(patched);
+            assert(gotPatched.flagsBytesPerRow == 0);
+            assert(gotPatched.flagsBytes == 0);
+            assert(gotPatched.offset == 0);
+            assert(gotPatched.bytesPerPixel == 4);
+            const uint64_t expectedLinearRow = (comp == SurfaceCompressionAgx) ? rowBytes : surfaceAlign(rowBytes, 64);
+            assert(gotPatched.bytesPerRow == expectedLinearRow);
+        }
+    }
+    printf("SurfacePixels 5-tier Retina HiDPI boundary test PASS\n");
+    return 0;
+}
+'''
+
+
+def _turnip_abi_version(root: Path) -> int | None:
+    abi_h = root / "gpu_abi.h"
+    if not abi_h.is_file():
+        return None
+    m = re.search(r"GpuAbiVersion\s*=\s*(\d+)", abi_h.read_text(encoding="utf-8"))
+    return int(m.group(1)) if m else None
+
+
 class YudiTurnipA730Tests(unittest.TestCase):
-    def test_kernel_hooks_and_iosurface_bindings_present(self) -> None:
+    def _resolve_turnip_v130(self) -> Path:
+        env_dir = os.environ.get("TURNIPMETAL_DIR", "").strip()
+        if env_dir:
+            p = Path(env_dir).resolve()
+            if not (p / "kernel/GpuDevice.cpp").is_file():
+                self.fail(f"TURNIPMETAL_DIR={p} is set but missing kernel/GpuDevice.cpp")
+            abi = _turnip_abi_version(p)
+            if abi is None or abi < 3:
+                self.fail(f"TURNIPMETAL_DIR={p} has GpuAbiVersion={abi} (< 3; v1.3.0 required)")
+            return p
+
+        for cand in (
+            REPO.parent / "TurnipMetal",
+            Path("/Users/apple/.gemini/antigravity/scratch/ref-turnipmetal"),
+        ):
+            if (cand / "kernel/GpuDevice.cpp").is_file():
+                abi = _turnip_abi_version(cand)
+                if abi is not None and abi >= 3:
+                    return cand
+        self.skipTest("TurnipMetal v1.3.0 (GpuAbiVersion >= 3) checkout not present; set TURNIPMETAL_DIR to enforce")
+
+    def _copy_and_patch_turnip(self, src: Path, dst: Path) -> tuple[int, int]:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(".git", "build", "inputs"),
+        )
+        changed1 = tm_patch.patch_turnipmetal(dst, "all")
+        changed2 = tm_patch.patch_turnipmetal(dst, "all")
+        return changed1, changed2
+
+    def test_kernel_hooks_iosurface_14_bindings_and_ci_contracts(self) -> None:
         stage = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("TurnipDeviceUserClient", stage)
         self.assertIn("GpuWindowClient", stage)
@@ -195,30 +315,63 @@ class YudiTurnipA730Tests(unittest.TestCase):
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
         self.assertIn("yudi_turnip_new_user_client", patcher)
 
+        # Contract 6a: TURNIP_IOSURFACE_VAS exact 14 entries, no _mach_vm_pressure_level_monitor, -iquote for TURNIP_DIR
         bld = (REPO / "scripts/build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
         self.assertIn("yudi_turnip_surface_ready(tSurf)", bld)
         self.assertIn("yudi_turnip_arm_display_wake()", bld)
-        self.assertIn("TURNIP_IOSURFACE_VAS", bld)
-        self.assertIn("0xfffffe000aef3e80", bld)  # IOSurfaceRoot::lookupSurface
-        self.assertIn("0xfffffe000aeee280", bld)  # IOSurfaceDeviceCache::setControlFunc
+        self.assertIn("'-iquote', str(TURNIP_DIR),", bld)
+        self.assertNotIn("'-I', str(TURNIP_DIR),", bld)
+        self.assertIn("14 IOSurface bindings", bld)
 
-    def test_patch_turnipmetal_a730_idempotent_and_host_cpp(self) -> None:
-        if not (REF_TURNIP / "kernel/GpuDevice.cpp").is_file():
-            self.skipTest("ref-turnipmetal checkout not present on this host")
+        m_vas = re.search(r"TURNIP_IOSURFACE_VAS\s*=\s*\{(.*?)\}", bld, re.S)
+        self.assertIsNotNone(m_vas, "TURNIP_IOSURFACE_VAS dict not found")
+        entries = re.findall(r"'([^']+)'\s*:\s*(0x[0-9a-fA-F]+)", m_vas.group(1))
+        self.assertEqual(len(entries), 14, f"Expected 14 TURNIP_IOSURFACE_VAS entries, got {len(entries)}")
+        vas = {sym: int(addr, 16) for sym, addr in entries}
+        self.assertNotIn("_mach_vm_pressure_level_monitor", vas)
+        self.assertNotIn("mach_vm_pressure_level_monitor", vas)
+        for sym, addr in vas.items():
+            self.assertEqual(addr & 0xFFFFFFFFFF000000, 0xFFFFFE000A000000, f"Unexpected VA range for {sym}: {addr:#x}")
+        for sym, exp in (
+            ("__ZN13IOSurfaceRoot13lookupSurfaceEjP4task", 0xFFFFFE000AEF3E80),
+            ("__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE", 0xFFFFFE000AEEE280),
+            ("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj", 0xFFFFFE000AED74A8),
+            ("__ZNK20IOSurfaceSharedEvent17getCompletedValueEv", 0xFFFFFE000AED7584),
+            ("__ZN28IOSurfaceSharedEventListener8listenerE22thread_call_priority_t", 0xFFFFFE000AED5354),
+            ("__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE", 0xFFFFFE000AED7D2C),
+        ):
+            self.assertEqual(vas.get(sym), exp, f"Mismatch for {sym}")
 
+        # Contract 6b: build_turnipmetal_macos.py removes MetalDevice.mm, links libclang_rt.osx.a, stamps driver .o cache
+        macos_bld = (REPO / "scripts/build_turnipmetal_macos.py").read_text(encoding="utf-8")
+        self.assertNotIn("MetalDevice.mm", macos_bld)
+        self.assertIn("libclang_rt.osx.a", macos_bld)
+        self.assertIn("-print-resource-dir", macos_bld)
+        self.assertIn(".driver-stamp", macos_bld)
+
+        # Contract 6c: all 3 CI workflows pin 0ed185c6b13607e8f5697b3bb485465b33c7b031 and drop stale SHAs
+        for wf_rel in (
+            ".github/workflows/build-turnipmetal-selfhosted.yml",
+            ".github/workflows/build-yudi-selfhosted.yml",
+            ".github/workflows/build-yudi-xnu-oss.yml",
+        ):
+            wf_txt = (REPO / wf_rel).read_text(encoding="utf-8")
+            self.assertIn(PINNED_TURNIP_SHA, wf_txt, f"{wf_rel} missing pinned TurnipMetal v1.3.0 SHA")
+            self.assertNotIn("20f51840c8c2849e208c6e60def9065c5ec51d14", wf_txt, f"{wf_rel} still has stale v1.0.1 SHA")
+            self.assertNotIn("9800a18bd7751120d14d04333ea1735c7b4d87b3", wf_txt, f"{wf_rel} still has stale v1.0.0 SHA")
+
+    def test_patch_turnipmetal_v130_idempotent_anchors_and_version_iquote(self) -> None:
+        src = self._resolve_turnip_v130()
         with tempfile.TemporaryDirectory() as td:
             dst = Path(td) / "TurnipMetal"
-            shutil.copytree(
-                REF_TURNIP,
-                dst,
-                ignore=shutil.ignore_patterns(".git", "build", "inputs"),
-            )
-            changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 12, "Expected all 12 TurnipMetal files patched")
-            changed2 = tm_patch.patch_turnipmetal(dst, "all")
+            changed1, changed2 = self._copy_and_patch_turnip(src, dst)
+            self.assertEqual(changed1, 13, "Expected all 13 TurnipMetal v1.3.0 files patched")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 
-            # Verify userspace A730 registers
+            # Contract 1: full-tree anchor verification against real 0ed185c6
+            self.assertTrue((dst / "VERSION").is_file(), "Expected top-level VERSION file in v1.3.0")
+            self.assertEqual(_turnip_abi_version(dst), 3)
+
             abi = (dst / "shader_abi.h").read_text(encoding="utf-8")
             self.assertIn("chipID = 0x07030002;", abi)
             self.assertIn("PC_CNTL = 0x9b00, VPC_PC_CNTL = 0x9109, PC_RESTART_INDEX = 0x9803", abi)
@@ -236,13 +389,23 @@ class YudiTurnipA730Tests(unittest.TestCase):
             caps = (dst / "driver/Capabilities.mm").read_text(encoding="utf-8")
             self.assertIn('productName { return @"730"; }', caps)
 
+            tex = (dst / "driver/Texture.mm").read_text(encoding="utf-8")
+            self.assertIn(".surfaceBytes = 0,", tex)
+            self.assertNotIn(".surfaceBytes = IOSurfaceGetAllocSize(surface),", tex)
+
+            # SurfacePixels.h MUST remain untouched byte-for-byte
+            self.assertEqual(
+                hashlib.sha256((dst / "SurfacePixels.h").read_bytes()).hexdigest(),
+                hashlib.sha256((src / "SurfacePixels.h").read_bytes()).hexdigest(),
+                "SurfacePixels.h must remain untouched",
+            )
+
             mb = (dst / "tools/metal_backend.py").read_text(encoding="utf-8")
             self.assertIn("GENERATION = '<A7XX>'", mb)
 
             mc = (dst / "compiler/machine_code.cpp").read_text(encoding="utf-8")
             self.assertIn("k.real_wavesize = IR3_SINGLE_ONLY;", mc)
 
-            # Verify kernel 16K + dual-backend + C++17
             uc = (dst / "kernel/GpuUserClient.cpp").read_text(encoding="utf-8")
             self.assertIn("class TurnipDeviceUserClient final", uc)
             self.assertNotIn("AGXDeviceUserClient", uc)
@@ -257,55 +420,151 @@ class YudiTurnipA730Tests(unittest.TestCase):
             mem = (dst / "kernel/GpuMemory.cpp").read_text(encoding="utf-8")
             self.assertIn("allocBytes=(bytes+GPU_CPU_PAGE_SIZE-1)", mem)
 
+            dev_h = (dst / "kernel/GpuDevice.h").read_text(encoding="utf-8")
+            self.assertIn("void clearHintsLocked()", dev_h)
+
             res = (dst / "kernel/GpuResidency.cpp").read_text(encoding="utf-8")
             self.assertIn("cpuPageUp(request.bytes)", res)
+            self.assertEqual(res.count("clearHintsLocked();"), 2, "Both insert and unlink must call clearHintsLocked()")
+            self.assertIn("s=surfaceLocked(surface);", res)
 
             sp = (dst / "kernel/GpuSpace.cpp").read_text(encoding="utf-8")
             self.assertIn("native_adreno_walk_coherent", sp)
             self.assertIn("dc cvac", sp)
 
-            # Compile and run host C++ test for YudiA730Rings with -Wall -Wextra -Werror
             clangxx = shutil.which("clang++")
-            if clangxx:
-                test_cpp = Path(td) / "test_rings.cpp"
-                test_bin = Path(td) / "test_rings"
-                test_cpp.write_text(HOST_RINGS_TEST_CPP, encoding="utf-8")
-                subprocess.run(
-                    [
-                        clangxx,
-                        "-std=gnu++17",
-                        "-O2",
-                        "-Wall",
-                        "-Wextra",
-                        "-Werror",
-                        "-DGPU_HOST_TEST=1",
-                        "-I", str(dst / "tests/kernel/fake"),
-                        "-I", str(dst / "kernel"),
-                        "-I", str(dst),
-                        "-I", str(REPO / "package"),
-                        str(test_cpp),
-                        "-o", str(test_bin),
-                    ],
-                    check=True,
-                )
-                out = subprocess.check_output([str(test_bin)], text=True)
-                self.assertIn("YudiA730Rings host C++ test PASS", out)
+            if not clangxx:
+                self.skipTest("clang++ not available on host")
 
-                # Also compile & run TurnipMetal's own kernel unit test (gpu-device.cpp) on the patched kernel!
-                fake_iokit = Path(td) / "fake_inc" / "IOKit"
-                fake_iokit.mkdir(parents=True)
-                for hdr in ("IOTypes.h", "IOLib.h", "IOBufferMemoryDescriptor.h"):
-                    (fake_iokit / hdr).write_text('#include "GpuHost.h"\n', encoding="utf-8")
-                fake_os = Path(td) / "fake_inc" / "libkern" / "c++"
-                fake_os.mkdir(parents=True)
-                (fake_os / "OSObject.h").write_text('#include "GpuHost.h"\n', encoding="utf-8")
-                # Exercise the display's zero-deadline lookup in the real host model.
-                model = dst / "tests/kernel/gpu-device.cpp"
-                entry = "int main()\n{"
-                source = model.read_text(encoding="utf-8")
-                self.assertEqual(source.count(entry), 1)
-                probe = """
-static void displayLookup()
+            # Contract 2: APFS case-insensitive <version> collision regression with VERSION present using -iquote
+            test_cpp = Path(td) / "test_rings.cpp"
+            test_bin = Path(td) / "test_rings"
+            test_cpp.write_text(HOST_RINGS_TEST_CPP, encoding="utf-8")
+            subprocess.run(
+                [
+                    clangxx,
+                    "-std=gnu++17",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DGPU_HOST_TEST=1",
+                    "-I", str(dst / "tests/kernel/fake"),
+                    "-I", str(dst / "kernel"),
+                    "-iquote", str(dst),
+                    "-I", str(REPO / "package"),
+                    str(test_cpp),
+                    "-o", str(test_bin),
+                ],
+                check=True,
+            )
+            out = subprocess.check_output([str(test_bin)], text=True)
+            self.assertIn("YudiA730Rings host C++ test PASS", out)
+
+            ver_cpp = Path(td) / "test_version_header.cpp"
+            ver_obj = Path(td) / "test_version_header.o"
+            ver_cpp.write_text('#include <version>\n#include "gpu_abi.h"\nstatic_assert(GpuAbiVersion == 3);\n', encoding="utf-8")
+            subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-iquote", str(dst),
+                    "-c", str(ver_cpp),
+                    "-o", str(ver_obj),
+                ],
+                check=True,
+            )
+
+            # Contract 5: '&BGA' 5-tier Retina HiDPI display format boundary test (unpatched vs patched .surfaceBytes = 0)
+            sp_cpp = Path(td) / "test_surface_pixels.cpp"
+            sp_bin = Path(td) / "test_surface_pixels"
+            sp_cpp.write_text(SURFACE_PIXELS_TEST_CPP, encoding="utf-8")
+            subprocess.run(
+                [
+                    clangxx,
+                    "-std=c++20",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-iquote", str(dst),
+                    str(sp_cpp),
+                    "-o", str(sp_bin),
+                ],
+                check=True,
+            )
+            sp_out = subprocess.check_output([str(sp_bin)], text=True)
+            self.assertIn("SurfacePixels 5-tier Retina HiDPI boundary test PASS", sp_out)
+
+    def test_patched_v130_kernel_host_model_and_surface_hint_eviction_asan(self) -> None:
+        src = self._resolve_turnip_v130()
+        clangxx = shutil.which("clang++")
+        if not clangxx:
+            self.skipTest("clang++ not available on host")
+        clang = shutil.which("clang") or clangxx.replace("clang++", "clang")
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "TurnipMetal"
+            self._copy_and_patch_turnip(src, dst)
+
+            fake_iokit = Path(td) / "fake_inc" / "IOKit"
+            fake_iokit.mkdir(parents=True)
+            for hdr in ("IOTypes.h", "IOReturn.h", "IOLib.h", "IOBufferMemoryDescriptor.h"):
+                (fake_iokit / hdr).write_text('#include "GpuHost.h"\n', encoding="utf-8")
+            fake_os = Path(td) / "fake_inc" / "libkern" / "c++"
+            fake_os.mkdir(parents=True)
+            (fake_os / "OSObject.h").write_text('#include "GpuHost.h"\n', encoding="utf-8")
+
+            # On macOS Mach-O, C++ mangling prepends '_' so IOSurfaceDeviceCache::setControlFunc
+            # collides with cacheSetControl's literal __asm("__ZN20IOSurfaceDeviceCache14setControlFunc...")
+            # inside the host mock header when ASan/UBSan emits the inline member. Disambiguate the mock method name.
+            if sys.platform == "darwin":
+                ios_model = dst / "tests/kernel/IOSurfaceModel.h"
+                ios_txt = ios_model.read_text(encoding="utf-8")
+                ios_txt = ios_txt.replace(
+                    "void setControlFunc(void *,DeviceCacheControl f)",
+                    "void setControlMock(void *,DeviceCacheControl f)",
+                    1,
+                ).replace(
+                    "cache->setControlFunc(context,f);",
+                    "cache->setControlMock(context,f);",
+                    1,
+                )
+                ios_model.write_text(ios_txt, encoding="utf-8")
+
+                # On macOS, madvise(MADV_DONTNEED) does not zero heap pages (and ASan fills aligned_alloc with 0xbe).
+                # Use anonymous mmap/munmap in the host VM mock so pages are lazily zeroed as on Linux.
+                host_h = dst / "tests/kernel/GpuHost.h"
+                host_txt = host_h.read_text(encoding="utf-8")
+                host_txt = host_txt.replace(
+                    "explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)\n"
+                    "    {\n"
+                    "        madvise(bytes,size,MADV_DONTNEED);             /* zeros, and resident only where it is used */",
+                    "explicit Pages(size_t size):bytes(static_cast<uint8_t *>(mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0))),physical(size/Page)\n"
+                    "    {\n"
+                    "        /* macOS MAP_ANON: lazily zeroed, resident only where touched */",
+                    1,
+                ).replace(
+                    "~Pages() {evict();std::free(bytes);}",
+                    "~Pages() {evict();munmap(bytes,physical.size()*Page);}",
+                    1,
+                )
+                host_h.write_text(host_txt, encoding="utf-8")
+
+            # Contract 3: gpu-device.cpp + displayLookup() + negative SurfaceHint eviction UAF test under ASan/UBSan
+            model = dst / "tests/kernel/gpu-device.cpp"
+            entry = "int main()\n{"
+            shutdown = "    HostShutdown();"
+            source = model.read_text(encoding="utf-8")
+            self.assertEqual(source.count(entry), 1)
+            self.assertEqual(source.count(shutdown), 1)
+            probe = """
+static void displayLookupAndHintEviction()
 {
     Rig rig;
     Client a(rig);
@@ -321,65 +580,155 @@ static void displayLookup()
         run={};
         CHECK(!rig.device.waitSurface(s,0,&run) && run.done);
     }
+    // Negative SurfaceHint eviction UAF test: populate all 4 hint slots, close handles,
+    // squeeze()/settle() to unlink + destroy(gone), then waitSurface(evicted, 0, &run).
+    IOSurface *evicted[4]={};
+    GpuBoCreated bos[4]={};
+    for(uint32_t k=0;k<4;++k) {
+        evicted[k]=Rig::surface(100u+k,Page,{&a.task});
+        bos[k]=a.import(100u+k);
+        a.submit(q.handle,{{a.ib(10u+k)},{{bos[k].handle,GpuSurfaceWrite,0}}});
+        rig.run();
+        run={};
+        CHECK(!rig.device.waitSurface(evicted[k],0,&run) && run.done);
+    }
+    for(uint32_t k=0;k<4;++k) {
+        CHECK(!rig.device.closeHandle(a.c,bos[k].handle));
+    }
+    rig.squeeze();
+    rig.settle();
+    for(uint32_t k=0;k<4;++k) {
+        run={};
+        CHECK(!rig.device.waitSurface(evicted[k],0,&run) && !run.done);
+    }
     a.quit();
+    rig.squeeze();
     run={};
     CHECK(!rig.device.waitSurface(s,0,&run) && !run.done);
 }
 """
-                shutdown = "    HostShutdown();"
-                self.assertEqual(source.count(entry), 1)
-                self.assertEqual(source.count(shutdown), 1)
-                patched_src = source.replace(entry, probe + entry, 1).replace(
-                    shutdown, "    displayLookup();\n" + shutdown, 1
+            patched_src = source.replace(entry, probe + entry, 1).replace(
+                shutdown, "    displayLookupAndHintEviction();\n" + shutdown, 1
+            )
+            model.write_text(patched_src, encoding="utf-8")
+
+            san_flags = [
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ]
+            inc_flags = [
+                "-DGPU_HOST_TEST=1",
+                "-isystem", str(fake_iokit.parent),
+                "-I", str(dst / "tests/kernel/fake"),
+                "-I", str(dst / "tests/kernel"),
+                "-I", str(dst / "kernel"),
+                "-I", str(dst / "kernel/ArmSmmu4K"),
+                "-iquote", str(dst),
+            ]
+            paged_obj = Path(td) / "ArmSmmu4KPaged.o"
+            subprocess.run(
+                [
+                    clang, "-std=c11", *san_flags, *inc_flags,
+                    "-c", str(dst / "kernel/ArmSmmu4K/ArmSmmu4KPaged.c"),
+                    "-o", str(paged_obj),
+                ],
+                check=True,
+            )
+            core_objs = [paged_obj]
+            for rel in (
+                "kernel/GpuDevice.cpp",
+                "kernel/GpuMemory.cpp",
+                "kernel/GpuResidency.cpp",
+                "kernel/GpuScheduler.cpp",
+                "kernel/GpuSpace.cpp",
+                "kernel/GpuSurfaceCache.cpp",
+                "tests/kernel/HostSched.cpp",
+            ):
+                obj = Path(td) / (Path(rel).stem + ".o")
+                subprocess.run(
+                    [clangxx, "-std=c++20", *san_flags, *inc_flags, "-c", str(dst / rel), "-o", str(obj)],
+                    check=True,
                 )
-                model.write_text(patched_src, encoding="utf-8")
-                gd_bin = Path(td) / "gpu-device-test"
-                paged_obj = Path(td) / "ArmSmmu4KPaged.o"
-                clang = shutil.which("clang") or clangxx.replace("clang++", "clang")
+                core_objs.append(obj)
+
+            run_env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+            for ktest in ("gpu-device.cpp", "sparse-memory.cpp"):
+                kt_path = dst / "tests/kernel" / ktest
+                if not kt_path.is_file():
+                    continue
+                kt_bin = Path(td) / kt_path.stem
+                subprocess.run(
+                    [clangxx, "-std=c++20", *san_flags, *inc_flags, str(kt_path), *map(str, core_objs), "-pthread", "-o", str(kt_bin)],
+                    check=True,
+                )
+                subprocess.run([str(kt_bin)], check=True, env=run_env, timeout=120)
+
+    def test_v130_smmu_paged_boundaries_and_host_tests_asan(self) -> None:
+        src = self._resolve_turnip_v130()
+        clangxx = shutil.which("clang++")
+        if not clangxx:
+            self.skipTest("clang++ not available on host")
+        clang = shutil.which("clang") or clangxx.replace("clang++", "clang")
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "TurnipMetal"
+            self._copy_and_patch_turnip(src, dst)
+            san_flags = [
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ]
+            run_env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
+
+            # SMMU 4K paged-boundaries.c
+            pb_bin = Path(td) / "paged-boundaries"
+            subprocess.run(
+                [
+                    clang, "-std=c11", *san_flags,
+                    "-I", str(dst / "kernel/ArmSmmu4K"),
+                    str(dst / "tests/kernel/paged-boundaries.c"),
+                    str(dst / "kernel/ArmSmmu4K/ArmSmmu4KPaged.c"),
+                    "-o", str(pb_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(pb_bin)], check=True, env=run_env, timeout=60)
+
+            # v1.3.0 standalone C++20 host tests
+            for rel, extra in (
+                ("tests/residency.cpp", []),
+                ("tests/hazards.cpp", []),
+                ("tests/retirement.cpp", ["-pthread"]),
+                ("tests/pipeline_variants.cpp", []),
+                ("tests/compare.cpp", []),
+            ):
+                tpath = dst / rel
+                if not tpath.is_file():
+                    continue
+                tbin = Path(td) / tpath.stem
                 subprocess.run(
                     [
-                        clang,
-                        "-std=c11",
-                        "-O2",
-                        "-I", str(dst / "kernel/ArmSmmu4K"),
-                        "-c", str(dst / "kernel/ArmSmmu4K/ArmSmmu4KPaged.c"),
-                        "-o", str(paged_obj),
+                        clangxx, "-std=c++20", *san_flags,
+                        "-iquote", str(dst),
+                        *extra,
+                        str(tpath),
+                        "-o", str(tbin),
                     ],
                     check=True,
                 )
-                subprocess.run(
-                    [
-                        clangxx,
-                        "-std=c++20",
-                        "-O2",
-                        "-DGPU_HOST_TEST=1",
-                        "-I", str(fake_iokit.parent),
-                        "-I", str(dst / "tests/kernel/fake"),
-                        "-I", str(dst / "tests/kernel"),
-                        "-I", str(dst / "kernel"),
-                        "-I", str(dst / "kernel/ArmSmmu4K"),
-                        "-I", str(dst),
-                        str(paged_obj),
-                        str(dst / "kernel/GpuDevice.cpp"),
-                        str(dst / "kernel/GpuMemory.cpp"),
-                        str(dst / "kernel/GpuResidency.cpp"),
-                        str(dst / "kernel/GpuScheduler.cpp"),
-                        str(dst / "kernel/GpuSpace.cpp"),
-                        str(dst / "kernel/GpuSurfaceCache.cpp"),
-                        str(dst / "tests/kernel/HostSched.cpp"),
-                        str(dst / "tests/kernel/gpu-device.cpp"),
-                        "-pthread",
-                        "-o", str(gd_bin),
-                    ],
-                    check=True,
-                )
-                subprocess.run([str(gd_bin)], check=True, timeout=60)
+                subprocess.run([str(tbin)], check=True, env=run_env, timeout=60)
 
     def test_bringup_patch_hunk_headers_valid(self):
         sheng_patch = REPO.parent / "upstream/UniXNU-sheng/patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
         if not sheng_patch.is_file():
             self.skipTest("UniXNU-sheng checkout not present on this host")
-        import re
         import stage_yudi_device as syd
 
         with tempfile.TemporaryDirectory() as td:

@@ -1263,7 +1263,7 @@ require((TURNIP_DIR / 'kernel/GpuDevice.cpp').is_file(), f'Missing staged Turnip
 TURNIP_OUT = GPU_OUT / 'turnip'
 TURNIP_OUT.mkdir(parents=True, exist_ok=True)
 tm_inc = (
-    '-I', str(TURNIP_DIR),
+    '-iquote', str(TURNIP_DIR),
     '-I', str(TURNIP_DIR / 'kernel'),
     '-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'),
     '-I', str(KITS),
@@ -1299,7 +1299,11 @@ TURNIP_IOSURFACE_VAS = {
     '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
     '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
     '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+    '__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj': 0xfffffe000aed74a8,
+    '__ZNK20IOSurfaceSharedEvent17getCompletedValueEv': 0xfffffe000aed7584,
     '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+    '__ZN28IOSurfaceSharedEventListener8listenerE22thread_call_priority_t': 0xfffffe000aed5354,
+    '__ZN20IOSurfaceSharedEvent14notifyListenerEP28IOSurfaceSharedEventListeneryyP8OSObjectPFvS3_PS_yyE': 0xfffffe000aed7d2c,
 }
 tm_bind_text, tm_bind_addrs = '.text\n.p2align 2\n', ''
 for sym, raw_va in sorted(TURNIP_IOSURFACE_VAS.items()):
@@ -1312,7 +1316,7 @@ for stem in ('turnip-iosurface-bindings', 'turnip-iosurface-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
          TURNIP_OUT / (stem + '.S'), '-o', TURNIP_OUT / (stem + '.o')])
     turnip_objs.append(TURNIP_OUT / (stem + '.o'))
-print(f'GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o + TurnipMetal A730 kernel ({len(turnip_objs)} objs, 10 IOSurface bindings)')
+print(f'GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o + TurnipMetal A730 kernel ({len(turnip_objs)} objs, 14 IOSurface bindings)')
 
 # 3d. SM8475 (yudi) HID + Novatek NT36532 SPI Touchscreen + PMK8350/PM8350 Buttons
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)

@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Patch TurnipMetal (v1.0.0, 9800a18) idempotently for Xiaomi Pad 6 Max 14 (yudi, SM8475 / Adreno 730v3, 16 KiB XNU).
+"""Patch TurnipMetal (v1.3.0, 0ed185c6) idempotently for Xiaomi Pad 6 Max 14 (yudi, SM8475 / Adreno 730v3, 16 KiB XNU).
 
 Userspace A730 (<A7XX>, chip_id 0x07030002):
-  1. shader_abi.h          - chipID=0x07030002 + A7XX PC_CNTL / VPC_PC_CNTL / PC_RESTART_INDEX / SP_SHARED_CONSTANT_GFX
-  2. backend/record.cc     - CP_ALWAYS_ON_COUNTER(A7XX) + REG_A7XX_* static_asserts
-  3. driver/Capabilities.mm - productName @"730"
-  4. tools/metal_backend.py - GENERATION = '<A7XX>'
+  1. shader_abi.h             - chipID=0x07030002 + A7XX PC_CNTL / VPC_PC_CNTL / PC_RESTART_INDEX / SP_SHARED_CONSTANT_GFX
+  2. backend/record.cc        - CP_ALWAYS_ON_COUNTER(A7XX) + REG_A7XX_* static_asserts
+  3. driver/Capabilities.mm   - productName @"730"
+  4. driver/MetalSPI.h        - macOS 27 SDK MTLTensorAuxiliaryPlaneDescriptorMap SPI guard
+  5. driver/Texture.mm        - force linear IOSurface scanout (.surfaceBytes = 0) for 8-bit linear DPU81
+  6. tools/metal_backend.py   - GENERATION = '<A7XX>'
+  7. compiler/machine_code.cpp - pin IR3_SINGLE_OR_DOUBLE -> IR3_SINGLE_ONLY (64-wide waves on A730)
 
 Kernel (16 KiB XNU + dual-backend + gnu++17):
-  5. kernel/GpuCache.cpp       - accept 4 KiB and 16 KiB host pages; PAGE_SIZE write-combine stepping
-  6. kernel/GpuMemory.cpp      - PAGE_SIZE-rounded allocations in allocate() & alignment in create()
-  7. kernel/GpuResidency.cpp   - PAGE_SIZE-rounded GpuBoNew bytes on 16 KiB XNU (unchanged on GPU_HOST_TEST)
-  8. kernel/GpuUserClient.cpp  - rename AGXDeviceUserClient -> TurnipDeviceUserClient, C++17 lambda, PAGE_SIZE shared page
-  9. kernel/GpuSpace.cpp       - tablePublish() dsb ishst + dc cvac fallback when walk coherence is off
+  8. kernel/GpuCache.cpp      - accept 4 KiB and 16 KiB host pages; PAGE_SIZE write-combine stepping
+  9. kernel/GpuMemory.cpp     - PAGE_SIZE-rounded allocations in allocate() & alignment in create()
+ 10. kernel/GpuDevice.h       - 4-slot SurfaceHint cache under lock_ with clearHintsLocked()
+ 11. kernel/GpuResidency.cpp  - SurfaceHint lookup/invalidation + PAGE_SIZE-rounded GpuBoNew bytes on 16 KiB XNU
+ 12. kernel/GpuUserClient.cpp - rename AGXDeviceUserClient -> TurnipDeviceUserClient, C++17 lambda, PAGE_SIZE shared page
+ 13. kernel/GpuSpace.cpp      - tablePublish() dsb ishst + dc cvac fallback when walk coherence is off
 """
 from __future__ import annotations
 
@@ -80,6 +84,12 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             "#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 270000\n"
             "@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;\n"
             "#endif",
+        ),
+    ],
+    "driver/Texture.mm": [
+        (
+            "        .surfaceBytes = IOSurfaceGetAllocSize(surface),",
+            "        .surfaceBytes = 0, // yudi NativeLegacyDisplay/Dpu81 scans out IOSurface (&BGA/BGRA) as 8-bit linear rows",
         ),
     ],
     "tools/metal_backend.py": [
@@ -211,18 +221,21 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "s->next=surfaces_;surfaces_=s;clearHintsLocked();",
         ),
         (
-            "gone=s;*at=s->next;break;",
-            "gone=s;*at=s->next;clearHintsLocked();break;",
+            "            gone=s;*at=s->next;\n"
+            "            useLocked(s);\n"
+            "            break;",
+            "            gone=s;*at=s->next;\n"
+            "            clearHintsLocked();\n"
+            "            useLocked(s);\n"
+            "            break;",
         ),
         (
-            "        const GpuSurface *s=surfaces_;\n"
-            "        while(s && s->surface!=surface && s->watch!=surface)s=s->next;",
+            "        const GpuSurface *s=surfaceLocked(surface);",
             "        const GpuSurface *s=nullptr;\n"
             "        if(!deadline && surface)for(const auto &hint:hints_)\n"
             "            if(hint.key==surface) {s=hint.node;break;}\n"
             "        if(!s) {\n"
-            "            s=surfaces_;\n"
-            "            while(s && s->surface!=surface && s->watch!=surface)s=s->next;\n"
+            "            s=surfaceLocked(surface);\n"
             "            if(!deadline && surface && s) {\n"
             "                hints_[nextHint_]={surface,s};\n"
             "                nextHint_=(nextHint_+1)%(sizeof(hints_)/sizeof(hints_[0]));\n"

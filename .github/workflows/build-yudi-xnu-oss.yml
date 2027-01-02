@@ -122,11 +122,11 @@ jobs:
           ref: 632d260efe314b07a481d260367b4d4984a2c4b2
           path: UniXNU-sheng
 
-      - name: Checkout TurnipMetal (pinned v1.0.1)
+      - name: Checkout TurnipMetal (pinned v1.3.0)
         uses: actions/checkout@v4
         with:
           repository: yzddmr6/TurnipMetal
-          ref: 20f51840c8c2849e208c6e60def9065c5ec51d14
+          ref: 0ed185c6b13607e8f5697b3bb485465b33c7b031
           path: TurnipMetal
 
       - name: Checkout QcomCamera cache (pinned)
@@ -271,12 +271,14 @@ jobs:
           rm -rf /tmp/yudi-stats-ci
           (cd yudi-port-lab && \
             ADRENO740_DIR="$OLDPWD/UniXNU/drivers/Adreno740" \
+            TURNIPMETAL_DIR="$OLDPWD/TurnipMetal" \
             YUDI_REQUIRE_START_STAGE_BUILD=1 \
             python3 -m unittest -v \
               tests.test_yudi_native_watch \
               tests.test_yudi_retire_ring \
               tests.test_yudi_retire_progress \
-              tests.test_yudi_start_stage)
+              tests.test_yudi_start_stage \
+              tests.test_yudi_turnip_a730)
           python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD" --page-size "$YUDI_PAGE_MODE" --turnip-dir "$PWD/TurnipMetal"
 
           XNU_CFG_STAMP_FILE="UniXNU/out/.yudi_xnu_cfg_stamp_${YUDI_OUT_SUBDIR}"

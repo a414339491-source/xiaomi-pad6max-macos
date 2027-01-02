@@ -655,8 +655,8 @@ jobs:
             fi
           done
 
-          # 4b. TurnipMetal v1.0.1 pinned checkout (aligned with erhai fb82bb2: heap texture buffers, vertex attr > 4095, compiler OOM)
-          TURNIP_SHA="20f51840c8c2849e208c6e60def9065c5ec51d14"
+          # 4b. TurnipMetal v1.3.0 pinned checkout (ABI v3, IOSurfaceSharedEvent, UBWC 4.0 + WindowServer blur cap)
+          TURNIP_SHA="0ed185c6b13607e8f5697b3bb485465b33c7b031"
           if [ ! -d TurnipMetal/.git ]; then
             rm -rf TurnipMetal
             git_retry git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal
@@ -777,7 +777,7 @@ jobs:
           set -euo pipefail
           cd "$WS_ROOT/yudi-port-lab"
           python3 -m unittest -v test_memory
-          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 -m unittest discover -s tests -t . -v
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" TURNIPMETAL_DIR="$WS_ROOT/TurnipMetal" python3 -m unittest discover -s tests -t . -v
           python3 tests/run_yudi_video_host.py "$WS_ROOT/.cache-qcom-iris"
           UNIXNU_PAGE_SIZE="$YUDI_HAL_PAGESIZE" python3 scripts/build-yudi-fingerprint-app.py /tmp/yudi-biometricd-ci
           rm -rf /tmp/yudi-biometricd-ci

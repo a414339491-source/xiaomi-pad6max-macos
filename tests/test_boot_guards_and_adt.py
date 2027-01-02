@@ -351,6 +351,23 @@ class TestBootImageGuards(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("MSR 0xd51be228", res.stderr)
 
+    def test_ci_mps_guard_allows_turnip_and_rejects_non_turnip(self) -> None:
+        msr_kernel = b"\x00\x00\x00\x00\x28\xe2\x1b\xd5\x00\x00\x00\x00"
+        # 1. gpu-metal=1 gpu-turnip=1 ci-mps=1 -> PASSES ci-mps guard (reaches downstream MSR check)
+        res_ok = self._run_packer(msr_kernel, "use_contiguous_hint=0 gpu-metal=1 gpu-turnip=1 ir3-debug=noaliastex ci-mps=1")
+        self.assertNotIn("ci-mps=0", res_ok.stderr)
+        self.assertIn("MSR 0xd51be228", res_ok.stderr)
+
+        # 2. gpu-metal=1 ci-mps=1 (gpu-turnip omitted) -> REJECTS with missing ci-mps=0
+        res_omit = self._run_packer(msr_kernel, "use_contiguous_hint=0 gpu-metal=1 ir3-debug=noaliastex ci-mps=1")
+        self.assertNotEqual(res_omit.returncode, 0)
+        self.assertIn("missing ci-mps=0", res_omit.stderr)
+
+        # 3. gpu-metal=1 gpu-turnip=0 ci-mps=1 -> REJECTS with missing ci-mps=0
+        res_off = self._run_packer(msr_kernel, "use_contiguous_hint=0 gpu-metal=1 gpu-turnip=0 ir3-debug=noaliastex ci-mps=1")
+        self.assertNotEqual(res_off.returncode, 0)
+        self.assertIn("missing ci-mps=0", res_off.stderr)
+
 
 class TestYudiPatchModules(unittest.TestCase):
     def test_patch_tables_valid_and_unique(self) -> None:

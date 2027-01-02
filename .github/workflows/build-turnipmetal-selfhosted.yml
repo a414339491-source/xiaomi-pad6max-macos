@@ -113,7 +113,7 @@ jobs:
           cmake --version | head -n 1
           ninja --version
 
-      - name: Sync yudi-port-lab and pinned TurnipMetal v1.0.0
+      - name: Sync yudi-port-lab and pinned TurnipMetal v1.3.0
         run: |
           set -euo pipefail
           cd "$WS_ROOT"
@@ -151,7 +151,7 @@ jobs:
           git -C yudi-port-lab checkout --force "$TARGET_SHA"
           git -C yudi-port-lab clean -fdx
 
-          TURNIP_SHA="9800a18bd7751120d14d04333ea1735c7b4d87b3"
+          TURNIP_SHA="0ed185c6b13607e8f5697b3bb485465b33c7b031"
           if [ ! -d TurnipMetal-build-src/.git ]; then
             rm -rf TurnipMetal-build-src
             git_retry git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal-build-src

@@ -322,11 +322,11 @@ class TestInstallerV110Regression(unittest.TestCase):
         # Fix 6: BootWatchdogPolicy preserves disabled.plist on macOS
         bw_txt = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("sheng launch policy (macos merge)", bw_txt)
-        # Fix 7: YudiTurnipA730 nullRange/gmemRange/ArmSmmu4KPrivileged + TurnipMetal v1.0.1
+        # Fix 7: YudiTurnipA730 nullRange/gmemRange/ArmSmmu4KPrivileged + TurnipMetal v1.3.0
         t_txt = (REPO / "package/YudiTurnipA730.cpp").read_text(encoding="utf-8")
         for sym in ("nullRange", "gmemRange", "ArmSmmu4KPrivileged"):
             self.assertIn(sym, t_txt)
-        self.assertIn("20f51840c8c2849e208c6e60def9065c5ec51d14", (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8"))
+        self.assertIn("0ed185c6b13607e8f5697b3bb485465b33c7b031", (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8"))
         # Fix 8: YudiBatteryReserve reset
         self.assertIn("yudi_battery_reserve_reset", (REPO / "package/YudiBatteryReserve.h").read_text(encoding="utf-8"))
         # Fix 9: installer kernel CONFIG_NVMEM_SPMI_SDAM & CONFIG_NVMEM_REBOOT_MODE

@@ -118,7 +118,8 @@ def main() -> int:
         if "use_contiguous_hint=0" not in karg_tokens:
             raise SystemExit("ABORT: missing use_contiguous_hint=0 (required to avoid arm_vm_init.c:1376 panic)")
         if "gpu-metal=1" in karg_tokens:
-            for req in ("ir3-debug=noaliastex", "ci-mps=0"):
+            req_tokens = ("ir3-debug=noaliastex",) if "gpu-turnip=1" in karg_tokens else ("ir3-debug=noaliastex", "ci-mps=0")
+            for req in req_tokens:
                 if req not in karg_tokens:
                     raise SystemExit(f"ABORT: missing {req} with gpu-metal=1 (prevents Adreno 730 mosaic/compute artifacts)")
 

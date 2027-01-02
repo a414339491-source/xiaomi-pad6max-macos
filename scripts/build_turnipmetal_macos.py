@@ -527,6 +527,8 @@ def main() -> int:
     sdk_settings = Path(sdk) / "SDKSettings.json"
     sdk_digest = sha256_file(sdk_settings) if sdk_settings.is_file() else sdk_ver
     clang_ver = output_of(clang, "--version").splitlines()[0]
+    clang_rt_path = Path(output_of(clang, "-print-resource-dir").strip()) / "lib/darwin/libclang_rt.osx.a"
+    clang_rt_args = [str(clang_rt_path)] if clang_rt_path.is_file() else []
     toolchain_sig = f"macos-native-a730|{clang_ver}|{sdk_ver}|{sdk_digest}"
     print(f"Toolchain: {toolchain_sig}", flush=True)
 
@@ -605,18 +607,35 @@ def main() -> int:
     print("=== [3/4] Building TurnipMetal.bundle (Adreno 730, 16K-signed) ===", flush=True)
     drv_root = cache_dir / "driver"
     drv_objs_dir = drv_root / "objects"
-    drv_objs_dir.mkdir(parents=True, exist_ok=True)
     drv_units = sorted((turnip_dir / "driver").rglob("*.mm"))
-    wanted_objs = {u.stem + ".o" for u in drv_units}
-    for stale in drv_objs_dir.glob("*.o"):
-        if stale.name not in wanted_objs:
-            stale.unlink()
     drv_flags = [
         *c_target, "-std=c++20", "-O2", "-fobjc-arc", "-fno-exceptions", "-fvisibility=hidden",
         "-Wall", "-I", str(mesa_tree / "include"),
     ]
+    identity = hashlib.sha256(compiler_dylib.read_bytes() + (turnip_dir / "shader_abi.h").read_bytes()).digest()
+    drv_hasher = hashlib.sha256()
+    drv_hasher.update("\0".join(drv_flags).encode("utf-8"))
+    drv_hasher.update(identity)
+    drv_inputs = sorted(p for p in (turnip_dir / "driver").rglob("*") if p.is_file())
+    for extra_hdr in (turnip_dir / "SurfacePixels.h", turnip_dir / "gpu_abi.h"):
+        if extra_hdr.is_file():
+            drv_inputs.append(extra_hdr)
+    for inp in drv_inputs:
+        drv_hasher.update(inp.relative_to(turnip_dir).as_posix().encode("utf-8"))
+        drv_hasher.update(b"\0")
+        drv_hasher.update(inp.read_bytes())
+    drv_digest = drv_hasher.hexdigest()
+    drv_stamp = drv_root / ".driver-stamp"
+    if not drv_stamp.is_file() or drv_stamp.read_text(encoding="utf-8").strip() != drv_digest:
+        shutil.rmtree(drv_objs_dir, ignore_errors=True)
+    drv_objs_dir.mkdir(parents=True, exist_ok=True)
+    wanted_objs = {u.stem + ".o" for u in drv_units}
+    for stale in drv_objs_dir.glob("*.o"):
+        if stale.name not in wanted_objs:
+            stale.unlink()
     with ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(lambda u: run(clangxx, *drv_flags, "-c", u, "-o", drv_objs_dir / (u.stem + ".o")), drv_units))
+    drv_stamp.write_text(drv_digest + "\n", encoding="utf-8")
     drv_objs = [drv_objs_dir / (u.stem + ".o") for u in drv_units]
 
     fw_dir = drv_root / "frameworks"
@@ -629,7 +648,7 @@ def main() -> int:
         ld, "-arch", "arm64e", "-platform_version", "macos", DEPLOYMENT, sdk_ver,
         "-syslibroot", sdk, "-bundle", "-dead_strip", "-S",
         "-exported_symbol", PRINCIPAL, "-F", fw_dir,
-        "-o", drv_exec, *drv_objs, drv_lib,
+        "-o", drv_exec, *drv_objs, drv_lib, *clang_rt_args,
         *(a for n in fw_names for a in ("-framework", n)), "-lobjc", "-lc++", "-lz", "-lSystem",
     )
 
@@ -645,7 +664,6 @@ def main() -> int:
     (macos_dir / "TurnipMetal").chmod(0o755)
     shutil.copyfile(compiler_dylib, res_dir / "libAdrenoCompiler.dylib")
     (res_dir / "libAdrenoCompiler.dylib").chmod(0o755)
-    identity = hashlib.sha256(compiler_dylib.read_bytes() + (turnip_dir / "shader_abi.h").read_bytes()).digest()
     (res_dir / "compiler.identity").write_bytes(identity)
 
     # Sign inner dylib first, then outer bundle, with exact target pagesize (16384 for 16K XNU)
@@ -682,8 +700,7 @@ def main() -> int:
             "metal-bench": [bench / "Benchmark.mm"],
             "metal-rays": [bench / "Rays.mm"],
         }
-        dev_src = bench / "MetalDevice.mm"
-        all_srcs = [dev_src, *(s for lst in programs.values() for s in lst)]
+        all_srcs = [s for lst in programs.values() for s in lst]
 
         def compile_prog(src: Path) -> tuple[Path, Path]:
             obj = prog_obj_dir / (src.stem + ".o")
@@ -702,7 +719,7 @@ def main() -> int:
             run(
                 ld, "-arch", "arm64e", "-platform_version", "macos", DEPLOYMENT, sdk_ver,
                 "-syslibroot", sdk, "-o", bin_path,
-                obj_map[dev_src], *(obj_map[s] for s in srcs),
+                *(obj_map[s] for s in srcs), *clang_rt_args,
                 *(a for f in p_fws for a in ("-framework", f)), "-lobjc", "-lc++", "-lSystem",
             )
             cdh = codesign_and_cdhash(bin_path, args.pagesize)
