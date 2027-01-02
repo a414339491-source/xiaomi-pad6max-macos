@@ -1,0 +1,503 @@
+name: GPU-OPT-003D isolated 16K XNU verification
+on:
+  push:
+    branches: ['verify/gpu-opt-003d-908ea775']
+    paths: ['.github/workflows/verify-gpu-opt-003d.yml']
+permissions:
+  contents: read
+concurrency:
+  group: gpu003d-hosted-908ea775
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'a414339491-source/xiaomi-pad6max-macos' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '6'
+      UNIXNU_XNU_TARGET: macosx
+      YUDI_PLACEHOLDER_FW: '1'
+      LC_ALL: C
+      LANG: C
+      TZ: UTC
+    steps:
+      - name: Prepare clean hosted toolchain and pinned sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          CANDIDATE=db2ee56fc6ceca32ec339610f0ccaf54d20007a0
+          echo "Candidate: $CANDIDATE workflow: $GITHUB_SHA"
+          WS=$(mktemp -d "$RUNNER_TEMP/gpu003d.XXXXXX")
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_GLOBAL=$WS/gitconfig" >> "$GITHUB_ENV"
+          export GIT_CONFIG_GLOBAL="$WS/gitconfig"
+          # Auto-detect Xcode
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              XCODE_DEV=$(xcode-select -p)
+            fi
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          # Bootstrap build tools: use /opt/homebrew if present, otherwise install zero-sudo prebuilt ARM64 tools in ~/yudi-tools
+          TOOLS="$HOME/yudi-tools"
+          mkdir -p "$TOOLS/bin"
+          export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+          echo "Host: $(uname -m) | $(sw_vers -productVersion) ($(sw_vers -buildVersion)) | CPUs=$(sysctl -n hw.ncpu) | RAM=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun clang --version | head -n 2
+
+          if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then
+            echo "Using system Homebrew: $(command -v brew)"
+            NEED_BREW=""
+            for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd python@3.12; do
+              brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+            done
+            if [ -n "$NEED_BREW" ]; then
+              brew install $NEED_BREW
+            fi
+            # Symlink ONLY keg-only LLVM binutils / LLD / bison / python into $TOOLS/bin — NEVER add $BREW_LLVM/bin to PATH or shadow Apple clang/ld!
+            BREW_LLVM="$(brew --prefix llvm)"
+            BREW_LLD="$(brew --prefix lld 2>/dev/null || printf '%s' "$BREW_LLVM")"
+            for t in llvm-objcopy llvm-objdump llvm-nm llvm-readelf llvm-size llvm-as; do
+              [ -x "$BREW_LLVM/bin/$t" ] && ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+            done
+            for t in ld.lld lld-link; do
+              if [ -x "$BREW_LLD/bin/$t" ]; then
+                ln -sf "$BREW_LLD/bin/$t" "$TOOLS/bin/$t"
+              elif [ -x "$BREW_LLVM/bin/$t" ]; then
+                ln -sf "$BREW_LLVM/bin/$t" "$TOOLS/bin/$t"
+              fi
+            done
+            BREW_BISON="$(brew --prefix bison 2>/dev/null || true)"
+            if [ -n "$BREW_BISON" ] && [ -x "$BREW_BISON/bin/bison" ]; then
+              ln -sf "$BREW_BISON/bin/bison" "$TOOLS/bin/bison"
+            fi
+            if ! python3 -c "import sys; assert sys.version_info >= (3, 11)" 2>/dev/null; then
+              BREW_PY="$(brew --prefix python@3.12 2>/dev/null || true)"
+              if [ -n "$BREW_PY" ] && [ -x "$BREW_PY/bin/python3.12" ]; then
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/bin/python3.12" "$TOOLS/bin/python"
+              elif [ -n "$BREW_PY" ] && [ -x "$BREW_PY/libexec/bin/python3" ]; then
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python3"
+                ln -sf "$BREW_PY/libexec/bin/python3" "$TOOLS/bin/python"
+              fi
+            fi
+          else
+            exit 1
+          fi
+          test "$(uname -m)" = arm64
+          retry() {
+            for count in 1 2 3; do
+              if "$@"; then return 0; fi
+              sleep 5
+            done
+            return 1
+          }
+          mkdir "$WS/yudi-port-lab"
+          curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 -fsSL \
+            "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$CANDIDATE" -o "$WS/source.tar.gz"
+          tar -xzf "$WS/source.tar.gz" -C "$WS/yudi-port-lab" --strip-components 1
+          cd "$WS/yudi-port-lab"
+          echo "a76747c685eaf99cc85a1e46acc135c526d0246e55d14aed52ff3940e4ff3d4f  scripts/build-yudi-legacy-display-27.py" | shasum -a 256 -c -
+          cd "$WS"
+          git clone https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout --detach 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          retry git -C UniXNU submodule update --init --recursive --jobs 4
+          git clone https://github.com/UniXNU/UniXNU-sheng.git UniXNU-sheng
+          git clone https://github.com/UniXNU/QcomCamera.git .cache-qcom-camera
+          git clone https://github.com/UniXNU/QcomIris.git .cache-qcom-iris
+          git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal
+          git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
+          git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
+          pin() {
+            git -C "$1" checkout -f --detach "$2"
+            git -C "$1" rev-parse HEAD
+          }
+          pin UniXNU 6a8a363
+          aks=UniXNU/drivers/AppleKeyStoreState
+          test "$(git -C UniXNU rev-parse HEAD)" = 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          case "$(git -C "$aks" rev-parse --absolute-git-dir)" in "$WS"/*) ;; *) exit 1;; esac
+          test "$(git -C "$aks" rev-parse --show-toplevel)" = "$WS/$aks"
+          aks_rev=$(git -C UniXNU rev-parse HEAD:drivers/AppleKeyStoreState)
+          pin "$aks" "$aks_rev"
+          test "$(git -C "$aks" rev-parse HEAD)" = "$aks_rev"
+          git -C "$aks" diff --exit-code HEAD --quiet
+          echo "AKS gitlink $aks_rev" > "$WS/aks.txt"
+          pin UniXNU/drivers/GopFramebuffer 526b52c
+          printf '\n// yudi: pinned GopFramebuffer 526b52c\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          pin UniXNU/drivers/Adreno740 9bf9160
+          pin UniXNU-sheng 632d260efe314b07a481d260367b4d4984a2c4b2
+          for sm in drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth; do
+            retry git -C UniXNU-sheng submodule update --init --depth 1 -- "$sm"
+            test "$(git -C "UniXNU-sheng/$sm" rev-parse HEAD)" = "$(git -C UniXNU-sheng rev-parse "HEAD:$sm")"
+          done
+          test -s UniXNU-sheng/drivers/Ath12kWifi/include/nw_abi.h
+          pin .cache-qcom-camera e84684dd850a3c9e4bd5dd3c1ed680af861c92af
+          pin .cache-qcom-iris 3944d59
+          pin TurnipMetal 20f51840c8c2849e208c6e60def9065c5ec51d14
+          echo "f7c5640aaee77b7c723e0f1de98d61ab812c4e926162fb1d4e72ff27bb5c1a96  TurnipMetal/kernel/GpuCache.cpp" | shasum -a 256 -c -
+      - name: Fetch pinned public driver sources via GitHub API
+        env:
+          API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          mkdir -p .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris
+          for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
+            if [ ! -s ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" ]; then
+              curl -fsSL --max-time 30 --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer $API_TOKEN" \
+                -o ".cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/$f" \
+                "https://api.github.com/repos/torvalds/linux/contents/drivers/media/platform/qcom/iris/$f?ref=d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd"
+            fi
+          done
+          test -s .cache-qcom-iris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c
+          # Pre-populate QcaBluetooth/out/linux/{btqca.c,btqca.h} via api.github.com (verified working on runner)
+          mkdir -p UniXNU-sheng/drivers/QcaBluetooth/out/linux
+          for f in btqca.c btqca.h; do
+            if [ ! -s "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" ]; then
+              curl -fsSL --retry 4 --retry-delay 2 \
+                -H "Accept: application/vnd.github.raw" \
+                -H "Authorization: Bearer $API_TOKEN" \
+                -o "UniXNU-sheng/drivers/QcaBluetooth/out/linux/$f" \
+                "https://api.github.com/repos/ianchb/sm8550-mainline/contents/drivers/bluetooth/$f?ref=1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c"
+            fi
+          done
+          unset API_TOKEN
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+      - name: Check generated display hook and race model
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          echo "e95c151c40177363793c4b426596a086f4be590210d58caed1abbbd92eb094e0  yudi-port-lab/tests/test_yudi_display_wake.py" | shasum -a 256 -c -
+          echo "0b68e10cb4eafb8ab71b130fcefe479017b37faea72118f8edab29f410c6b1a7  UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp" | shasum -a 256 -c -
+          python3 yudi-port-lab/tests/test_yudi_display_wake.py 2>&1 | tee race.log
+          clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -IUniXNU/drivers/GopFramebuffer yudi-port-lab/tests/yudi_dpu81_backend_host_test.cpp -o dpu-host
+          ./dpu-host 2>&1 | tee -a race.log
+          python3 yudi-port-lab/tests/test_yudi_transfer_gate.py 2>&1 | tee -a race.log
+          echo TRANSFER_PASS >>race.log
+          python3 yudi-port-lab/tests/test_yudi_vsync_recovery.py 2>&1 | tee -a race.log
+          echo RECOVERY_PASS >>race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_native_watch.py 2>&1 | tee -a race.log
+          echo WATCH_PASS >>race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_retire_ring.py 2>&1 | tee -a race.log
+          echo RETIRE_PASS >>race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_retire_progress.py 2>&1 | tee -a race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_pending_lookup.py 2>&1 | tee -a race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_waiter.py 2>&1 | tee -a race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_status_pass.py 2>&1 | tee -a race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_wait_budget.py 2>&1 | tee -a race.log
+          ADRENO740_DIR="$WS_ROOT/UniXNU/drivers/Adreno740" python3 yudi-port-lab/tests/test_yudi_wake_completion.py 2>&1 | tee -a race.log
+          echo PROGRESS_PASS >>race.log
+          cat >threads.cpp <<'CPP'
+          
+          #include <cassert>
+          #include <cstdint>
+          #include <cstring>
+          #include <cstdio>
+          using OSObject = int;
+          struct Slot { OSObject *surface; };
+          struct Snapshot { uint32_t fenceWaitUs; };
+          struct Timer {
+              unsigned us=0;
+              void cancelTimeout(){us=0;}
+              void setTimeoutUS(unsigned n){us=n;}
+          };
+          #include <atomic>
+          #include <thread>
+          struct Device {
+              std::atomic<bool> done{false};
+              void completed(){done.store(true);}
+          } hardware;
+          static std::atomic<int> gate{0},callbacks{0};
+          static int fireAt;
+          struct {
+              Device *device=&hardware;
+              void *retireCall=nullptr;
+              uint32_t displayWakeArmed=0,displayWakes=0;
+              void (*displayWakeCb)(void *)=[](void*){callbacks.fetch_add(1);};
+              void *displayWakeCtx=nullptr;
+          } gTurnip;
+          bool yudi_turnip_active(){return true;}
+          void GpuCallEnter(void *){assert(false);}
+          
+          extern "C" void yudi_turnip_arm_display_wake(void) {
+              __atomic_store_n(&gTurnip.displayWakeArmed, 1u, __ATOMIC_RELEASE);
+          }
+          
+          extern "C" void yudi_turnip_disarm_display_wake(void) {
+              __atomic_store_n(&gTurnip.displayWakeArmed, 0u, __ATOMIC_RELEASE);
+          }
+          
+          extern "C" void yudi_turnip_irq(uint32_t rbbmStatus) {
+              if (!yudi_turnip_active() || !gTurnip.device) return;
+              gTurnip.device->completed();
+              if (gTurnip.retireCall) GpuCallEnter(gTurnip.retireCall);
+              if ((rbbmStatus & (1u << 20)) && __atomic_exchange_n(&gTurnip.displayWakeArmed, 0u, __ATOMIC_ACQ_REL)) {
+                  void (*cb)(void *) = __atomic_load_n(&gTurnip.displayWakeCb, __ATOMIC_ACQUIRE);
+                  if (cb) {
+                      __atomic_fetch_add(&gTurnip.displayWakes, 1u, __ATOMIC_RELAXED);
+                      cb(gTurnip.displayWakeCtx);
+                  }
+              }
+          }
+          
+          
+          void native_adreno_disarm_display_watch(){}
+          struct Model {
+              bool active=true, complete=false, armed=false, callback=false, race=false;
+              bool gopFenceIrq=true, fenceWakeSource=true, fenceWatchArmed=false, traceGpuComplete=false;
+              unsigned probes=0, arms=0, lastFenceWaitUs=0;
+              uint64_t fenceSince=0, native_legacy_last_display_wait=0, native_legacy_direct[14]={};
+              Timer timer, *fenceTimer=&timer;
+              const void *fenceFor=nullptr;
+              static constexpr unsigned kRequestSurfaces=0;
+              uint64_t mach_absolute_time(){return 10000;}
+              void absolutetime_to_nanoseconds(uint64_t t,uint64_t *out){*out=t;}
+              void stat(int){}
+              void note(int,int,const void *){}
+              void disarmFenceWatch() {
+                  if(fenceWatchArmed) {
+                      fenceWatchArmed=false;
+                      if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+                      if(&yudi_turnip_disarm_display_wake)yudi_turnip_disarm_display_wake();
+                  }
+              }
+              void tick(bool fromIrq){unsigned native_legacy_e1_stats[14]={};
+                  if(fromIrq) {
+                      if(fenceTimer)fenceTimer->cancelTimeout();
+                      disarmFenceWatch();
+                      if(fenceFor)native_legacy_e1_stats[12]=native_legacy_e1_stats[12]+1;
+                  } else if(fenceWatchArmed) {
+                      disarmFenceWatch();
+                  } }
+              bool check(const Slot *slot,const void *request, Snapshot *outE1) {
+                  auto yudi_turnip_active=[&]{return active;};
+                  auto yudi_turnip_surface_ready=[&](const void *surface){
+                      assert(surface);
+                      if(fireAt==-1 && probes==1)yudi_turnip_irq(1u<<20);
+                      bool result=hardware.done.load();
+                      if(++probes==fireAt) {
+                          gate.store(1);
+                          while(gate.load()!=2)std::this_thread::yield();
+                      }
+                      return result;
+                  };
+                          if(&yudi_turnip_active && yudi_turnip_active()) {
+                      OSObject *tSurf=nullptr;
+                      if(slot && slot->surface)tSurf=slot->surface;
+                      else if(request)memcpy(&tSurf,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(tSurf));
+                      bool ready=!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf);
+                      const bool watch=!ready && gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake;
+                      if(watch) {
+                          fenceWatchArmed=true;
+                          yudi_turnip_arm_display_wake();
+                          // Completion may have raced the first probe before the IRQ watch was armed.
+                          ready=yudi_turnip_surface_ready(tSurf);
+                      }
+                      if(ready) {
+                          disarmFenceWatch();
+                          if(fenceTimer)fenceTimer->cancelTimeout();
+                          traceGpuComplete=true;
+                          lastFenceWaitUs=0;
+                          if(fenceSince) {
+                              uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
+                              const uint32_t us=uint32_t(ns/1000);
+                              lastFenceWaitUs=us;
+                              native_legacy_direct[10]=native_legacy_direct[10]+us;
+                              if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
+                              if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
+                          }
+                          *outE1={};outE1->fenceWaitUs=lastFenceWaitUs;
+                          fenceFor=nullptr;return true;
+                      }
+                      if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+                      if(watch) {
+                          fenceTimer->setTimeoutUS(8000);
+                      } else {
+                          fenceTimer->setTimeoutUS(200);
+                      }
+                      return false;
+                  }
+                  // Preserve the CPU-only backend when no GPU fence interface is linked.
+                  return false;
+              }
+          };
+          int main(){
+              OSObject obj=1;
+              Slot slot{&obj};
+              Snapshot out{};
+              Model timed;
+              fireAt=0;
+              assert(!timed.check(&slot,nullptr,&out) && gTurnip.displayWakeArmed);
+              hardware.done=true; // completion without IRQ
+              timed.tick(false);
+              assert(timed.check(&slot,nullptr,&out));
+              yudi_turnip_irq(1u<<20); // unrelated IRQ after timeout
+              printf("stale callbacks=%d\n",callbacks.load());
+              if(callbacks)return 2;
+              for(int done=1;done>=0;--done){
+                  hardware.done=false; callbacks=0;
+                  Model current;
+                  OSObject prev=2;
+                  Slot earlier{&prev};
+                  fireAt=-1;
+                  assert(current.check(&earlier,nullptr,&out) && callbacks==1 && !current.timer.us);
+                  assert(!current.fenceWatchArmed && !gTurnip.displayWakeArmed);
+                  hardware.done=false; fireAt=0;
+                  callbacks=0; // callback queued for delivery after next submission
+                  assert(!current.check(&slot,nullptr,&out));
+                  hardware.done=done;
+                  assert(current.timer.us==8000 && gTurnip.displayWakeArmed);
+                  current.tick(true);
+                  assert(current.check(&slot,nullptr,&out)==bool(done));
+                  if(!done)assert(current.timer.us==8000 && gTurnip.displayWakeArmed);
+                  yudi_turnip_irq(1u<<20);
+                  if(done && callbacks){puts("extra callback after late IRQ");return 3;}
+                  assert(callbacks==!done);
+                  if(!done){ current.tick(true);assert(current.check(&slot,nullptr,&out)); }
+                  assert(!current.fenceWatchArmed && !gTurnip.displayWakeArmed && !current.timer.us);
+              }
+              puts("PASS delayed callback: completed and pending next frame");
+              gTurnip.displayWakes=0;
+              for(int i=0;i<1000;++i){
+                  Model m;
+                  hardware.done=false;callbacks=0;gate=0;fireAt=1+i%2;
+                  std::thread irq([]{
+                      while(gate.load()!=1)std::this_thread::yield();
+                  yudi_turnip_irq(1u<<20);
+                      gate=2;
+                  });
+                  bool ok=m.check(&slot,nullptr,&out);
+                  irq.join();
+                  if(fireAt==1)assert(ok && !callbacks && !m.timer.us);
+                  else {
+                      assert(!ok && callbacks==1 && m.timer.us==8000);
+                      assert(m.check(&slot,nullptr,&out) && !m.timer.us);
+                  }
+                  assert(!gTurnip.displayWakeArmed && !m.fenceWatchArmed);
+              }
+              assert(gTurnip.displayWakes==500);
+              puts("PASS 500 pre-arm completions, 500 post-arm callbacks, no stranded watch");
+          }
+          CPP
+          echo "03c3e059d65d41c8a56f54566bbd65ba95611009a5022cb183592368e99e0635  threads.cpp" | shasum -a 256 -c -
+          clang++ -std=c++17 -Wno-pointer-bool-conversion -O1 -g -fsanitize=thread threads.cpp -pthread -o threads
+          TSAN_OPTIONS=halt_on_error=1 ./threads 2>&1 | tee -a race.log
+          echo TSAN_PASS >>race.log
+      - name: Stage exact 16K kernel sources and check input
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$WS_ROOT" --page-size 16k --turnip-dir "$WS_ROOT/TurnipMetal"
+          cmp yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-device/scripts/build-yudi-legacy-display-27.py
+          cd UniXNU
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
+          ./unixnu defconfig yudi_macos27_16k_defconfig -D ../yudi-device --os macos-27
+          mkdir -p out/feeds
+          git clone --depth 1 --branch xnu-12377.121.6 https://github.com/apple-oss-distributions/xnu.git out/feeds/xnu-3199e8bc
+          test "$(git -C out/feeds/xnu-3199e8bc rev-parse HEAD)" = ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+          ./unixnu fetch --os macos-27 xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily sm8550 ShengUfs
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
+      - name: Full unprelinked XNU build and object verification
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/UniXNU"
+          out=out/yudi/macos-27.3-26C5035r/yudi_macos27_16k
+          test ! -e "$out/tree/build/native-legacy-display/yudi-gpu/turnip/GpuResidency.o"
+          # build-yudi-legacy-display-27.py:1060-1063 uses the Apple 188 headers.
+          ion="bb910e2b458939f6b1f53c0fa6907f258b431ea4"
+          rel="$out/tree/.cache/IONetworkingFamily-188"
+          cache="$HOME/yudi-ci-ws/UniXNU/$rel"
+          mkdir -p "$rel"
+          if test -d "$cache/.git" && git -C "$cache" cat-file -e "$ion^{commit}"; then
+            git -C "$cache" archive "$ion" | tar -xf - -C "$rel"
+            git config --global "url.file://$cache.insteadOf" https://github.com/apple-oss-distributions/IONetworkingFamily.git
+          else
+            curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 -fsSL \
+              "https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/$ion" -o "$WS_ROOT/ion.tar.gz"
+            echo "fc2368de172b6304d72712e868b397b57461101db9d19c818de34fa4150cb3a2  $WS_ROOT/ion.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$WS_ROOT/ion.tar.gz" -C "$rel" --strip-components 1
+          fi
+          test -s "$rel/IONetworkController.h"
+          echo "Prepared IONetworkingFamily-188 at $ion"
+          touch "$WS_ROOT/start"
+          ./unixnu build kernel --os macos-27 --skip-prelink
+          cd "$out"
+          dir=tree/build/native-legacy-display/yudi-gpu/turnip
+          lib=tree/build/native-legacy-display/libNativeLegacyDisplay.late.a
+          kernel=tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
+          disp=tree/build/native-legacy-display
+          src=tree/drivers/GopFramebuffer/NativeLegacyDisplay.cpp
+          grep -F 'ready=yudi_turnip_surface_ready(tSurf);' "$src"
+          python3 - "$src" "$WS_ROOT/yudi-port-lab/tests/test_yudi_display_wake.py" <<'VERIFY'
+          from pathlib import Path
+          import runpy,sys
+          generated=Path(sys.argv[1]).read_text()
+          hook=runpy.run_path(sys.argv[2])['hook']
+          for key in ['VSYNC_NEW','transfer_new','turnip_wrote_new','turnip_timeout_new','turnip_disarm_new']:
+              assert generated.count(hook(key))==1,key
+              print("exact display source",key)
+          assert generated.count(hook('single_slot')+hook('single_reject')+hook('single_direct'))==1
+          print("exact display source single_reject")
+          VERIFY
+          cmp tree/scripts/build-yudi-legacy-display-27.py "$WS_ROOT/yudi-port-lab/scripts/build-yudi-legacy-display-27.py"
+          dpu="$disp/yudi-cpufreq/YudiDpu81Backend.o"
+          cmp tree/kits/sheng/YudiDpu81Backend.cpp "$WS_ROOT/yudi-port-lab/package/YudiDpu81Backend.cpp"
+          usb="$disp/yudi-usb/YudiUsbCdc.o"
+          cmp tree/kits/sheng/YudiUsbCdc.cpp "$WS_ROOT/yudi-port-lab/package/YudiUsbCdc.cpp"
+          strings "$usb" > "$WS_ROOT/usb.strings"
+          grep -F 'paths direct_submit=' "$WS_ROOT/usb.strings"
+          for f in "$dpu" "$usb" "$lib" "$kernel" "$disp/NativeLegacyDisplay.o" "$disp/NativeLegacyDisplay.late.o" "$dir/YudiTurnipA730.o"; do
+            test -s "$f" && test "$f" -nt "$WS_ROOT/start" || exit 1
+          done
+          for o in "$dpu" "$usb" "$disp/NativeLegacyDisplay.late.o" "$dir/YudiTurnipA730.o"; do
+            xcrun ar -p "$lib" "${o##*/}" | cmp - "$o"
+            echo "archive matched $o"
+          done
+          cmp "$kernel" kernel/kernel.macho
+          file "$kernel" "$disp/NativeLegacyDisplay.late.o"
+          xcrun nm -m "$kernel" > "$WS_ROOT/symbols"
+          for sym in surface_ready arm_display_wake disarm_display_wake; do grep "_yudi_turnip_$sym" "$WS_ROOT/symbols"; done
+          ad=tree/build/adreno740
+          sub=tree/drivers/Adreno740/NativeAdrenoSubmit.cpp
+          echo "44e23e8d4b06a4b334b4c7b617dff03fec50f2a16bdc2a4d95bb403db8db19e5  $sub" | shasum -a 256 -c -
+          xcrun nm -u "$ad/NativeAdrenoSubmit.o" > "$WS_ROOT/refs"
+          grep '_native_adreno_ring_done_lockfree' "$WS_ROOT/refs"
+          xcrun ar -p "$ad/libAdreno740.a" NativeAdrenoSubmit.o | cmp - "$ad/NativeAdrenoSubmit.o"
+          xcrun ar -p "$ad/libAdreno740.a" NativeAdrenoPublish.o | cmp - "$ad/NativeAdrenoPublish.o"
+          grep -F 'bool first_poll=true;' tree/drivers/Adreno740/NativeAdrenoPublish.cpp
+          echo WATCH_ARCHIVE_MATCH
+          shasum -a 256 "$dpu" "$usb" tree/drivers/Adreno740/NativeAdrenoPublish.cpp "$ad/NativeAdrenoPublish.o" tree/drivers/Adreno740/NativeAdrenoSubmit.h "$sub" "$ad/NativeAdrenoSubmit.o" "$ad/libAdreno740.a" "$src" "$disp/NativeLegacyDisplay.o" "$disp/NativeLegacyDisplay.late.o" "$dir/YudiTurnipA730.o" "$lib" "$kernel" kernel/kernel.macho > "$WS_ROOT/kernel.sha256"
+          echo GPU003D_BEGIN
+          echo "candidate=db2ee56fc6ceca32ec339610f0ccaf54d20007a0 workflow=$GITHUB_SHA"
+          cat "$WS_ROOT/kernel.sha256"
+          shasum -a 256 -c "$WS_ROOT/kernel.sha256"
+          cd "$WS_ROOT"
+          shasum -a 256 yudi-port-lab/scripts/build-yudi-legacy-display-27.py yudi-port-lab/tests/test_yudi_display_wake.py yudi-port-lab/package/YudiTurnipA730.cpp threads.cpp threads yudi-port-lab/tests/test_yudi_transfer_gate.py yudi-port-lab/tests/test_yudi_vsync_recovery.py yudi-port-lab/scripts/patch_unixnu_sm8475.py yudi-port-lab/tests/test_yudi_native_watch.py yudi-port-lab/tests/test_yudi_retire_ring.py yudi-port-lab/tests/test_yudi_retire_progress.py yudi-port-lab/tests/test_yudi_pending_lookup.py yudi-port-lab/tests/test_yudi_waiter.py yudi-port-lab/tests/test_yudi_status_pass.py yudi-port-lab/tests/test_yudi_wait_budget.py yudi-port-lab/tests/test_yudi_wake_completion.py yudi-port-lab/package/YudiUsbCdc.cpp yudi-port-lab/package/YudiDpu81Backend.cpp yudi-port-lab/tests/yudi_dpu81_backend_host_test.cpp >inputs.sha256
+          cat inputs.sha256
+          shasum -a 256 -c inputs.sha256
+          cat race.log
+          echo GPU003D_END
+      - name: Clean only the isolated temporary checkout
+        if: always()
+        run: |
+          case "$WS_ROOT" in "$RUNNER_TEMP"/gpu003d.??????) rm -rf "$WS_ROOT";; esac
