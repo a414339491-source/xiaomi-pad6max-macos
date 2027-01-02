@@ -8,15 +8,66 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM_SHENG = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng")
 PINNED_SHENG_SHA = "632d260efe314b07a481d260367b4d4984a2c4b2"
+PINNED_QCOM_DWC3_SHA = "d4e96f322ed9cbf32845d08db6da24e09bb77ca8"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 
 
+def _resolve_upstream_sheng() -> Path | None:
+    env_val = os.environ.get("UNIXNU_SHENG_DIR", "").strip()
+    if env_val:
+        p = Path(env_val)
+        return p if p.is_dir() else None
+    for cand in (ROOT.parent / "UniXNU-sheng", ROOT.parent / "upstream" / "UniXNU-sheng"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
 class TestYudiUsb3DpAltmode(unittest.TestCase):
+    def _read_pinned_sheng_file(self, rel_path: str) -> str:
+        sheng_dir = _resolve_upstream_sheng()
+        if sheng_dir is None:
+            self.skipTest("UniXNU-sheng checkout not present on runner")
+        if (
+            not (sheng_dir / ".git").exists()
+            or subprocess.run(
+                ["git", "-C", str(sheng_dir), "cat-file", "-e", f"{PINNED_SHENG_SHA}^{{commit}}"],
+                capture_output=True,
+            ).returncode
+            != 0
+        ):
+            self.skipTest(f"UniXNU-sheng commit {PINNED_SHENG_SHA[:12]} not available in {sheng_dir}")
+        return subprocess.check_output(
+            ["git", "-C", str(sheng_dir), "show", f"{PINNED_SHENG_SHA}:{rel_path}"],
+            text=True,
+        )
+
+    def _read_sheng_dwc3_source(self) -> str:
+        sheng_dir = _resolve_upstream_sheng()
+        if sheng_dir is None:
+            self.skipTest("UniXNU-sheng checkout not present on runner")
+        dwc_dir = sheng_dir / "drivers" / "QcomDwc3"
+        dwc_cpp = dwc_dir / "QcomDwc3.cpp"
+        if (
+            (dwc_dir / ".git").exists()
+            and subprocess.run(
+                ["git", "-C", str(dwc_dir), "cat-file", "-e", f"{PINNED_QCOM_DWC3_SHA}^{{commit}}"],
+                capture_output=True,
+            ).returncode
+            == 0
+        ):
+            return subprocess.check_output(
+                ["git", "-C", str(dwc_dir), "show", f"{PINNED_QCOM_DWC3_SHA}:QcomDwc3.cpp"],
+                text=True,
+            )
+        if dwc_cpp.is_file():
+            return dwc_cpp.read_text(encoding="utf-8")
+        self.skipTest(f"QcomDwc3 submodule not initialized under {sheng_dir}")
     def _compile_and_run_cpp(self, src: Path, tag: str, extra_inc: list[str] | None = None) -> str:
         fd, bin_path = tempfile.mkstemp(prefix=f"yudi_{tag}_", dir="/tmp")
         os.close(fd)
@@ -105,11 +156,20 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
             "sheng_dp_control",
         ):
             self.assertIn(sym, cdc_cpp)
+        # P1-3: YudiUsbCdc pause/resume generation counter
+        self.assertIn("gPauseAckGen", cdc_cpp)
 
+        dp_cpp = (ROOT / "package/ShengDp.cpp").read_text()
+        self.assertNotIn("0x994000", dp_cpp)
+        self.assertIn("qcom_i2c5_xfer", dp_cpp)
+        self.assertIn("yudi_panel_ensure_mdss_clocks", dp_cpp)
+        self.assertIn("yudi_dpu81_acquire_external_pipes", dp_cpp)
+
+    def test_upstream_sheng_qcom_dwc3_patch(self) -> None:
         from yudi_patches import apply_replacements
         from yudi_patches.usb_dwc3 import DWC_REPLS
 
-        dwc_src = (UPSTREAM_SHENG / "drivers/QcomDwc3/QcomDwc3.cpp").read_text()
+        dwc_src = self._read_sheng_dwc3_source()
         patched = apply_replacements(dwc_src, DWC_REPLS, "QcomDwc3.cpp")
         self.assertIn("kOwnedTcs = 4;", patched)
         self.assertNotIn("kOwnedTcs = 2;", patched)
@@ -127,14 +187,6 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         # P1-1: qcom_dp_phy_power must re-vote mmcx.lvl on every hotplug (no static bool voted)
         dp_pwr_body = patched.split('qcom_dp_phy_power(void)', 1)[1].split('static void qmpSet', 1)[0]
         self.assertNotIn("static bool voted", dp_pwr_body)
-        # P1-3: YudiUsbCdc pause/resume generation counter
-        self.assertIn("gPauseAckGen", cdc_cpp)
-
-        dp_cpp = (ROOT / "package/ShengDp.cpp").read_text()
-        self.assertNotIn("0x994000", dp_cpp)
-        self.assertIn("qcom_i2c5_xfer", dp_cpp)
-        self.assertIn("yudi_panel_ensure_mdss_clocks", dp_cpp)
-        self.assertIn("yudi_dpu81_acquire_external_pipes", dp_cpp)
 
     def test_invariant_6_clamshell_vblank_esd_cpufreq(self) -> None:
         esd_cpp = (ROOT / "package/YudiPanelEsd.cpp").read_text()
@@ -158,41 +210,17 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         ):
             self.assertIn(sym, vb_cpp)
 
+    def test_upstream_sheng_cpufreq_patch(self) -> None:
         from yudi_patches import apply_replacements
         from yudi_patches.cpufreq_thermal import CF_REPLS
 
-        cf_src = subprocess.check_output(
-            ["git", "-C", str(UPSTREAM_SHENG), "show", f"{PINNED_SHENG_SHA}:package/CpuFreqProbe.cpp"],
-            text=True,
-        )
+        cf_src = self._read_pinned_sheng_file("package/CpuFreqProbe.cpp")
         cf_patched = apply_replacements(cf_src, CF_REPLS, "CpuFreqProbe.cpp")
         self.assertIn("sheng_dp_is_active", cf_patched)
         self.assertIn("sheng_ext_display_stats", cf_patched)
         self.assertIn("extDispOn", cf_patched)
 
     def test_invariant_7_battery_glink_and_boot_args_budget(self) -> None:
-        from yudi_patches import apply_replacements
-        from yudi_patches.battery_fastcharge import SHENG_BATTERY_YUDI_REPLS
-
-        batt_src = subprocess.check_output(
-            ["git", "-C", str(UPSTREAM_SHENG), "show", f"{PINNED_SHENG_SHA}:package/ShengBattery.cpp"],
-            text=True,
-        )
-        batt_patched = apply_replacements(batt_src, SHENG_BATTERY_YUDI_REPLS, "ShengBattery.cpp")
-        self.assertIn("32780u", batt_patched)
-        self.assertIn("auth.host_ready = -16;", batt_patched)
-        self.assertIn("sheng_dp_altmode_start", batt_patched)
-        self.assertIn("sheng_dp_altmode_receive", batt_patched)
-        self.assertIn("sheng_dp_altmode_is_acked", batt_patched)
-        self.assertIn("sheng_dp_altmode_reset_link", batt_patched)
-        self.assertIn("sheng_battery_pan_reenable", batt_patched)
-        # P0-4: gYudiPanReenableReq & panRetries must be in outer drain(), AFTER if (!up && before)
-        idx_down = batt_patched.index("if (!up && before)")
-        idx_pan_re = batt_patched.index("gYudiPanReenableReq, 0u")
-        idx_pan_retry = batt_patched.index("panRetries < 8u")
-        self.assertGreater(idx_pan_re, idx_down, "gYudiPanReenableReq must be outside if (up && !before)")
-        self.assertGreater(idx_pan_retry, idx_down, "panRetries must be outside if (up && !before)")
-
         # Boot-args budget <= 990 bytes with yudi-cdc=1 yudi-cdc-smmu=1 intact
         for rel, var_name in (
             ("scripts/deploy_yudi_kernel.py", "DEFAULT_KERNEL_ARGS"),
@@ -213,6 +241,26 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
 
         bwp = (ROOT / "package/BootWatchdogPolicy.c").read_text()
         self.assertIn("usb=1 dp=3", bwp)
+
+    def test_upstream_sheng_battery_patch(self) -> None:
+        from yudi_patches import apply_replacements
+        from yudi_patches.battery_fastcharge import SHENG_BATTERY_YUDI_REPLS
+
+        batt_src = self._read_pinned_sheng_file("package/ShengBattery.cpp")
+        batt_patched = apply_replacements(batt_src, SHENG_BATTERY_YUDI_REPLS, "ShengBattery.cpp")
+        self.assertIn("32780u", batt_patched)
+        self.assertIn("auth.host_ready = -16;", batt_patched)
+        self.assertIn("sheng_dp_altmode_start", batt_patched)
+        self.assertIn("sheng_dp_altmode_receive", batt_patched)
+        self.assertIn("sheng_dp_altmode_is_acked", batt_patched)
+        self.assertIn("sheng_dp_altmode_reset_link", batt_patched)
+        self.assertIn("sheng_battery_pan_reenable", batt_patched)
+        # P0-4: gYudiPanReenableReq & panRetries must be in outer drain(), AFTER if (!up && before)
+        idx_down = batt_patched.index("if (!up && before)")
+        idx_pan_re = batt_patched.index("gYudiPanReenableReq, 0u")
+        idx_pan_retry = batt_patched.index("panRetries < 8u")
+        self.assertGreater(idx_pan_re, idx_down, "gYudiPanReenableReq must be outside if (up && !before)")
+        self.assertGreater(idx_pan_retry, idx_down, "panRetries must be outside if (up && !before)")
 
     def test_build_and_stage_wiring(self) -> None:
         disp_sup = (ROOT / "scripts/yudi_patches/display_support.py").read_text()
@@ -245,6 +293,19 @@ class TestYudiUsb3DpAltmode(unittest.TestCase):
         stg = (ROOT / "scripts/stage_yudi_device.py").read_text()
         for fname in ("PortRole.h", "ShengDpCore.h", "ShengDp.h", "ShengDp.cpp", "ShengExternalDisplay.cpp"):
             self.assertIn(f'"{fname}"', stg, f"stage_yudi_device.py missing {fname}")
+
+    def test_upstream_sheng_resolver_and_no_hardcoded_user_path(self) -> None:
+        self_src = Path(__file__).read_text(encoding="utf-8")
+        self.assertNotIn("/" + "Users/", self_src)
+        with mock.patch.dict(os.environ, {"UNIXNU_SHENG_DIR": "/tmp/nonexistent-sheng-resolver-test"}):
+            self.assertIsNone(_resolve_upstream_sheng())
+            with self.assertRaises(unittest.SkipTest):
+                self._read_sheng_dwc3_source()
+            with self.assertRaises(unittest.SkipTest):
+                self._read_pinned_sheng_file("package/CpuFreqProbe.cpp")
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"UNIXNU_SHENG_DIR": td}):
+                self.assertEqual(_resolve_upstream_sheng(), Path(td))
 
 
 if __name__ == "__main__":
